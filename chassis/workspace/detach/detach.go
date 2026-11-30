@@ -63,6 +63,11 @@ const (
 	wrapperLog  = "wrapper.log"
 )
 
+// ProgressFile is where a job may say how it is going, one line at a time:
+// its command finds the path in $TXCO_JOB_PROGRESS. Nothing reads it but a
+// person watching (`txco attach logs`); it is never a job's result.
+const ProgressFile = "progress"
+
 // HiddenCommand is the txco subcommand that runs a job's wrapper:
 // `txco __job <job directory>`.
 const HiddenCommand = "__job"
@@ -228,6 +233,7 @@ func (s *Store) Start(ctx context.Context, spec Spec, stdin []byte) (Job, error)
 		_ = os.RemoveAll(dir)
 		return Job{}, &workspace.Error{Code: code, Message: msg}
 	}
+	spec.Env = append(append([]string(nil), spec.Env...), "TXCO_JOB_PROGRESS="+filepath.Join(dir, ProgressFile))
 	spec.HasStdin = len(stdin) > 0
 	if spec.HasStdin {
 		if err := os.WriteFile(filepath.Join(dir, stdinFile), stdin, 0o600); err != nil {

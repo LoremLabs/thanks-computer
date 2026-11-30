@@ -22,15 +22,19 @@ import (
 
 // `txco attach` makes this computer a workspace of another chassis.
 //
-//	txco attach <site>      confirm in the browser (attach_browser.go), then
-//	                        as with a code
+//	txco attach <site>      confirm in the browser (attach_browser.go); a
+//	                        share that lasts while it runs then goes on IN
+//	                        THE BACKGROUND (attach_background.go), or here
+//	                        with --foreground (-f)
 //	txco attach <code>      enroll this computer for the workspace the code
 //	                        is for, working in the CURRENT directory, then
-//	                        serve it
+//	                        serve it, here
 //	txco attach             serve every workspace this computer holds, but
 //	                        a while-running one, which only the process that
 //	                        made it serves
 //	txco attach list        say what this computer holds, and where
+//	txco attach logs [-f]   what txco attach did here, and what it is doing
+//	txco detach [<name>]    stop sharing, on this computer (attach_background.go)
 //
 // It runs the txco binary as a small chassis with a fixed profile: one
 // personality, the link, which dials out; a processor; the built-in
@@ -63,29 +67,46 @@ func runAttach(args []string, stdin io.Reader, stdout, stderr io.Writer) (status
 	fs.SetOutput(stderr)
 	address := fs.String("address", "", "the chassis to attach to, when the code does not carry it (e.g. https://attach.example.com)")
 	yes := fs.Bool("yes", false, "attach without asking")
+	foreground := fs.Bool("foreground", false, "share from this terminal, showing what runs, until Ctrl-C (a <site> share goes to the background otherwise)")
+	fs.BoolVar(foreground, "f", false, "the same as --foreground")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: txco attach [--address URL] [--yes] [<site> | <code> | list]")
-		fmt.Fprintln(stderr, "\nRun it in the folder the work should happen in.")
+		fmt.Fprintln(stderr, "usage: txco attach [-f] [--address URL] [--yes] [<site> | <code> | list | logs [-f]]")
+		fmt.Fprintln(stderr, "\nRun it in the folder the work should happen in. `txco detach` stops sharing.")
 		fs.PrintDefaults()
-	}
-	if err := fs.Parse(args); err != nil {
-		return 2, false
 	}
 	h, err := attachHome()
 	if err != nil {
 		fmt.Fprintln(stderr, "txco attach:", err)
 		return 1, false
 	}
+	// The background child of a `txco attach <site>` (attach_background.go):
+	// it takes the share's lock over, then serves.
+	if id := os.Getenv(attachChildEnv); id != "" {
+		if err := adoptChild(h, id); err != nil {
+			fmt.Fprintln(stderr, "txco attach:", err)
+			return 1, false
+		}
+		args = nil
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2, false
+	}
 	switch {
+	case fs.Arg(0) == "logs":
+		return runAttachLogs(h, fs.Args()[1:], stdout, stderr), false
 	case fs.NArg() > 1:
 		fs.Usage()
 		return 2, false
 	case fs.Arg(0) == "list":
 		return attachList(h, stdout, stderr), false
 	case fs.NArg() == 1 && *address == "" && isSite(fs.Arg(0)):
-		if err := attachBrowser(h, fs.Arg(0), *yes, stdin, stdout); err != nil {
+		id, err := attachBrowser(h, fs.Arg(0), *yes, stdin, stdout)
+		if err != nil {
 			fmt.Fprintln(stderr, "txco attach:", err)
 			return 1, false
+		}
+		if c, ok := h.Get(id); ok && c.WhileRunning && !*foreground {
+			return attachBackground(h, id, stdout, stderr), false
 		}
 	case fs.NArg() == 1:
 		if err := attachEnroll(h, fs.Arg(0), *address, *yes, stdin, stdout, stderr); err != nil {
@@ -174,7 +195,8 @@ func attachEnroll(h home.Home, pasted, address string, yes bool, stdin io.Reader
 			return isYes(line)
 		}
 	}
-	return spendCode(h, code, base, root, false, ask, stdout)
+	_, err = spendCode(h, code, base, root, false, ask, stdout)
+	return err
 }
 
 // attachRoot is the folder work starts in: the current directory, its
@@ -198,15 +220,16 @@ func isYes(line string) bool {
 // spendCode enrolls this computer, working in root, with the code for base.
 // ask, when not nil, is first told what the code is for and must say yes.
 // whileRunning: the share ends when this process stops; it holds the
-// credential's lock from before the file exists.
-func spendCode(h home.Home, code, base, root string, whileRunning bool, ask func() bool, stdout io.Writer) error {
+// credential's lock from before the file exists. It answers the credential's
+// id.
+func spendCode(h home.Home, code, base, root string, whileRunning bool, ask func() bool, stdout io.Writer) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	if ask != nil {
 		info, err := attached.PeekCode(ctx, nil, base, code)
 		if err != nil {
-			return err
+			return "", err
 		}
 		what := info.Label
 		if what == "" {
@@ -215,7 +238,7 @@ func spendCode(h home.Home, code, base, root string, whileRunning bool, ask func
 		fmt.Fprintf(stdout, "Attach this computer to %s on %s,\nworking in %s?\n", what, strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://"), home.Pretty(root))
 		fmt.Fprintln(stdout, "Commands sent to it run as you, starting in that folder. It is not a sandbox.")
 		if !ask() {
-			return fmt.Errorf("not attached")
+			return "", fmt.Errorf("not attached")
 		}
 	}
 
@@ -223,18 +246,18 @@ func spendCode(h home.Home, code, base, root string, whileRunning bool, ask func
 	// private half never leaves the credential's file.
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return err
+		return "", err
 	}
 	machine, _ := os.Hostname()
 	out, err := attached.EnrollKey(ctx, nil, base, key, attached.EnrollBody{
 		Code: code, OS: runtime.GOOS, Root: home.Pretty(root), Machine: machine,
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if whileRunning {
 		if err := h.Hold(out.Credential); err != nil {
-			return fmt.Errorf("enrolled, but the credential could not be kept (ask for a new code): %w", err)
+			return "", fmt.Errorf("enrolled, but the credential could not be kept (ask for a new code): %w", err)
 		}
 	}
 	if err := h.Save(home.Credential{
@@ -243,10 +266,10 @@ func spendCode(h home.Home, code, base, root string, whileRunning bool, ask func
 		WhileRunning: whileRunning,
 	}); err != nil {
 		h.Release(out.Credential)
-		return fmt.Errorf("enrolled, but the credential could not be saved (ask for a new code): %w", err)
+		return "", fmt.Errorf("enrolled, but the credential could not be saved (ask for a new code): %w", err)
 	}
 	fmt.Fprintf(stdout, "Enrolled. Attached: %s · %s\n", machine, home.Pretty(root))
-	return nil
+	return out.Credential, nil
 }
 
 // attachProfile fixes the configuration of the small chassis `txco attach`

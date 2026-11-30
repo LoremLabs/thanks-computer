@@ -18,6 +18,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/attached/home"
 	"github.com/loremlabs/thanks-computer/chassis/config"
 	"github.com/loremlabs/thanks-computer/chassis/processor"
+	"github.com/loremlabs/thanks-computer/chassis/workspace/detach"
 )
 
 // rig is a Controller over a scratch attach folder, saying its lines into
@@ -167,5 +168,98 @@ func TestStopEndsOwn(t *testing.T) {
 	rep := (&handler{c: r.c, cred: own}).Request(context.Background(), attached.Header{ID: "r1"})
 	if rep.Error == nil || rep.Error.Code != "unavailable" {
 		t.Errorf("a request while stopping: %+v", rep)
+	}
+}
+
+func (r *rig) waitFor(t *testing.T, want string) {
+	t.Helper()
+	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+		if strings.Contains(r.lines(), want) {
+			return
+		}
+	}
+	t.Fatalf("never said %q; said:\n%s", want, r.lines())
+}
+
+// What a job writes to $TXCO_JOB_PROGRESS is said, a whole line at a time,
+// cleaned; what a job had written before this process started is not said
+// again.
+func TestProgressFeed(t *testing.T) {
+	r := newRig(t)
+	old := filepath.Join(r.h.JobsDir(), "job_00000000000000000000000000000011")
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(old, detach.ProgressFile), []byte("agent: an old task\n"), 0o600)
+	r.c.Start()
+	defer r.c.Stop()
+	// The first scan has passed over what was there before this start.
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		r.c.scanMu.Lock()
+		scanned := r.c.scanned
+		r.c.scanMu.Unlock()
+		if scanned || time.Now().After(until) {
+			break
+		}
+	}
+	dir := filepath.Join(r.h.JobsDir(), "job_00000000000000000000000000000012")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, detach.ProgressFile)
+	_ = os.WriteFile(p, []byte("agent: fix the failing test\nsays: I'll look\tat sum.js\nruns: Bash npm test\npart"), 0o600)
+	r.waitFor(t, "  runs: Bash npm test")
+	if !strings.Contains(r.lines(), "  agent: fix the failing test\n  says: I'll look at sum.js\n  runs: Bash npm test") {
+		t.Errorf("said:\n%s", r.lines())
+	}
+	if strings.Contains(r.lines(), "an old task") || strings.Contains(r.lines(), "part") {
+		t.Errorf("an old line, or one not yet whole, was said:\n%s", r.lines())
+	}
+	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+	_, _ = f.WriteString("ial \x1b]0;title\x07done\n")
+	_ = f.Close()
+	r.waitFor(t, "  partial ]0;titledone")
+	raw, _ := os.ReadFile(r.h.LogPath())
+	if !strings.Contains(string(raw), "  runs: Bash npm test") {
+		t.Errorf("the log has not the feed:\n%s", raw)
+	}
+}
+
+func TestRanLine(t *testing.T) {
+	ok := func(er attached.ExecReply) attached.Reply {
+		b, _ := json.Marshal(er)
+		return attached.Reply{OK: true, Payload: b}
+	}
+	for _, c := range []struct {
+		p    attached.ExecPayload
+		rep  attached.Reply
+		want string
+	}{
+		{attached.ExecPayload{Command: "npm test"}, ok(attached.ExecReply{Exit: 0}), "$ npm test · exit 0 · 2.1s"},
+		{attached.ExecPayload{Command: "npm test\nnpm run lint"}, ok(attached.ExecReply{Exit: 1}), "$ npm test · exit 1 · 2.1s"},
+		{attached.ExecPayload{Command: "rm -rf x"}, attached.Reply{Error: &attached.WireError{Code: "unavailable"}}, "$ rm -rf x · unavailable"},
+		{attached.ExecPayload{Command: "ls"}, ok(attached.ExecReply{Exit: -1, Error: &attached.WireError{Code: "not_allowed"}}), "$ ls · not_allowed"},
+		{attached.ExecPayload{Command: "# program.sh\nset -e", Detach: true}, ok(attached.ExecReply{Job: "job_54e56a9b9ed2ff7f9d52daff880a689f"}), "job 54e56a9b started"},
+		{attached.ExecPayload{Command: "sleep 300; echo done", Detach: true}, ok(attached.ExecReply{Job: "job_54e56a9b9ed2ff7f9d52daff880a689f"}), "job 54e56a9b started: sleep 300; echo done"},
+		{attached.ExecPayload{Command: "# shell.sh\nexec sh -c \"$X\"", Env: map[string]string{"TXCO_FEED_LABEL": "git status\n--short"}}, ok(attached.ExecReply{Exit: 0}), "$ git status --short · exit 0 · 2.1s"},
+		{attached.ExecPayload{Command: "# shell.sh\nexec sh -c \"$X\""}, ok(attached.ExecReply{Exit: 0}), "$ (a script) · exit 0 · 2.1s"},
+	} {
+		if got := ranLine(c.p, c.rep, 2100*time.Millisecond); got != c.want {
+			t.Errorf("ranLine(%q) = %q, want %q", c.p.Command, got, c.want)
+		}
+	}
+	for _, c := range []struct {
+		er   attached.ExecReply
+		want string
+	}{
+		{attached.ExecReply{Exit: 0}, "job 54e56a9b ended · exit 0"},
+		{attached.ExecReply{Exit: -1, Stopped: true}, "job 54e56a9b ended · stopped"},
+		{attached.ExecReply{Exit: -1, Error: &attached.WireError{Code: "timeout"}}, "job 54e56a9b ended · ran out of time"},
+		{attached.ExecReply{Exit: -1, Error: &attached.WireError{Code: "unknown"}}, "job 54e56a9b ended · unknown"},
+	} {
+		b, _ := json.Marshal(c.er)
+		if got := endLine("job_54e56a9b9ed2ff7f9d52daff880a689f", b); got != c.want {
+			t.Errorf("endLine = %q, want %q", got, c.want)
+		}
 	}
 }

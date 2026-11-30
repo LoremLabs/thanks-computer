@@ -19,6 +19,11 @@
 // and its credential removed. One left by a process that died is cleared at
 // the next start.
 //
+// It says what it does, one line a thing, in the owner's terminal when it
+// has one and always in its log (attach.log, `txco attach logs`): each
+// command it ran and how it came out, each job it started and how it ended,
+// and the lines a job writes to $TXCO_JOB_PROGRESS (chassis/attached/feed).
+//
 // OFF unless `attachlink` is in --personalities and --attach-home is set.
 // `txco attach` sets both; a full chassis may too.
 package attachlink
@@ -43,6 +48,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/loremlabs/thanks-computer/chassis/attached"
+	"github.com/loremlabs/thanks-computer/chassis/attached/feed"
 	"github.com/loremlabs/thanks-computer/chassis/attached/home"
 	"github.com/loremlabs/thanks-computer/chassis/config"
 	"github.com/loremlabs/thanks-computer/chassis/event"
@@ -66,6 +72,14 @@ const (
 	// endWait bounds how long a stopping share waits for its jobs' ends to
 	// be acknowledged.
 	endWait = 5 * time.Second
+
+	// logKeep: past this size the log starts again, the old one kept as
+	// attach.log.1.
+	logKeep = 4 << 20
+	// lineMax bounds a line of the feed; progressMax how much of a job's
+	// progress is read at one scan.
+	lineMax     = 300
+	progressMax = 64 << 10
 
 	replyFile    = "reply.json"
 	completeFile = "complete.json"
@@ -96,6 +110,11 @@ type Controller struct {
 	logf   *os.File
 	wg     sync.WaitGroup
 	scanMu sync.Mutex // one job scan at a time
+	// How far each job's progress has been read (scanJobs). At the first
+	// scan, what a job had already written is passed over: a restart does
+	// not say it all again.
+	progress map[string]int64
+	scanned  bool
 }
 
 // NewController constructs (but does not start) the personality. Its links
@@ -127,14 +146,23 @@ func (c *Controller) Start() {
 	c.home = home.Home{Dir: c.pu.Conf.AttachHome}
 	if c.Say == nil && strings.TrimSpace(c.pu.Conf.Personalities) == "attachlink" {
 		// `txco attach`: the terminal is the owner's, and these lines are
-		// for them.
-		c.Say = func(line string) { fmt.Fprintln(os.Stdout, line) }
+		// for them, in colour when it is a terminal.
+		tty := feed.IsTerminal(os.Stdout)
+		c.Say = func(line string) {
+			if tty {
+				line = feed.Paint(line)
+			}
+			fmt.Fprintln(os.Stdout, line)
+		}
 	}
 	jobs, err := detach.New(c.home.JobsDir(), nil)
 	if err != nil {
 		c.pu.Logger.Fatal("attachlink: jobs folder", zap.Error(err))
 	}
 	c.jobs = jobs
+	if st, err := os.Stat(c.home.LogPath()); err == nil && st.Size() > logKeep {
+		_ = os.Rename(c.home.LogPath(), c.home.LogPath()+".1")
+	}
 	if f, err := os.OpenFile(c.home.LogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
 		c.logf = f
 	}
@@ -355,7 +383,49 @@ func (h *handler) Request(ctx context.Context, hdr attached.Header) attached.Rep
 	rep := h.run(ctx, hdr, p)
 	h.c.log(fmt.Sprintf("request credential=%s id=%s detach=%v stdin=%d reply=%d ms=%d",
 		h.cred.ID, hdr.ID, p.Detach, len(p.Stdin), len(rep.Payload), time.Since(start).Milliseconds()))
+	h.c.say("%s", ranLine(p, rep, time.Since(start)))
 	return rep
+}
+
+// ranLine is the feed's line for one request: the command and how it came
+// out, or the job it started. A request may name itself for the feed
+// (TXCO_FEED_LABEL in its environment: a wrapper's, the command it wraps).
+// Otherwise a command that opens with a comment is a whole script, and is
+// not shown: a job's own progress says what it is.
+func ranLine(p attached.ExecPayload, rep attached.Reply, took time.Duration) string {
+	cmd := p.Command
+	if cmd == "" {
+		cmd = strings.Join(p.Args, " ")
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(cmd), "\n")
+	cmd = feed.Clean(first, 160)
+	if label := feed.Clean(p.Env["TXCO_FEED_LABEL"], 160); label != "" {
+		cmd = label
+	} else if strings.HasPrefix(cmd, "#") && !p.Detach {
+		cmd = "(a script)"
+	}
+	if rep.Error != nil {
+		return fmt.Sprintf("$ %s · %s", cmd, rep.Error.Code)
+	}
+	var er attached.ExecReply
+	_ = json.Unmarshal(rep.Payload, &er)
+	switch {
+	case er.Error != nil:
+		return fmt.Sprintf("$ %s · %s", cmd, er.Error.Code)
+	case er.Job != "" && (cmd == "" || strings.HasPrefix(cmd, "#")):
+		return fmt.Sprintf("job %s started", shortJob(er.Job))
+	case er.Job != "":
+		return fmt.Sprintf("job %s started: %s", shortJob(er.Job), cmd)
+	}
+	return fmt.Sprintf("$ %s · exit %d · %.1fs", cmd, er.Exit, took.Seconds())
+}
+
+func shortJob(id string) string {
+	id = strings.TrimPrefix(id, "job_")
+	if len(id) > 8 {
+		id = id[:8]
+	}
+	return id
 }
 
 func (h *handler) run(ctx context.Context, hdr attached.Header, p attached.ExecPayload) attached.Reply {
@@ -566,6 +636,7 @@ func (c *Controller) scanJobs() {
 	if err != nil {
 		return
 	}
+	c.feedProgress(ids)
 	for _, id := range ids {
 		dir, _ := c.jobs.Dir(id)
 		if st, err := os.Stat(filepath.Join(dir, doneFile)); err == nil {
@@ -595,6 +666,7 @@ func (c *Controller) scanJobs() {
 			if err := writeFile(dir, completeFile, complete); err != nil {
 				continue
 			}
+			c.say("%s", endLine(id, complete))
 		}
 		c.report(id, dir, p, complete)
 	}
@@ -628,6 +700,83 @@ func (c *Controller) resultOf(id string) []byte {
 	}
 	b, _ := json.Marshal(er)
 	return b
+}
+
+// endLine is the feed's line for a job's end.
+func endLine(id string, complete []byte) string {
+	var er attached.ExecReply
+	_ = json.Unmarshal(complete, &er)
+	how := fmt.Sprintf("exit %d", er.Exit)
+	switch {
+	case er.Error != nil && er.Error.Code == "timeout":
+		how = "ran out of time"
+	case er.Error != nil:
+		how = er.Error.Code
+	case er.Stopped:
+		how = "stopped"
+	}
+	return fmt.Sprintf("job %s ended · %s", shortJob(id), how)
+}
+
+// feedProgress says each new line the jobs wrote to their progress files
+// ($TXCO_JOB_PROGRESS), indented under them. A line not yet ended with a
+// newline waits for the next scan. Called with scanMu held.
+func (c *Controller) feedProgress(ids []string) {
+	if c.progress == nil {
+		c.progress = map[string]int64{}
+	}
+	listed := map[string]bool{}
+	for _, id := range ids {
+		listed[id] = true
+		dir, err := c.jobs.Dir(id)
+		if err != nil {
+			continue
+		}
+		path := filepath.Join(dir, detach.ProgressFile)
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		off, seen := c.progress[id]
+		if !seen && !c.scanned {
+			off = st.Size()
+		}
+		if st.Size() < off {
+			off = 0 // started again
+		}
+		if st.Size() == off {
+			c.progress[id] = off
+			continue
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		buf := make([]byte, min(st.Size()-off, progressMax))
+		n, _ := f.ReadAt(buf, off)
+		_ = f.Close()
+		buf = buf[:n]
+		end := strings.LastIndexByte(string(buf), '\n')
+		if end < 0 {
+			if int64(n) < progressMax {
+				c.progress[id] = off
+				continue
+			}
+			end = n - 1 // one line longer than a whole read: said, cut
+		}
+		for _, line := range strings.Split(string(buf[:end]), "\n") {
+			if line = feed.Clean(line, lineMax); line != "" {
+				c.say("  %s", line)
+			}
+		}
+		c.progress[id] = off + int64(end) + 1
+	}
+	for id := range c.progress {
+		if !listed[id] {
+			delete(c.progress, id)
+		}
+	}
+	c.scanned = true
 }
 
 // report sends a job's end up its credential's link. Acknowledged: the

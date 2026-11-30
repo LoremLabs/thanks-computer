@@ -231,6 +231,10 @@ func Dispatch(args []string, stdout, stderr io.Writer) (status int, ok bool) {
 			return 0, false
 		}
 		return status, true
+	case "detach":
+		// Stop sharing this computer: ask the `txco attach` serving a share
+		// to stop, as Ctrl-C would — see chassis/cli/attach_background.go.
+		return runDetach(rest, stdout, stderr), true
 	case "room":
 		// `thanks` is this command under another name (argv[0] dispatch in
 		// chassis/app.roomAlias). A room message becomes a normal
@@ -408,6 +412,7 @@ func printUsage(w io.Writer) {
 			{"doctor", muted("Diagnose local setup + chassis reachability (auth/keys/version)")},
 			{"mcp <command>", muted("Talk to MCP-over-HTTP servers (use ") + hint("`txco mcp doctor`") + muted(" for discovery)")},
 			{"attach <code>", muted("Attach this computer to a workspace on another chassis, working in the current folder")},
+			{"detach [<name>]", muted("Stop sharing this computer: end a txco attach running in the background")},
 			{"room [--room N] <msg>", muted("Send a message into a room (also installed as ") + hint("thanks") + muted(")")},
 			{"inspect <stack> [noun] [id]", muted("Ask a stack to explain its current state (structured card)")},
 		}},

@@ -91,10 +91,21 @@ A site may ask that the share last only while the command runs:
 {"page": "/attach", "while_running": true}
 ```
 
-Only that command serves it. Stop it, with Ctrl-C or by closing its
-terminal, and it stops the share's jobs, sends their ends, and deletes the
-credential. A share whose command died is deleted by the next `txco
-attach`.
+Only that command serves it, and once you confirm it goes on **in the
+background**: the terminal is yours again.
+
+```sh
+txco attach www.example.com          # confirm; then it shares in the background
+txco attach logs -f                  # what runs here, as it runs (Ctrl-C to stop watching)
+txco detach                          # stop sharing
+txco attach -f www.example.com       # or share from this terminal, showing what runs
+```
+
+`txco detach` (and the site's own stop) stops the share's jobs, sends their
+ends, and deletes the credential. So does Ctrl-C, or closing the terminal,
+for one shared with `--foreground` (`-f`). A share whose command died is
+deleted by the next `txco attach`. `txco detach <name>` picks one share by
+its name; `--all` stops every one.
 
 - **The folder is taken once.** It is the directory `txco attach <code>`
   was run in, recorded as an absolute path. Every command starts there
@@ -121,8 +132,17 @@ attach/
   state/<id>/             TXCO_ATTACH_STATE
   jobs/<job>/             detached jobs
   chassis/                the small chassis's own stores
-  attach.log              one line a request, sizes only
+  attach.log              what txco attach did: each command it ran and how it
+                          ended, each job and the lines it wrote, each share
+                          starting and ending; never what a command printed
+  attach.log.1            the one before, past 4 MB
+  attach.err              what a background txco attach could not log
 ```
+
+`txco attach logs` shows the log's last lines; `-f` follows it. The log is
+yours: it is on your machine, readable by you alone, and goes nowhere. It
+holds the commands themselves, so a secret typed into a command line is in
+it, as it is in your shell's history.
 
 ### It is a chassis
 
@@ -219,6 +239,10 @@ result under `into`, shaped exactly like a held exec's.
 - **A machine that never comes back** never reports. The run expires at
   `max_duration`; a stack that must act on that keeps a deadline of its
   own.
+- **A job may say how it is going.** `$TXCO_JOB_PROGRESS` names a file of
+  its own; each line it writes there is shown, cleaned to one line, in
+  `txco attach logs` and in a `--foreground` terminal. It is never part of
+  the result, and nothing is sent anywhere.
 - **Not with `secrets`, `grant`, `stream` or `tty`.** The result arrives
   on a later request, where a secret's value is no longer there to redact
   from it.
@@ -248,8 +272,9 @@ WHEN .on_attached != true
   **not** handed back to the workspace provider.
 - **`workspace://<name>/destroy`** on an attached name revokes the
   credential and gives the name back. Nothing on the machine is removed.
-- **On the machine,** stop the command. Its credential stays; run `txco
-  attach` to serve again. A while-running share's does not: it is over.
+- **On the machine,** `txco detach`, or stop the command. Its credential
+  stays; run `txco attach` to serve again. A while-running share's does not:
+  it is over.
 
 ## How the connection is kept honest
 

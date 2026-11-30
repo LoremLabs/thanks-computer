@@ -74,7 +74,7 @@ func TestAttachBrowserForwardsQuery(t *testing.T) {
 	}, false)
 	arg := s.URL + "?pony=sc.test&state=forged&redirect_uri=http://127.0.0.1:1/callback&machine=x&folder=/"
 	done := make(chan error, 1)
-	go func() { done <- attachBrowser(h, arg, false, strings.NewReader(""), &bytes.Buffer{}) }()
+	go func() { _, err := attachBrowser(h, arg, false, strings.NewReader(""), &bytes.Buffer{}); done <- err }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -251,7 +251,7 @@ func TestAttachBrowserHandBack(t *testing.T) {
 	open, sent := browser(t, url.Values{"code": {"granite-pillow-otter@" + s.URL}})
 	h := useAttach(t, open, false)
 	var out bytes.Buffer
-	if err := attachBrowser(h, s.URL, false, strings.NewReader(""), &out); err != nil {
+	if _, err := attachBrowser(h, s.URL, false, strings.NewReader(""), &out); err != nil {
 		t.Fatalf("attachBrowser: %v\n%s", err, out.String())
 	}
 	if got, want := <-sent, s.URL+"/attach?from=terminal&result=ok"; got != want {
@@ -281,7 +281,7 @@ func TestAttachBrowserOtherState(t *testing.T) {
 	opened := make(chan string, 1)
 	h := useAttach(t, func(raw string) error { opened <- raw; return open(raw) }, false)
 	done := make(chan error, 1)
-	go func() { done <- attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{}) }()
+	go func() { _, err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{}); done <- err }()
 	raw := <-opened
 	if got := <-sent; got != "" {
 		t.Errorf("a forged state was sent on to %q", got)
@@ -311,7 +311,7 @@ func TestAttachBrowserCancelled(t *testing.T) {
 	s := newSite(t)
 	open, sent := browser(t, url.Values{"error": {"access_denied"}})
 	h := useAttach(t, open, false)
-	err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{})
+	_, err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "cancelled") {
 		t.Errorf("err = %v", err)
 	}
@@ -325,7 +325,7 @@ func TestAttachBrowserRefused(t *testing.T) {
 	s.refuse = true
 	open, sent := browser(t, url.Values{"code": {"granite-pillow-otter@" + s.URL}})
 	h := useAttach(t, open, false)
-	if err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{}); err == nil {
+	if _, err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{}); err == nil {
 		t.Error("a refused code attached")
 	}
 	if got := <-sent; !strings.HasSuffix(got, "result=failed") {
@@ -337,7 +337,7 @@ func TestAttachBrowserPlainCode(t *testing.T) {
 	s := newSite(t)
 	open, sent := browser(t, url.Values{"code": {"granite-pillow-otter@http://example.com"}})
 	h := useAttach(t, open, false)
-	if err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "https only") {
+	if _, err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "https only") {
 		t.Errorf("a plain-http code elsewhere: %v", err)
 	}
 	if got := <-sent; !strings.HasSuffix(got, "result=failed") {
@@ -350,7 +350,7 @@ func TestAttachBrowserTyped(t *testing.T) {
 	h := useAttach(t, func(string) error { return errNoBrowser }, true)
 	var out bytes.Buffer
 	in := strings.NewReader("www.onepony.com\ngranite-pillow-otter@" + s.URL + "\ny\n")
-	if err := attachBrowser(h, s.URL, false, in, &out); err != nil {
+	if _, err := attachBrowser(h, s.URL, false, in, &out); err != nil {
 		t.Fatalf("attachBrowser: %v\n%s", err, out.String())
 	}
 	for _, want := range []string{"Open this and enter the code it shows:", s.URL + "/attach?", "Not a code.", "the pony x", "Attach? [y/N]", "Enrolled."} {
@@ -370,7 +370,7 @@ func TestAttachBrowserTypedNo(t *testing.T) {
 	s := newSite(t)
 	h := useAttach(t, func(string) error { return errNoBrowser }, true)
 	in := strings.NewReader("granite-pillow-otter@" + s.URL + "\nn\n")
-	if err := attachBrowser(h, s.URL, false, in, &bytes.Buffer{}); err == nil {
+	if _, err := attachBrowser(h, s.URL, false, in, &bytes.Buffer{}); err == nil {
 		t.Error("attached on a no")
 	}
 	if len(s.enrolled) != 0 {
@@ -381,7 +381,7 @@ func TestAttachBrowserTypedNo(t *testing.T) {
 func TestAttachBrowserNowhere(t *testing.T) {
 	s := newSite(t)
 	h := useAttach(t, func(string) error { return errNoBrowser }, false)
-	err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{})
+	_, err := attachBrowser(h, s.URL, false, strings.NewReader(""), &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "txco attach <code>") {
 		t.Errorf("err = %v", err)
 	}
@@ -397,7 +397,7 @@ func TestAttachBrowserWhileRunning(t *testing.T) {
 	open, sent := browser(t, url.Values{"code": {"granite-pillow-otter@" + s.URL}})
 	h := useAttach(t, open, false)
 	var out bytes.Buffer
-	if err := attachBrowser(h, s.URL, false, strings.NewReader(""), &out); err != nil {
+	if _, err := attachBrowser(h, s.URL, false, strings.NewReader(""), &out); err != nil {
 		t.Fatalf("attachBrowser: %v\n%s", err, out.String())
 	}
 	<-sent

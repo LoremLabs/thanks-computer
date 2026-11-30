@@ -4,6 +4,8 @@ import (
 	"crypto/ed25519"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -110,5 +112,67 @@ func TestRemove(t *testing.T) {
 	}
 	if err := h.Remove(testID); err != nil {
 		t.Errorf("removing what is gone: %v", err)
+	}
+}
+
+// A holder writes its pid into the lock, and Holder reads it back only while
+// the lock is held.
+func TestHolderPID(t *testing.T) {
+	h := Home{Dir: t.TempDir()}
+	if pid, running := h.Holder(testID); running || pid != 0 {
+		t.Fatalf("nobody holds it: %d %v", pid, running)
+	}
+	if err := h.Hold(testID); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(h.CredentialsDir(), testID+".lock"))
+	if strings.TrimSpace(string(raw)) != strconv.Itoa(os.Getpid()) {
+		t.Errorf("the lock says %q", raw)
+	}
+	if pid, running := h.Holder(testID); !running || pid != os.Getpid() {
+		t.Errorf("this process holds it: %d %v", pid, running)
+	}
+	h.Release(testID)
+	otherProcess(t, h, testID)
+	if pid, running := h.Holder(testID); !running || pid != os.Getpid() {
+		// otherProcess holds it on a file of its own; the pid in the file is
+		// still the last holder's, which is ours here.
+		t.Errorf("held by another: %d %v", pid, running)
+	}
+}
+
+// A child takes over the lock by the open file handed down: it is never free
+// in between, and the child's pid is written.
+func TestAdopt(t *testing.T) {
+	h := Home{Dir: t.TempDir()}
+	if err := h.Hold(testID); err != nil {
+		t.Fatal(err)
+	}
+	f := h.HeldFile(testID)
+	dup, err := syscall.Dup(int(f.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handed := os.NewFile(uintptr(dup), "lock")
+	// The parent lets go of its own copy, as it does when it ends.
+	heldMu.Lock()
+	delete(held, h.lockPath(testID))
+	heldMu.Unlock()
+	_ = f.Close()
+	// Still held, by the description the handed file shares.
+	g, _ := os.OpenFile(filepath.Join(h.CredentialsDir(), testID+".lock"), os.O_RDWR, 0o600)
+	if syscall.Flock(int(g.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+		t.Fatal("the lock was free while it was handed down")
+	}
+	_ = g.Close()
+	if err := h.Adopt(testID, handed); err != nil {
+		t.Fatal(err)
+	}
+	if !h.Holds(testID) {
+		t.Error("adopted, but Holds says no")
+	}
+	h.Release(testID)
+	if h.Adopt("../x", handed) == nil {
+		t.Error("adopted a path")
 	}
 }

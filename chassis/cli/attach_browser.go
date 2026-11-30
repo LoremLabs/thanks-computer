@@ -174,14 +174,14 @@ func newAttachState() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func attachBrowser(h home.Home, arg string, yes bool, stdin io.Reader, stdout io.Writer) error {
+func attachBrowser(h home.Home, arg string, yes bool, stdin io.Reader, stdout io.Writer) (string, error) {
 	site, asked, err := siteBase(arg)
 	if err != nil {
-		return err
+		return "", err
 	}
 	root, err := attachRoot()
 	if err != nil {
-		return err
+		return "", err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -192,11 +192,11 @@ func attachBrowser(h home.Home, arg string, yes bool, stdin io.Reader, stdout io
 	page, whileRunning, err := attachPage(rctx, nil, site)
 	rcancel()
 	if err != nil {
-		return err
+		return "", err
 	}
 	state, err := newAttachState()
 	if err != nil {
-		return err
+		return "", err
 	}
 	machine, _ := os.Hostname()
 	about := url.Values{}
@@ -239,7 +239,7 @@ func attachBrowser(h home.Home, arg string, yes bool, stdin io.Reader, stdout io
 	} else if tty {
 		fmt.Fprintf(stdout, "Open this and enter the code it shows:\n\n  %s\n\n", fallback)
 	} else {
-		return fmt.Errorf("no browser here; open %s on any computer and run txco attach <code> with the code it shows", fallback)
+		return "", fmt.Errorf("no browser here; open %s on any computer and run txco attach <code> with the code it shows", fallback)
 	}
 
 	var typed <-chan string
@@ -252,28 +252,29 @@ func attachBrowser(h home.Home, arg string, yes bool, stdin io.Reader, stdout io
 		case <-ctx.Done():
 			fmt.Fprintln(stdout)
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return errors.New("timed out; not attached")
+				return "", errors.New("timed out; not attached")
 			}
-			return errors.New("stopped; not attached")
+			return "", errors.New("stopped; not attached")
 		case cb := <-codes:
 			fmt.Fprintln(stdout)
 			if cb.err != "" {
-				return errors.New("cancelled in the browser; not attached")
+				return "", errors.New("cancelled in the browser; not attached")
 			}
 			result := "failed"
 			defer func() { cb.answer <- result }()
 			code, base := attached.SplitCode(cb.code)
 			if code == "" || base == "" {
-				return errors.New("the page sent no code")
+				return "", errors.New("the page sent no code")
 			}
 			if u, err := url.Parse(base); err != nil || webOK(u) != nil {
-				return fmt.Errorf("the page sent a code for %s: https only", base)
+				return "", fmt.Errorf("the page sent a code for %s: https only", base)
 			}
-			if err := spendCode(h, code, base, root, whileRunning, nil, stdout); err != nil {
-				return err
+			id, err := spendCode(h, code, base, root, whileRunning, nil, stdout)
+			if err != nil {
+				return "", err
 			}
 			result = "ok"
-			return nil
+			return id, nil
 		case line, ok := <-typed:
 			if !ok {
 				typed = nil

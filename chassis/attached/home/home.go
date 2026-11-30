@@ -3,7 +3,8 @@
 //	<txco home>/attach/
 //	  credentials/<id>.json   one per attached workspace: the address, the
 //	                          credential's id, its folder and its key (0600)
-//	  credentials/<id>.lock   held by the txco attach serving a while-running one
+//	  credentials/<id>.lock   held by the txco attach serving a while-running
+//	                          one, which writes its pid there (txco detach)
 //	  OPS/_attach/…           the owner's own rules for the _attach stack
 //	  state/<id>/             TXCO_ATTACH_STATE: a product's own files
 //	  jobs/<job>/             detached jobs (chassis/workspace/detach)
@@ -24,6 +25,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -189,6 +191,8 @@ func (h Home) End(id, reason string) error {
 
 // The locks this process holds, by path. A lock is an flock on
 // credentials/<id>.lock: liveness is read by trying it, never from a pid.
+// The holder writes its pid into the file, so `txco detach` can ask it to
+// stop; that pid is believed only while the lock is held.
 var (
 	heldMu sync.Mutex
 	held   = map[string]*os.File{}
@@ -214,10 +218,74 @@ func (h Home) Hold(id string) error {
 		_ = f.Close()
 		return errors.New("another txco attach holds it")
 	}
+	writePID(f)
 	heldMu.Lock()
 	held[p] = f
 	heldMu.Unlock()
 	return nil
+}
+
+func writePID(f *os.File) {
+	if f.Truncate(0) == nil {
+		_, _ = f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+	}
+}
+
+// Adopt takes over id's lock from the process that started this one, by the
+// open file it handed down (a background `txco attach`): the lock is held on
+// that file's description, so it was never free in between. It fails when f
+// does not hold the lock.
+func (h Home) Adopt(id string, f *os.File) error {
+	if !ValidID(id) || f == nil {
+		return fmt.Errorf("not a credential id: %q", id)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errors.New("the lock handed down is not held")
+	}
+	writePID(f)
+	heldMu.Lock()
+	held[h.lockPath(id)] = f
+	heldMu.Unlock()
+	return nil
+}
+
+// HeldFile is the open lock file of id, when this process holds it, to hand
+// down to a process that takes over (Adopt).
+func (h Home) HeldFile(id string) *os.File {
+	heldMu.Lock()
+	defer heldMu.Unlock()
+	return held[h.lockPath(id)]
+}
+
+// LockPID is the pid written in id's lock, 0 when there is none: whoever
+// holds the lock wrote it last (Hold, Adopt).
+func (h Home) LockPID(id string) int {
+	if !ValidID(id) {
+		return 0
+	}
+	raw, err := os.ReadFile(h.lockPath(id))
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	return pid
+}
+
+// Holder says whether some process holds id's lock, and the pid it wrote
+// there (0 when it wrote none: an older txco).
+func (h Home) Holder(id string) (pid int, running bool) {
+	if h.Holds(id) {
+		return os.Getpid(), true
+	}
+	// No lock file, no holder: and asking leaves none behind.
+	if _, err := os.Stat(h.lockPath(id)); err != nil {
+		return 0, false
+	}
+	if h.Hold(id) == nil {
+		h.Release(id)
+		return 0, false
+	}
+	return h.LockPID(id), true
 }
 
 // Holds reports whether this process holds id's lock.
