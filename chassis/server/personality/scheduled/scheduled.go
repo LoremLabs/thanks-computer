@@ -48,6 +48,10 @@ type Controller struct {
 	pu     *processor.Unit
 	store  *sched.Store
 	nodeID string // this chassis's identity, stamped as _txc.scheduled.node
+	// wake is nudged by txco://schedule when an event put with `promptly` is
+	// already due, so it fires at once instead of next period. A pass under
+	// way finishes first; nudges while it runs make one more pass.
+	wake <-chan struct{}
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -55,13 +59,14 @@ type Controller struct {
 
 // NewController builds the scheduled controller around an opened store. A nil
 // store (scheduled personality not active / no --db-scheduled-dsn) yields an
-// inert controller whose Start is a no-op.
-func NewController(ctx context.Context, pu *processor.Unit, store *sched.Store) *Controller {
+// inert controller whose Start is a no-op. wake may be nil.
+func NewController(ctx context.Context, pu *processor.Unit, store *sched.Store, wake <-chan struct{}) *Controller {
 	return &Controller{
 		ctx:    ctx,
 		pu:     pu,
 		store:  store,
 		nodeID: resolveNodeID(pu.Conf.Fqdn),
+		wake:   wake,
 	}
 }
 
@@ -119,6 +124,8 @@ func (c *Controller) Start() {
 					passes = 0
 					c.purge(ctx)
 				}
+			case <-c.wake:
+				c.poll(ctx, maxInflight)
 			case <-ctx.Done():
 				c.pu.Logger.Info("scheduled poller stopped")
 				return

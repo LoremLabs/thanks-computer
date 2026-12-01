@@ -2727,9 +2727,12 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// the PINNED tenant (processor.TenantScope) — a scheduled event must fire
 	// for the tenant that enqueued it, never a mutable `_txc.tenant`. See
 	// chassis/server/schedule.go.
+	// The wake channel lets an event put with `promptly` and already due be
+	// fired by this node's scheduler at once, as stateWake does for state.
+	scheduledWake := make(chan struct{}, 1)
 	pu.Handle([]byte("txco://schedule"), event.OpsHandlerFunc(
 		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
-			return scheduleOp(ctx, scheduledStore, in)
+			return scheduleOp(ctx, scheduledStore, scheduledWake, in)
 		}))
 
 	// WebSocket sessions (txco://websocket/{accept,send,reply,close}): the
@@ -3090,7 +3093,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	controllers := []controller{
 		grantSock,
 		cronp.NewController(ctx, pu, cq),
-		scheduledp.NewController(ctx, pu, scheduledStore),
+		scheduledp.NewController(ctx, pu, scheduledStore, scheduledWake),
 		// state: presents committed state transitions into each tenant's
 		// _state/0 (the 'state' personality); closes each claim at
 		// acceptance, not completion.

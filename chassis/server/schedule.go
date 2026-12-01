@@ -33,6 +33,12 @@ import (
 //                           the event never fires before this instant.
 //   payload         — JSON object stamped onto _txc.scheduled.payload at fire.
 //   cancel          — when true, delete the pending event for idempotency_key.
+//   promptly        — when true and schedule_at is already due, wake this
+//                     node's scheduler so it fires now, not at its next pass
+//                     (up to --scheduled-period, 20 s by default). Opt-in:
+//                     without it, a due event waits for the pass as before.
+//                     Only a node that polls fires at once; on any other node
+//                     the event waits for a polling node's pass.
 //
 // Output (under the `_schedule` private key, dropped from the web projection):
 // {id, scheduled_at} on enqueue, {cancelled:bool} on cancel, {error} on failure
@@ -48,7 +54,9 @@ func scheduleErr(msg string) event.Payload {
 // shares a store with nodes that do.
 const errScheduleDisabled = "txco_schedule_disabled: this node has no scheduled store (add `scheduled` to --personalities, or point --scheduled-store at the fleet's shared store)"
 
-func scheduleOp(ctx context.Context, store *scheduled.Store, in []byte) (event.Payload, error) {
+// wake nudges the scheduled poller (chassis/server/personality/scheduled); it
+// may be nil, and a send never blocks.
+func scheduleOp(ctx context.Context, store *scheduled.Store, wake chan<- struct{}, in []byte) (event.Payload, error) {
 	if store == nil {
 		return scheduleErr(errScheduleDisabled), errors.New(errScheduleDisabled)
 	}
@@ -93,6 +101,12 @@ func scheduleOp(ctx context.Context, store *scheduled.Store, in []byte) (event.P
 	id, err := store.Enqueue(ctx, tenant, idKey, at, payload)
 	if err != nil {
 		return scheduleErr(err.Error()), err
+	}
+	if wake != nil && gjson.GetBytes(meta, "promptly").Bool() && !at.After(time.Now()) {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	}
 	raw, _ := sjson.Set(`{}`, "_schedule.id", id)
 	raw, _ = sjson.Set(raw, "_schedule.scheduled_at", at.UTC().Format(time.RFC3339))

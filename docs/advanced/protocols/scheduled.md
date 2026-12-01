@@ -24,6 +24,11 @@ EXEC "txco://schedule" WITH
   while the event is still pending **reschedules in place** (new time/payload) —
   no duplicate. Once it has fired, the key is spent.
 - **Cancel** a pending event: `EXEC "txco://schedule" WITH idempotency_key = "…", cancel = true`.
+- **Now, not next pass:** with `promptly = true` and a `schedule_at` already
+  due, the node that enqueued it wakes its poller and fires it at once.
+  Without it, a due event waits for the next poll pass, up to
+  `--scheduled-period`. A pass already under way finishes first. A node that
+  does not poll leaves it to the next pass of one that does.
 
 ## Firing
 
@@ -67,7 +72,7 @@ beginning `txco_schedule_disabled`.
 |---|---|---|
 | `--scheduled-store` | `sqlite` | Backend for the scheduled_events table |
 | `--scheduled-db-path` | `./chassis/data/scheduled.db` | Bundled SQLite store path |
-| `--scheduled-period` | `20` | Seconds between poll passes (worst-case firing latency past `schedule_at`) |
+| `--scheduled-period` | `20` | Seconds between poll passes (worst-case firing latency past `schedule_at`, unless put `promptly`) |
 | `--scheduled-max-inflight` | `32` | Concurrent fires per pass |
 | `--scheduled-stale-after` | `600` | Seconds before an abandoned claim is retried |
 | `--scheduled-retention` | `604800` | Seconds to keep terminal (done/failed) rows |
