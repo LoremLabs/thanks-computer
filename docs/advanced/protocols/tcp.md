@@ -168,6 +168,7 @@ listener speaks `line`, the protocol this page describes.
 |---|---|---|---|
 | `line` (default) | one event per newline-terminated line | `<stack>/_tcp` | `@src == "tcp"` |
 | `echo` | raw bytes written straight back; hangs up after 500 | `<stack>/_echo` | one `@src == "echo"` when the connection ends |
+| `irc` | an IRC network: sign-in with an id_token, channels, history — see [IRC](./irc.md) | `<stack>/_irc` | `@src == "irc"`: one per sign-in, JOIN, message and QUIT |
 
 The handler's name does three jobs, so that a port's protocol is the
 operator's choice and speaking it is each stack's:
@@ -207,13 +208,20 @@ openssl s_client -quiet -connect 127.0.0.1:7007 -servername shop.local.thanks.co
 A handler is Go, compiled into the chassis, registered at init:
 
 ```go
-func init() { tcp.RegisterHandler("irc", func(pu *processor.Unit) tcp.Handler { return &ircHandler{} }) }
+func init() {
+    tcp.RegisterHandler("irc", func(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
+        return &ircHandler{lim: env.Limits, notebooks: env.Notebook}, nil
+    })
+}
 
 func (h *ircHandler) ServeConn(ctx context.Context, rc tcp.RoutedConn) error {
     // rc.Conn is the decrypted stream; rc.Tenant / rc.Stack / rc.Host are trusted.
     res, err := rc.Emit(ctx, tcp.Event{Body: line, Facts: map[string]any{"cmd": "PRIVMSG"}})
-    if err != nil {
-        return err // rerouted, denied (*tcp.DeniedError), timed out, shutting down: hang up
+    switch {
+    case errors.Is(err, tcp.ErrRerouted), errors.Is(err, tcp.ErrStopping):
+        return err // the connection is over
+    case err != nil:
+        // this event failed (timed out, run failed, denied): say so, carry on
     }
     // read the stack's verdict from res.Payload — @irc.res.*
     return nil
@@ -225,8 +233,15 @@ func (h *ircHandler) ServeConn(ctx context.Context, rc tcp.RoutedConn) error {
 - `Emit` is the only way to run an event. It stamps the source, the
   connection facts and the pinned route itself — after the handler's
   facts, so a handler cannot displace them — re-checks the route, and
-  returns the run's result. Any error ends the connection.
-- One handler value serves all of a listener's connections concurrently.
+  returns the run's result. `ErrRerouted` and `ErrStopping` end the
+  connection; `ErrRunTimeout`, `ErrRunFailed` and a `*DeniedError` are
+  about one event, and the handler answers it in its protocol's words.
+  Facts under `res` are refused: `@irc.res.*` is the stack's answer.
+- The factory runs once per handler name, at start, so one handler value
+  serves every connection on every listener that names it, concurrently.
+  Its `tcp.Env` carries the head's limits, the node id, a logger, the
+  notebook store and a KV handle (nil when the node has none). A factory
+  error stops the node from starting.
   A panic in `ServeConn` costs that connection, not the chassis.
 - The stack's verdict for a new source needs its own author-writable
   subtree (`@irc.res.*`), allow-listed alongside `tcp.res` when the

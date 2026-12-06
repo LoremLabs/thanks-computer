@@ -32,8 +32,8 @@ func lingerClose(c net.Conn) {
 }
 
 func init() {
-	RegisterHandler(EchoHandler, func(pu *processor.Unit) Handler {
-		return &echoHandler{lim: parseLimits(pu)}
+	RegisterHandler(EchoHandler, func(_ *processor.Unit, env Env) (Handler, error) {
+		return &echoHandler{lim: env.Limits}, nil
 	})
 }
 
@@ -50,7 +50,7 @@ func init() {
 // reports to the stack under its own source — one `@src == "echo"` event
 // when the connection ends, carrying `@echo.bytes` and `@echo.reason`.
 type echoHandler struct {
-	lim limits
+	lim Limits
 }
 
 func (h *echoHandler) ServeConn(ctx context.Context, rc RoutedConn) error {
@@ -58,10 +58,10 @@ func (h *echoHandler) ServeConn(ctx context.Context, rc RoutedConn) error {
 	sent, reason := 0, "limit"
 	var failed error
 	for sent < echoLimit {
-		_ = rc.Conn.SetReadDeadline(time.Now().Add(h.lim.idleTimeout))
+		_ = rc.Conn.SetReadDeadline(time.Now().Add(h.lim.IdleTimeout))
 		n, err := rc.Conn.Read(buf[:echoLimit-sent])
 		if n > 0 {
-			_ = rc.Conn.SetWriteDeadline(time.Now().Add(h.lim.respTimeout))
+			_ = rc.Conn.SetWriteDeadline(time.Now().Add(h.lim.RespTimeout))
 			if _, werr := rc.Conn.Write(buf[:n]); werr != nil {
 				reason, failed = "error", werr
 				break

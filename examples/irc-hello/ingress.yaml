@@ -1,0 +1,10 @@
+# A plaintext listener has no hostname to route by, so for a local try
+# the operator names the stack outright. On a deployed network the
+# hostname (TLS SNI, or the edge's PROXY header) routes a connection into
+# the stack's `_irc` inlet instead, and this file isn't needed.
+ingress:
+  tcp:
+    listeners:
+      irc:
+        tenant: default
+        stack: chat/_irc

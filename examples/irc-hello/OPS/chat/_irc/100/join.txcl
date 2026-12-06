@@ -1,0 +1,8 @@
+# chat/_irc scope 100 — which channels exist: only #lobby.
+#
+# Unlike a sign-in, a JOIN, PRIVMSG or NOTICE goes ahead unless a rule
+# says otherwise: @irc.res.action = "deny", with an optional
+# @irc.res.reason the client is shown.
+WHEN @irc.cmd == "JOIN" && @irc.channel != "#lobby"
+  EMIT @irc.res.action = "deny",
+       @irc.res.reason = "this network has one channel, #lobby"

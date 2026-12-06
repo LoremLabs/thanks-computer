@@ -301,7 +301,7 @@ func TestDefaultJSONProjection(t *testing.T) {
 // TestOverLimitLineDropped — an oversized line is consumed and ignored;
 // the connection and the next line are unaffected.
 func TestOverLimitLineDropped(t *testing.T) {
-	h := newHarness(t, nil, func(c *TCPController) { c.lim.maxLine = 16 }, greetThenUpper)
+	h := newHarness(t, nil, func(c *TCPController) { c.lim.MaxLine = 16 }, greetThenUpper)
 	c, r := dial(t, h.addr)
 	readLineT(t, r) // greeting
 	big := strings.Repeat("z", 10_000) + "\n"

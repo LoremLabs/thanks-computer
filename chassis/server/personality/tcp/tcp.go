@@ -34,18 +34,19 @@ import (
 // consumed and dropped; the connection stays open.
 const MAX_MESSAGE_SIZE = units.MB * 10
 
-// limits are the parsed --tcp-* knobs.
-type limits struct {
-	connectTimeout    time.Duration // the connect run's rule response
-	respTimeout       time.Duration // each line's rule response (and our write)
-	idleTimeout       time.Duration // silence between lines
-	drainTimeout      time.Duration // Stop() waits this long for handlers to unwind
-	handshakeTimeout  time.Duration // TLS handshake (;tls) or PROXY header (;proxy=)
-	maxConns          int           // open connections on this node; 0 = unlimited
-	maxConnsPerTenant int           // open connections per routed tenant; 0 = unlimited
-	maxLine           int           // longest accepted line, bytes
-	connFuel          int64         // fuel charged per accepted connection; 0 = none
-	maxRunFuel        int64         // --max-fuel-per-request; bounds what one run is pre-charged
+// Limits are the parsed --tcp-* knobs. A handler gets the head's copy in
+// its Env.
+type Limits struct {
+	ConnectTimeout    time.Duration // the connect run's rule response
+	RespTimeout       time.Duration // each line's rule response (and our write)
+	IdleTimeout       time.Duration // silence between lines
+	DrainTimeout      time.Duration // Stop() waits this long for handlers to unwind
+	HandshakeTimeout  time.Duration // TLS handshake (;tls) or PROXY header (;proxy=)
+	MaxConns          int           // open connections on this node; 0 = unlimited
+	MaxConnsPerTenant int           // open connections per routed tenant; 0 = unlimited
+	MaxLine           int           // longest accepted line, bytes
+	ConnFuel          int64         // fuel charged per accepted connection; 0 = none
+	MaxRunFuel        int64         // --max-fuel-per-request; bounds what one run is pre-charged
 }
 
 // TCPController is the raw socket head. It owns every accepted net.Conn
@@ -66,7 +67,7 @@ type limits struct {
 type TCPController struct {
 	ctx   context.Context
 	pu    *processor.Unit
-	lim   limits
+	lim   Limits
 	specs []listenerSpec
 
 	// tlsConfig serves managed certificates by SNI for `;tls` listeners
@@ -79,6 +80,9 @@ type TCPController struct {
 	// resolver re-checks a pinned connection's route before each of its
 	// events (SetResolver). nil: nothing is re-checked.
 	resolver RouteResolver
+
+	// deps are the node's stores, for handlers' Env (SetDeps).
+	deps Deps
 
 	mu        sync.Mutex
 	listeners []net.Listener
@@ -172,7 +176,7 @@ func NewController(ctx context.Context, pu *processor.Unit) *TCPController {
 // falls back to its documented default (the websocket head's idiom);
 // config.Load already refuses to boot on an unparsable one, so the
 // fallback only matters for hand-built Units in tests.
-func parseLimits(pu *processor.Unit) limits {
+func parseLimits(pu *processor.Unit) Limits {
 	conf := pu.Conf
 	dur := func(name, v string, def time.Duration) time.Duration {
 		v = strings.TrimSpace(v)
@@ -189,17 +193,17 @@ func parseLimits(pu *processor.Unit) limits {
 		}
 		return d
 	}
-	return limits{
-		connectTimeout:    dur("tcp-connect-resp-timeout", conf.TCPConnectRespTimeout, 3*time.Second),
-		respTimeout:       dur("tcp-resp-timeout", conf.TCPRespTimeout, 10*time.Second),
-		idleTimeout:       dur("tcp-max-idle-timeout", conf.TCPMaxIdleTimeout, 5*time.Second),
-		drainTimeout:      dur("tcp-drain-timeout", conf.TCPDrainTimeout, 5*time.Second),
-		handshakeTimeout:  dur("tcp-handshake-timeout", conf.TCPHandshakeTimeout, 5*time.Second),
-		maxConns:          conf.TCPMaxConns,
-		maxConnsPerTenant: conf.TCPMaxConnsPerTenant,
-		maxLine:           MAX_MESSAGE_SIZE,
-		connFuel:          int64(max(conf.TCPConnFuel, 0)),
-		maxRunFuel:        int64(max(conf.MaxFuelPerRequest, 0)),
+	return Limits{
+		ConnectTimeout:    dur("tcp-connect-resp-timeout", conf.TCPConnectRespTimeout, 3*time.Second),
+		RespTimeout:       dur("tcp-resp-timeout", conf.TCPRespTimeout, 10*time.Second),
+		IdleTimeout:       dur("tcp-max-idle-timeout", conf.TCPMaxIdleTimeout, 5*time.Second),
+		DrainTimeout:      dur("tcp-drain-timeout", conf.TCPDrainTimeout, 5*time.Second),
+		HandshakeTimeout:  dur("tcp-handshake-timeout", conf.TCPHandshakeTimeout, 5*time.Second),
+		MaxConns:          conf.TCPMaxConns,
+		MaxConnsPerTenant: conf.TCPMaxConnsPerTenant,
+		MaxLine:           MAX_MESSAGE_SIZE,
+		ConnFuel:          int64(max(conf.TCPConnFuel, 0)),
+		MaxRunFuel:        int64(max(conf.MaxFuelPerRequest, 0)),
 	}
 }
 
@@ -221,6 +225,23 @@ func (tcp *TCPController) SetTLSConfig(t *tls.Config) { tcp.tlsConfig = t }
 // SetResolver wires the resolver the head re-checks pinned routes with.
 // Call before Start.
 func (tcp *TCPController) SetResolver(r RouteResolver) { tcp.resolver = r }
+
+// SetDeps hands the node's stores to the handlers, through their Env.
+// Call before Start.
+func (tcp *TCPController) SetDeps(d Deps) { tcp.deps = d }
+
+// env is what the factory of handler name is built with.
+func (tcp *TCPController) env(name string) Env {
+	return Env{
+		Name:     name,
+		Limits:   tcp.lim,
+		NodeID:   tcp.deps.NodeID,
+		Logger:   tcp.pu.Logger.With(zap.String("handler", name)),
+		Notebook: tcp.deps.Notebook,
+		KV:       tcp.deps.KV,
+		KVShared: tcp.deps.KVShared,
+	}
+}
 
 // WantsManagedTLS reports whether any listener needs the bundled cert
 // manager (`;tls` without `;self-signed`), so the server can build it.
@@ -266,6 +287,7 @@ func (tcp *TCPController) Start() {
 		return
 	}
 	seenNames := map[string]string{} // name -> first addr (for collision warning)
+	handlers := map[string]Handler{} // one per handler name, shared by its listeners
 	for _, spec := range tcp.specs {
 		if prev, dup := seenNames[spec.Name]; dup {
 			// Multiple listeners sharing a name still bind fine, but
@@ -297,7 +319,7 @@ func (tcp *TCPController) Start() {
 		}
 		// A no-op without `;proxy=`. The header read shares the handshake
 		// budget: both are "the peer has this long to say who it is".
-		l = edgeproxy.Wrap(l, spec.Proxy, tcp.lim.handshakeTimeout)
+		l = edgeproxy.Wrap(l, spec.Proxy, tcp.lim.HandshakeTimeout)
 		if cfg != nil {
 			l = tls.NewListener(l, cfg)
 		}
@@ -306,14 +328,18 @@ func (tcp *TCPController) Start() {
 		tcp.addrs = append(tcp.addrs, l.Addr())
 		tcp.mu.Unlock()
 
-		// parseListenerSpec already refused an unknown handler= name.
-		newHandler, err := lookupHandler(spec.Handler)
-		if err != nil {
-			tcp.pu.Logger.Fatal("tcp listener handler", zap.String("name", spec.Name), zap.String("err", err.Error()))
-		}
-		h := newHandler(tcp.pu)
-		if lh, ok := h.(*lineHandler); ok {
-			lh.lim = tcp.lim // the head's parsed knobs, not a second parse
+		h, ok := handlers[spec.Handler]
+		if !ok {
+			// parseListenerSpec already refused an unknown handler= name.
+			newHandler, err := lookupHandler(spec.Handler)
+			if err == nil {
+				h, err = newHandler(tcp.pu, tcp.env(spec.Handler))
+			}
+			if err != nil {
+				tcp.pu.Logger.Fatal("tcp listener handler", zap.String("name", spec.Name),
+					zap.String("handler", spec.Handler), zap.String("err", err.Error()))
+			}
+			handlers[spec.Handler] = h
 		}
 
 		tcp.pu.Logger.Info("tcp controller started",
@@ -404,7 +430,7 @@ func (tcp *TCPController) admit(c net.Conn, spec listenerSpec, h Handler) {
 func (tcp *TCPController) register(c *connection) bool {
 	tcp.mu.Lock()
 	defer tcp.mu.Unlock()
-	if tcp.lim.maxConns > 0 && len(tcp.conns) >= tcp.lim.maxConns {
+	if tcp.lim.MaxConns > 0 && len(tcp.conns) >= tcp.lim.MaxConns {
 		return false
 	}
 	tcp.conns[c] = struct{}{}
@@ -416,7 +442,7 @@ func (tcp *TCPController) register(c *connection) bool {
 func (tcp *TCPController) reserve(tenant string) bool {
 	tcp.mu.Lock()
 	defer tcp.mu.Unlock()
-	if tcp.lim.maxConnsPerTenant > 0 && tcp.perTenant[tenant] >= tcp.lim.maxConnsPerTenant {
+	if tcp.lim.MaxConnsPerTenant > 0 && tcp.perTenant[tenant] >= tcp.lim.MaxConnsPerTenant {
 		return false
 	}
 	tcp.perTenant[tenant]++
@@ -445,7 +471,7 @@ func (tcp *TCPController) handshake(c *connection) error {
 	if !ok {
 		return errors.New("tls listener produced a non-TLS connection")
 	}
-	ctx, cancel := context.WithTimeout(tcp.ctx, tcp.lim.handshakeTimeout)
+	ctx, cancel := context.WithTimeout(tcp.ctx, tcp.lim.HandshakeTimeout)
 	defer cancel()
 	if err := tc.HandshakeContext(ctx); err != nil {
 		return err
@@ -572,7 +598,7 @@ func (tcp *TCPController) serve(c *connection) {
 	tcp.stamp(b, c, "tcp")
 	// The connection's own cost rides its runs (meter): accepting it is
 	// charged here, on the connect run.
-	c.meter.add(tcp.lim.connFuel)
+	c.meter.add(tcp.lim.ConnFuel)
 	tcp.precharge(b, c)
 	payload := b.String()
 	if tcp.pu.Logger.Core().Enabled(zap.DebugLevel) {
@@ -588,7 +614,7 @@ func (tcp *TCPController) serve(c *connection) {
 	// was denied, failed, or asked to close — so adding a listener never
 	// forces every stack to write an accept rule. A `@tcp.res.write` here
 	// is the greeting; nothing else is echoed.
-	res, err := tcp.dispatch(c, "tcp", payload, tcp.lim.connectTimeout)
+	res, err := tcp.dispatch(c, "tcp", payload, tcp.lim.ConnectTimeout)
 	if err != nil {
 		tcp.decided(c, "failed")
 		return
@@ -599,7 +625,7 @@ func (tcp *TCPController) serve(c *connection) {
 		return
 	}
 	v := verdictWriter{
-		conn: c, rid: c.rid, logger: tcp.pu.Logger, timeout: tcp.lim.respTimeout,
+		conn: c, rid: c.rid, logger: tcp.pu.Logger, timeout: tcp.lim.RespTimeout,
 		hidePrivate: !strings.Contains(tcp.pu.Conf.WebDebug, "SHOW_PRIVATE_VARS"),
 	}
 	c.tenant, c.stack = res.Tenant, res.Stack
@@ -728,6 +754,13 @@ func (tcp *TCPController) emit(ctx context.Context, c *connection, ev Event) (ev
 	if src == "tcp" && len(ev.Facts) > 0 {
 		return event.DispatchResult{}, errors.New("tcp: the line handler has no facts of its own; @tcp.* is the head's")
 	}
+	for k := range ev.Facts {
+		// `@<src>.res.*` is where rules answer: a handler that put facts
+		// there would be writing the stack's verdict for it.
+		if k == "res" || strings.HasPrefix(k, "res.") {
+			return event.DispatchResult{}, errors.New("tcp: handler facts may not go under res; @" + src + ".res.* is the stack's answer")
+		}
+	}
 	if c.revalidate {
 		// A transient lookup failure is not evidence the route changed;
 		// the next event asks again.
@@ -755,7 +788,7 @@ func (tcp *TCPController) emit(ctx context.Context, c *connection, ev Event) (ev
 	b.Set("_txc.route.hostname_verified", c.route.HostnameVerified)
 	b.Set("_txc.route.to", c.route.Stack+"/0")
 
-	res, err := tcp.dispatchCtx(ctx, c, src, b.String(), tcp.lim.respTimeout)
+	res, err := tcp.dispatchCtx(ctx, c, src, b.String(), tcp.lim.RespTimeout)
 	if err != nil {
 		return event.DispatchResult{}, err
 	}
@@ -790,12 +823,6 @@ func (tcp *TCPController) decided(c *connection, decision string) {
 		zap.String("decision", decision))
 }
 
-var (
-	errStopping   = errors.New("shutdown")
-	errRunTimeout = errors.New("response timeout")
-	errRunFailed  = errors.New("run failed")
-)
-
 // dispatch runs one event through the bus and waits for the bus loop's
 // DispatchResult. An error means the connection is finished: the run
 // timed out, the chassis is shutting down, or the pipeline failed.
@@ -807,7 +834,7 @@ func (tcp *TCPController) dispatch(c *connection, src, payload string, timeout t
 // tcp.ctx so chassis shutdown cancels an in-flight wait either way.
 func (tcp *TCPController) dispatchCtx(parent context.Context, c *connection, src, payload string, timeout time.Duration) (event.DispatchResult, error) {
 	if tcp.stopping.Load() {
-		return event.DispatchResult{}, errStopping
+		return event.DispatchResult{}, ErrStopping
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
@@ -831,7 +858,7 @@ func (tcp *TCPController) dispatchCtx(parent context.Context, c *connection, src
 	case res := <-resCh:
 		if res.Err != nil {
 			tcp.pu.Logger.Warn("tcp run failed", zap.String("rid", c.rid), zap.String("err", res.Err.Error()))
-			return event.DispatchResult{}, errRunFailed
+			return event.DispatchResult{}, ErrRunFailed
 		}
 		if tcp.pu.Logger.Core().Enabled(zap.DebugLevel) {
 			tcp.pu.Logger.Debug("tcp res", zap.String("response", res.Payload.Raw),
@@ -846,9 +873,9 @@ func (tcp *TCPController) dispatchCtx(parent context.Context, c *connection, src
 // waitErr names why a wait on the bus ended early.
 func (tcp *TCPController) waitErr() error {
 	if tcp.ctx.Err() != nil {
-		return errStopping
+		return ErrStopping
 	}
-	return errRunTimeout
+	return ErrRunTimeout
 }
 
 // Stop closes the listeners, then every open connection, and waits for
@@ -885,11 +912,11 @@ func (tcp *TCPController) Stop() {
 	select {
 	case <-done:
 		tcp.pu.Logger.Info("tcp controller stopped", zap.Int("connections_closed", len(live)))
-	case <-time.After(tcp.lim.drainTimeout):
+	case <-time.After(tcp.lim.DrainTimeout):
 		tcp.mu.Lock()
 		left := len(tcp.conns)
 		tcp.mu.Unlock()
 		tcp.pu.Logger.Warn("tcp drain timeout; abandoning stragglers",
-			zap.Duration("drain_timeout", tcp.lim.drainTimeout), zap.Int("connections", left))
+			zap.Duration("drain_timeout", tcp.lim.DrainTimeout), zap.Int("connections", left))
 	}
 }

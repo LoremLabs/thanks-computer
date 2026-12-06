@@ -11,8 +11,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 
 	"github.com/loremlabs/thanks-computer/chassis/admission"
 	"github.com/loremlabs/thanks-computer/chassis/config"
@@ -26,7 +28,7 @@ import (
 var helloServe atomic.Value // func(context.Context, RoutedConn) error
 
 func init() {
-	RegisterHandler("hello", func(*processor.Unit) Handler { return helloHandler{} })
+	RegisterHandler("hello", func(*processor.Unit, Env) (Handler, error) { return helloHandler{}, nil })
 }
 
 type helloHandler struct{}
@@ -339,10 +341,90 @@ func TestRegisterHandlerRefusesBadNames(t *testing.T) {
 					t.Errorf("RegisterHandler(%q) must panic", name)
 				}
 			}()
-			RegisterHandler(name, func(*processor.Unit) Handler { return helloHandler{} })
+			RegisterHandler(name, func(*processor.Unit, Env) (Handler, error) { return helloHandler{}, nil })
 		}()
 	}
 	if got := handlerInlet("line") + " " + handlerInlet("echo") + " " + handlerSrc("line") + " " + handlerSrc("echo"); got != "_tcp _echo tcp echo" {
 		t.Errorf("name mapping = %q", got)
+	}
+}
+
+// "built" counts its factory's runs and keeps the Env it was given.
+var (
+	builtN   atomic.Int32
+	builtEnv atomic.Value // Env
+)
+
+func init() {
+	RegisterHandler("built", func(_ *processor.Unit, env Env) (Handler, error) {
+		builtN.Add(1)
+		builtEnv.Store(env)
+		return helloHandler{}, nil
+	})
+}
+
+// TestHandlerBuiltOncePerNameWithDeps — the factory runs once per handler
+// name, however many listeners name it, so an edge door and a dev door
+// share one handler's state; and it gets the head's limits and the
+// node's stores, as SetDeps handed them over.
+func TestHandlerBuiltOncePerNameWithDeps(t *testing.T) {
+	builtN.Store(0)
+	conf := config.Config{
+		Personalities:  "tcp",
+		TCPListenAddrs: []string{"a=127.0.0.1:0;handler=built", "b=127.0.0.1:0;handler=built"},
+		TCPRespTimeout: "7s",
+	}
+	pu := &processor.Unit{Conf: conf, Logger: zap.NewNop(), Bus: make(chan *event.Envelope)}
+	ctx, cancel := context.WithCancel(context.Background())
+	ctrl := NewController(ctx, pu)
+	ctrl.SetDeps(Deps{NodeID: "node-a", KVShared: true})
+	ctrl.Start()
+	t.Cleanup(func() { cancel(); ctrl.Stop() })
+
+	if n := len(ctrl.Addrs()); n != 2 {
+		t.Fatalf("bound %d listeners, want 2", n)
+	}
+	if n := builtN.Load(); n != 1 {
+		t.Fatalf("factory ran %d times for two listeners, want once", n)
+	}
+	env := builtEnv.Load().(Env)
+	if env.Name != "built" || env.NodeID != "node-a" || !env.KVShared || env.Logger == nil {
+		t.Errorf("env = %+v", env)
+	}
+	if env.Limits.RespTimeout != 7*time.Second {
+		t.Errorf("env.Limits.RespTimeout = %v, want the head's parsed 7s", env.Limits.RespTimeout)
+	}
+}
+
+// TestHandlerFactsUnderResRefused — `@<src>.res.*` is the stack's
+// answer, so the head refuses an event whose handler facts go there,
+// without a run, and the connection carries on.
+func TestHandlerFactsUnderResRefused(t *testing.T) {
+	helloServe.Store(func(ctx context.Context, rc RoutedConn) error {
+		for _, facts := range []map[string]any{{"res": map[string]any{"action": "allow"}}, {"res.action": "allow"}} {
+			if _, err := rc.Emit(ctx, Event{Facts: facts}); err == nil {
+				fmt.Fprintf(rc.Conn, "accepted %v\n", facts)
+				return nil
+			}
+		}
+		if _, err := rc.Emit(ctx, Event{Facts: map[string]any{"result": "fine"}}); err != nil {
+			return err
+		}
+		_, err := rc.Conn.Write([]byte("refused, then ran\n"))
+		return err
+	})
+	var runs atomic.Int32
+	h := newHarness(t, withHandler("hello"), nil, func(env *event.Envelope) event.DispatchResult {
+		if env.Src != "tcp" {
+			runs.Add(1)
+		}
+		return inHello(verdict("", ""))
+	})
+	_, r := dial(t, h.addr)
+	if got := readLineT(t, r); got != "refused, then ran\n" {
+		t.Fatalf("got %q", got)
+	}
+	if n := runs.Load(); n != 1 {
+		t.Errorf("%d runs, want 1: a refused event must not reach the pipeline", n)
 	}
 }

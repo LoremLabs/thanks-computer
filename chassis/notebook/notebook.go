@@ -120,10 +120,13 @@ type AppendReq struct {
 // AppendResult reports the entry's position. Existed means the object_key
 // was already recorded: Seq and At are the ORIGINAL row's and nothing was
 // written, so a retry is observationally identical to the first success.
+// Generation is the notebook's, as a Cursor carries it: (Generation, Seq)
+// names the entry for good, since a delete and recreate starts a new one.
 type AppendResult struct {
-	Seq     int64
-	At      time.Time
-	Existed bool
+	Seq        int64
+	Generation int64
+	At         time.Time
+	Existed    bool
 }
 
 // Cursor is a position in a notebook. On the wire it is an opaque string

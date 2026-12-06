@@ -1,0 +1,9 @@
+# chat scope 100 — the stack's web front door says where the chat is.
+# The IRC rules are in the `_irc` inlet beside this, and never see an
+# HTTP request.
+WHEN @web.req.url.path == "/"
+  EMIT @web.res.status = 200,
+       @web.res.headers.content-type.0 = "text/plain; charset=utf-8",
+       @web.res.body = b64"This stack serves IRC on its hostname. Sign in with SASL PLAIN, an id_token as the password, and join #lobby.
+",
+       @halt = true

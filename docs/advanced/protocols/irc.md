@@ -1,0 +1,136 @@
+# IRC — a chat network on a stack's hostname
+
+_The `irc` handler serves IRC on the [TCP head](./tcp.md): any IRC client
+connects to a stack's hostname, signs in with an OpenID Connect id_token, and
+chats. Each sign-in, JOIN and message is one bounded run of the stack's `_irc`
+inlet before anything happens, so who may enter, which channels exist and what
+may be said are the stack's rules. What is said is kept in a notebook per
+channel, in order, and replayed with `CHATHISTORY`._
+
+Status: one node. Several nodes sharing one network (a relay between them,
+presence across them) is the next step; until then run the `irc` listener on
+one node.
+
+## Turning it on
+
+Give a TCP listener the handler, and say which id_tokens it accepts:
+
+```sh
+txco serve --personalities web,admin,tcp \
+  --tcp-listen-addrs "irc=:6697;tls;handler=irc" \
+  --irc-oidc-issuers "https://auth.ident.agency=pause"
+```
+
+The handler needs the node's notebook store (history) and KV store (nick
+bindings); without either it refuses to start. On one node any store works;
+the KV store must be shared (`--kvstore redis`) once several nodes serve one
+network.
+
+A connection is routed like any on the TCP head: by hostname (TLS SNI, or the
+edge's PROXY header) into `<stack>/_irc`, or for a plaintext local listener by
+the listener's name in the ingress YAML:
+
+```yaml
+ingress:
+  tcp:
+    listeners:
+      irc:
+        tenant: default
+        stack: chat/_irc
+```
+
+The network is the tenant: channels and nick bindings are shared by every
+stack and hostname of the tenant.
+
+| Flag | Default | |
+|---|---|---|
+| `--irc-oidc-issuers` | none | `ISSUER=AUD\|AUD,…` — the issuers whose id_tokens are accepted, each with the audiences (OAuth client ids) it is accepted for. https only, or http on a loopback address. Empty: every sign-in is refused |
+| `--irc-ping-interval` | `30s` | a quiet connection is sent a PING |
+| `--irc-ping-timeout` | `30s` | …and closed if nothing comes back within this |
+| `--irc-sendq` | `1024` | lines queued for a slow client before it is dropped |
+| `--irc-history-ttl` | `720h` | how long a channel keeps what was said |
+
+## Signing in
+
+There is one way in: **SASL PLAIN**, with the nick asked for as the login and
+an **id_token as the password**. A client that registers without signing in is
+told so (`904`) and disconnected. In order:
+
+1. The token is verified in Go before any run: its signature against the
+   issuer's keys (found by OpenID discovery, cached, refetched for an unknown
+   `kid` at most once a minute), `exp`, `sub`, and an issuer and audience
+   listed in `--irc-oidc-issuers`. Keys are never fetched from an issuer not
+   listed, and a token for another application never reaches a stack.
+2. The stack's `_irc` inlet runs with `@irc.cmd == "LOGIN"`. **Signing in fails
+   closed**: it goes ahead only on `@irc.res.action = "allow"`. No verdict, a
+   failed run and a timed-out run all refuse (`904`).
+3. The nick is bound to the identity: on its first sign-in, the one it asked
+   for, if nobody holds it (`902` if somebody does); after that, always that
+   one, whatever it asks for. The account name is the nick.
+
+Three failed sign-ins on one connection close it.
+
+**The token stays in the handler.** It is not a fact, a body, a log line, an
+error message or part of a trace, whatever the trace settings.
+
+```txcl
+WHEN @irc.cmd == "LOGIN" && @irc.aud == "pause"
+  EMIT @irc.res.action = "allow"
+```
+
+## Events
+
+Every event runs `<stack>/_irc` with `@src == "irc"`, its facts under
+`@irc.*`, and the connection's `@tcp.*` facts beside them. The stack answers
+under `@irc.res.*`.
+
+| `@irc.cmd` | Facts | Verdict | Without a verdict |
+|---|---|---|---|
+| `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in) | `action = "allow"`; `reason` is shown on a refusal | refused |
+| `JOIN` | `channel`, `account`, `nick` | `action = "deny"`, `reason` → `474` | joins |
+| `PRIVMSG`, `NOTICE` | `target` (the channel), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
+| `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
+
+A JOIN of several channels is one run per channel. A failed or timed-out run
+other than a sign-in refuses that one command and keeps the connection: a JOIN
+or PRIVMSG is answered `FAIL <cmd> TEMPORARILY_UNAVAILABLE`, and a NOTICE,
+which by IRC convention gets no reply, is dropped.
+
+```txcl
+# One channel only.
+WHEN @irc.cmd == "JOIN" && @irc.channel != "#lobby"
+  EMIT @irc.res.action = "deny",
+       @irc.res.reason = "this network has one channel, #lobby"
+```
+
+Fan-out costs fuel beyond the run: about one per 20 deliveries, charged to the
+sender's next event.
+
+## What a client gets
+
+- Commands: `CAP` (302), `AUTHENTICATE`, `NICK`, `USER`, `PING`/`PONG`,
+  `JOIN`, `PART`, `PRIVMSG`, `NOTICE`, `NAMES`, `CHATHISTORY LATEST`, `QUIT`,
+  and minimal `MODE`, `WHO`, `WHOIS`, `TOPIC`, `AWAY` and `LIST` replies.
+- Capabilities: `sasl` (PLAIN), `server-time`, `message-tags`, `echo-message`,
+  `batch`, `draft/chathistory`, `account-tag`, `multi-prefix`.
+- Every message carries a `msgid`, and `account` and `time` tags for clients
+  that asked for them.
+- **Presence follows the account, not the connection.** One account may be
+  connected several times; others see it join a channel when its first
+  connection does, and leave when its last one does. A second connection, or
+  one dropping while another stays, shows them nothing.
+- Names: a nick is 2–16 of `A-Z a-z 0-9 _ -`, starting with a letter; a
+  channel is `#` and up to 49 of `A-Z a-z 0-9 _ . -`; case-insensitive (ASCII).
+  Text must be UTF-8 without control characters, bar IRC's formatting codes.
+
+## History
+
+Each channel's messages go to a notebook in the chassis-reserved `_txc.irc`
+namespace, which no rule can append to or delete, with the
+`--irc-history-ttl` expiry. Members hear messages in log order, each once.
+`CHATHISTORY LATEST <channel> * <n>` (up to 100) answers in a `chathistory`
+batch; `CHATHISTORY LATEST <channel> msgid=<id> <n>` or `timestamp=<t>`
+returns what came after.
+
+See [`examples/irc-hello`](../../../examples/irc-hello/) for a stack to try it
+with.

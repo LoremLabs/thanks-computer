@@ -1,0 +1,8 @@
+# examples/irc-hello — an IRC network on one stack: sign-in with an
+# id_token, one channel, history. See README.md.
+target: dev
+
+targets:
+  dev:
+    chassis: http://localhost:8081
+    mock: allow

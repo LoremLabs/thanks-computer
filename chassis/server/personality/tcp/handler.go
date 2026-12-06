@@ -8,7 +8,11 @@ import (
 	"sort"
 	"strconv"
 
+	"go.uber.org/zap"
+
 	"github.com/loremlabs/thanks-computer/chassis/event"
+	"github.com/loremlabs/thanks-computer/chassis/kv"
+	"github.com/loremlabs/thanks-computer/chassis/notebook"
 	"github.com/loremlabs/thanks-computer/chassis/processor"
 )
 
@@ -20,7 +24,10 @@ import (
 // routing outcome, and turns protocol traffic into events with
 // RoutedConn.Emit.
 //
-// One Handler serves every connection on its listener, concurrently.
+// One Handler serves every connection on every listener that names it,
+// concurrently: the factory runs once per handler name, so two doors (an
+// edge-only `;proxy=` listener and a dev listener, say) share one
+// handler and whatever state it keeps.
 // ServeConn returns when the connection is finished — nil for an ordinary
 // end (the peer hung up, the protocol said goodbye), an error naming why
 // otherwise; the head logs it and closes the socket either way. ctx is
@@ -30,8 +37,40 @@ type Handler interface {
 	ServeConn(ctx context.Context, rc RoutedConn) error
 }
 
-// HandlerFactory builds a listener's Handler at bind time.
-type HandlerFactory func(pu *processor.Unit) Handler
+// HandlerFactory builds a handler once, at Start, from the node's Env. An
+// error stops the node from starting, as a port it cannot bind does.
+type HandlerFactory func(pu *processor.Unit, env Env) (Handler, error)
+
+// Env is what a handler is built with: the head's parsed knobs and the
+// node's shared stores, as the server wired them (TCPController.SetDeps).
+// A store is nil when the node has none configured; a handler that needs
+// one says so in its factory's error.
+type Env struct {
+	// Name is the handler's registered name: its `@src` and, prefixed
+	// with `_`, its inlet.
+	Name   string
+	Limits Limits
+	// NodeID names this node to its peers (--fqdn, else the hostname).
+	NodeID string
+	Logger *zap.Logger
+	// Notebook is the node's notebook store: shared across nodes on a
+	// Postgres backend, node-local on the bundled SQLite one.
+	Notebook *notebook.Store
+	// KV is the tenant-scoped key-value store, without a value cap or a
+	// TTL clamp: the chassis's own view, as the websocket directory uses.
+	// KVShared says it is shared across nodes (redis); a node-local one
+	// (boltdb) only ever sees this node's writes.
+	KV       *kv.KV
+	KVShared bool
+}
+
+// Deps are the node's stores, handed to the controller before Start.
+type Deps struct {
+	NodeID   string
+	Notebook *notebook.Store
+	KV       *kv.KV
+	KVShared bool
+}
 
 // LineHandler is the default handler: the newline-delimited protocol the
 // head has always spoken.
@@ -67,8 +106,14 @@ type RoutedConn struct {
 	// waits for the outcome. The event enters the stack the connection is
 	// pinned to — the route is pre-stamped, not re-decided per event —
 	// after the head has checked that route still stands; admission still
-	// runs on every event. Any error means the connection is over:
-	// ErrRerouted, a *DeniedError, a timeout, a failed run, shutdown.
+	// runs on every event.
+	//
+	// Two errors mean the connection is over: ErrRerouted (its route no
+	// longer stands) and ErrStopping (the node is shutting down). The
+	// rest are about this one event, and a handler may answer it in its
+	// protocol's words and carry on: ErrRunTimeout, ErrRunFailed, a
+	// *DeniedError (admission refused it; a handler for a protocol with
+	// no way to say so closes). The line handler closes on any error.
 	Emit func(ctx context.Context, ev Event) (event.DispatchResult, error)
 
 	// AddFuel charges the connection for work the handler does itself,
@@ -103,6 +148,14 @@ type Event struct {
 // ErrRerouted ends a connection whose route no longer stands: its inlet
 // was deactivated, its hostname revoked or re-bound, its tenant removed.
 var ErrRerouted = errors.New("rerouted")
+
+// The other errors Emit returns. ErrStopping ends the connection too;
+// ErrRunTimeout and ErrRunFailed are about one event (see RoutedConn.Emit).
+var (
+	ErrStopping   = errors.New("shutdown")
+	ErrRunTimeout = errors.New("response timeout")
+	ErrRunFailed  = errors.New("run failed")
+)
 
 // DeniedError is the admission gate refusing one event (a suspended
 // tenant, a rate limit). The handler says so in its protocol's words and

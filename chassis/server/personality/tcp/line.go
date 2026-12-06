@@ -17,8 +17,8 @@ import (
 )
 
 func init() {
-	RegisterHandler(LineHandler, func(pu *processor.Unit) Handler {
-		return &lineHandler{pu: pu, lim: parseLimits(pu)}
+	RegisterHandler(LineHandler, func(pu *processor.Unit, env Env) (Handler, error) {
+		return &lineHandler{pu: pu, lim: env.Limits}, nil
 	})
 }
 
@@ -26,7 +26,7 @@ func init() {
 // line is one bounded event, and the stack answers on `@tcp.res.*`.
 type lineHandler struct {
 	pu  *processor.Unit
-	lim limits
+	lim Limits
 }
 
 func (h *lineHandler) ServeConn(ctx context.Context, rc RoutedConn) error {
@@ -35,10 +35,10 @@ func (h *lineHandler) ServeConn(ctx context.Context, rc RoutedConn) error {
 	// would drop whatever it had buffered past the newline).
 	r := bufio.NewReader(rc.Conn)
 	for {
-		if err := rc.Conn.SetReadDeadline(time.Now().Add(h.lim.idleTimeout)); err != nil {
+		if err := rc.Conn.SetReadDeadline(time.Now().Add(h.lim.IdleTimeout)); err != nil {
 			return err
 		}
-		line, over, err := readLine(r, h.lim.maxLine)
+		line, over, err := readLine(r, h.lim.MaxLine)
 		if err != nil {
 			var ne net.Error
 			switch {
@@ -51,7 +51,7 @@ func (h *lineHandler) ServeConn(ctx context.Context, rc RoutedConn) error {
 		}
 		if over {
 			h.pu.Logger.Warn("tcp line over limit; dropped",
-				zap.String("rid", rc.RID), zap.Int("max_bytes", h.lim.maxLine))
+				zap.String("rid", rc.RID), zap.Int("max_bytes", h.lim.MaxLine))
 			continue
 		}
 		h.pu.Logger.Debug("tcp read message", zap.String("rid", rc.RID))
@@ -77,7 +77,7 @@ func (h *lineHandler) verdicts(rc RoutedConn) verdictWriter {
 		conn:        rc.Conn,
 		rid:         rc.RID,
 		logger:      h.pu.Logger,
-		timeout:     h.lim.respTimeout,
+		timeout:     h.lim.RespTimeout,
 		hidePrivate: !strings.Contains(h.pu.Conf.WebDebug, "SHOW_PRIVATE_VARS"),
 	}
 }

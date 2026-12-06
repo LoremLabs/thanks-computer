@@ -98,6 +98,7 @@ import (
 	gitp "github.com/loremlabs/thanks-computer/chassis/server/personality/git"
 	imapp "github.com/loremlabs/thanks-computer/chassis/server/personality/imap"
 	ippp "github.com/loremlabs/thanks-computer/chassis/server/personality/ipp"
+	_ "github.com/loremlabs/thanks-computer/chassis/server/personality/irc" // registers the "irc" tcp handler
 	"github.com/loremlabs/thanks-computer/chassis/server/personality/lmtp"
 	mailmapp "github.com/loremlabs/thanks-computer/chassis/server/personality/mailmap"
 	scheduledp "github.com/loremlabs/thanks-computer/chassis/server/personality/scheduled"
@@ -2980,6 +2981,18 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// asks it again before each later event, so a connection does not
 	// outlive its inlet (tcp.pin).
 	tcpCtrl.SetResolver(resolver)
+	// What protocol handlers are built with (tcp.Env): the notebook store
+	// and a KV handle with no TTL clamp (--kv-max-ttl guards authors'
+	// keys, not the chassis's own leases), as the websocket directory has.
+	tcpDeps := tcp.Deps{
+		NodeID:   resolveUsageNodeID(conf.Fqdn),
+		Notebook: notebookStore,
+		KVShared: conf.KVStore == redisstore.StoreName,
+	}
+	if kv != nil {
+		tcpDeps.KV = kvstore.New(kv, 0, 0)
+	}
+	tcpCtrl.SetDeps(tcpDeps)
 	tcpWantsManagedCert := tcpCtrl.WantsManagedTLS()
 	imapCtrl := imapp.NewController(ctx, pu, imapStore)
 	imapCtrl.SetAuth(logins)

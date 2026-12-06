@@ -32,6 +32,9 @@ func TestAuthorMayWrite(t *testing.T) {
 		{"_txc.grant.res", true},
 		{"_txc.grant.res.allow", true},
 		{"_txc.grant.res.reason", true},
+		{"_txc.irc.res", true},
+		{"_txc.irc.res.action", true},
+		{"_txc.irc.res.reason", true},
 
 		// reserved
 		{"_txc", false},
@@ -55,6 +58,9 @@ func TestAuthorMayWrite(t *testing.T) {
 		{"_txc.grant.secret.pull", false},
 		{"_txc.grant.resx", false},   // lookalike leaf
 		{"_txc.grant.result", false}, // …and a longer one
+		{"_txc.irc.text", false},     // a fact the handler stamped
+		{"_txc.irc.account", false},  // …which a rule can't rewrite
+		{"_txc.irc.resx", false},
 		{`_txc.grant\.res.allow`, false},
 		{"_txc.web", false}, // parent of an allowed subtree
 		{"_txc.web.req.url", false},

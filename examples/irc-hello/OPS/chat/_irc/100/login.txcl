@@ -1,0 +1,12 @@
+# chat/_irc scope 100 — who may sign in.
+#
+# A sign-in reaches this run only after the chassis has verified the
+# id_token: its signature, its expiry, and an issuer and audience listed
+# in --irc-oidc-issuers. Its claims arrive as @irc.iss, @irc.sub and
+# @irc.aud, with @irc.nick, the nick the identity will have (@irc.new is
+# true on its first sign-in, when that nick gets bound to it).
+#
+# Signing in fails closed: without @irc.res.action = "allow" the sign-in
+# is refused. Here: tokens issued for pause.
+WHEN @irc.cmd == "LOGIN" && @irc.aud == "pause"
+  EMIT @irc.res.action = "allow"

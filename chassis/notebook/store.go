@@ -216,9 +216,10 @@ func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.R
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit; also ends the duplicate early-return
 
 	// 1. Lock the head row for the rest of the transaction.
-	lockQ := s.rb(`SELECT ttl_secs FROM notebooks WHERE notebook_id = ?` + s.dialect.LockClause())
+	lockQ := s.rb(`SELECT ttl_secs, generation FROM notebooks WHERE notebook_id = ?` + s.dialect.LockClause())
 	var headTTL sql.NullInt64
-	err = tx.QueryRowContext(ctx, lockQ, id).Scan(&headTTL)
+	var gen int64
+	err = tx.QueryRowContext(ctx, lockQ, id).Scan(&headTTL, &gen)
 	if errors.Is(err, sql.ErrNoRows) {
 		// 2. First append: create the head. DO NOTHING absorbs a concurrent
 		// creator without an error (a plain INSERT would abort the Postgres
@@ -226,7 +227,7 @@ func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.R
 		// no row lock, and a no-op'd one means someone else's row is the one
 		// to lock — so re-run the locking SELECT; under READ COMMITTED it
 		// sees the winner's committed row.
-		gen, gerr := newGeneration()
+		fresh, gerr := newGeneration()
 		if gerr != nil {
 			return AppendResult{}, fmt.Errorf("generation: %w", gerr)
 		}
@@ -234,10 +235,10 @@ func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.R
 			INSERT INTO notebooks (notebook_id, tenant, namespace, name, generation, next_seq, ttl_secs, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)
 			ON CONFLICT (notebook_id) DO NOTHING`),
-			id, ref.Tenant, ref.Namespace, ref.Name, gen, at, at); err != nil {
+			id, ref.Tenant, ref.Namespace, ref.Name, fresh, at, at); err != nil {
 			return AppendResult{}, fmt.Errorf("create head: %w", err)
 		}
-		err = tx.QueryRowContext(ctx, lockQ, id).Scan(&headTTL)
+		err = tx.QueryRowContext(ctx, lockQ, id).Scan(&headTTL, &gen)
 	}
 	if err != nil {
 		return AppendResult{}, fmt.Errorf("lock head: %w", err)
@@ -263,7 +264,7 @@ func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.R
 			}
 		default:
 			t, _ := ParseAt(atStr)
-			return AppendResult{Seq: seq, At: t, Existed: true}, nil
+			return AppendResult{Seq: seq, Generation: gen, At: t, Existed: true}, nil
 		}
 	}
 
@@ -300,7 +301,7 @@ func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.R
 	if err := tx.Commit(); err != nil {
 		return AppendResult{}, fmt.Errorf("commit: %w", err)
 	}
-	return AppendResult{Seq: seq, At: now}, nil
+	return AppendResult{Seq: seq, Generation: gen, At: now}, nil
 }
 
 // appendFast is appendOnce's common case — the head exists, the entry
@@ -346,18 +347,20 @@ func (s *Store) appendFast(ctx context.Context, ref Ref, typ string, data json.R
 		args = append(args, id, key)
 	}
 	q.WriteString(`
-		RETURNING next_seq - 1 AS seq
-	)
+		RETURNING next_seq - 1 AS seq, generation
+	), entry AS (
 	INSERT INTO notebook_entries (notebook_id, seq, at, type, data, object_key, expires_at)
 	SELECT CAST(? AS TEXT), head.seq, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT) FROM head
-	RETURNING seq`)
+	RETURNING seq
+	)
+	SELECT entry.seq, head.generation FROM entry, head`)
 	args = append(args, id, at, typ, string(data), key, expires)
 
-	var seq int64
-	err := s.db.QueryRowContext(ctx, s.rb(q.String()), args...).Scan(&seq)
+	var seq, gen int64
+	err := s.db.QueryRowContext(ctx, s.rb(q.String()), args...).Scan(&seq, &gen)
 	switch {
 	case err == nil:
-		return AppendResult{Seq: seq, At: now}, true, nil
+		return AppendResult{Seq: seq, Generation: gen, At: now}, true, nil
 	case errors.Is(err, sql.ErrNoRows), s.dialect.IsUniqueViolationGeneric(err), pgRolledBack(err):
 		return AppendResult{}, false, nil
 	}

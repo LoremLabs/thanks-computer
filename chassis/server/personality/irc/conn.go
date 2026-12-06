@@ -1,0 +1,1085 @@
+package irc
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ergochat/irc-go/ircmsg"
+	"github.com/ergochat/irc-go/ircutils"
+	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+
+	"github.com/loremlabs/thanks-computer/chassis/notebook"
+	"github.com/loremlabs/thanks-computer/chassis/oidc"
+	"github.com/loremlabs/thanks-computer/chassis/server/personality/tcp"
+)
+
+const (
+	// maxLine bounds a client's line, tags included (IRCv3: 4096 bytes of
+	// client tags plus the 512-byte message).
+	maxLine = 8704
+	// maxBody is the classic line limit, which applies to everything but
+	// tags, in both directions.
+	maxBody = 512
+	// maxSASL bounds a decoded SASL response: an id_token and two nicks.
+	maxSASL = oidc.MaxTokenBytes + 64
+	// maxChannels a connection may be in (CHANLIMIT).
+	maxChannels = 20
+	// maxJoinTargets per JOIN (TARGMAX).
+	maxJoinTargets = 10
+	// historyMax is the most lines one CHATHISTORY returns (CHATHISTORY=).
+	historyMax = 100
+)
+
+// The capabilities offered. sasl is a prerequisite for signing in at all.
+type capBit uint32
+
+const (
+	capSASL capBit = 1 << iota
+	capServerTime
+	capMessageTags
+	capEchoMessage
+	capBatch
+	capChathistory
+	capAccountTag
+	capMultiPrefix
+)
+
+var capNames = map[string]capBit{
+	"sasl": capSASL, "server-time": capServerTime, "message-tags": capMessageTags,
+	"echo-message": capEchoMessage, "batch": capBatch, "draft/chathistory": capChathistory,
+	"account-tag": capAccountTag, "multi-prefix": capMultiPrefix,
+}
+
+const capList = "account-tag batch draft/chathistory echo-message message-tags multi-prefix sasl server-time"
+
+// errQuit ends the connection in good order.
+var errQuit = errors.New("quit")
+
+// client is one connection. Its fields are its reader goroutine's, except
+// those marked: other connections' goroutines deliver to it through
+// enqueue, and read rc, account and caps.
+type client struct {
+	srv  *server
+	ctx  context.Context
+	rc   tcp.RoutedConn // read by others
+	log  *zap.Logger
+	host string // the server's name, as this connection reaches it
+
+	out      chan []byte   // the send queue
+	done     chan struct{} // closed when the connection is ending
+	doneOnce sync.Once
+	wrote    sync.WaitGroup
+
+	caps atomic.Uint32 // read by others
+
+	// Registration.
+	negotiating bool   // CAP LS seen, CAP END not yet
+	nick        string // the nick asked for, folded
+	gotUser     bool
+	sasl        ircutils.SASLBuffer
+	saslOn      bool
+	failures    int
+	account     string // set on sign-in, then fixed; read by others
+	registered  bool
+
+	net      *network
+	channels map[string]*channel // by folded name
+	why      string              // why the connection ended, for QUIT
+	pingSent bool
+}
+
+func newClient(s *server, ctx context.Context, rc tcp.RoutedConn) *client {
+	host := rc.Host
+	if !strings.Contains(host, ".") {
+		host = "irc.thanks.computer"
+	}
+	return &client{
+		srv: s, ctx: ctx, rc: rc, host: host,
+		log:      s.log.With(zap.String("rid", rc.RID)),
+		out:      make(chan []byte, s.cfg.sendQ),
+		done:     make(chan struct{}),
+		channels: map[string]*channel{},
+	}
+}
+
+func (c *client) has(b capBit) bool { return capBit(c.caps.Load())&b != 0 }
+
+func (c *client) serve() error {
+	c.wrote.Add(1)
+	go c.writer()
+	defer c.finish()
+
+	r := bufio.NewReaderSize(c.rc.Conn, 4096)
+	registerBy := c.srv.now().Add(c.srv.cfg.registerTimeout)
+	var pingBy time.Time
+	for {
+		deadline := c.srv.now().Add(c.srv.cfg.pingInterval)
+		if c.pingSent {
+			deadline = pingBy
+		}
+		if !c.registered && registerBy.Before(deadline) {
+			deadline = registerBy
+		}
+		if err := c.rc.Conn.SetReadDeadline(deadline); err != nil {
+			return err
+		}
+		line, tooLong, err := readLine(r)
+		if err != nil {
+			var ne net.Error
+			switch {
+			case errors.As(err, &ne) && ne.Timeout():
+				switch {
+				case !c.registered && !c.srv.now().Before(registerBy):
+					c.bye("Registration timed out")
+					return nil
+				case c.pingSent:
+					c.bye("Ping timeout: " + c.srv.cfg.pingTimeout.String())
+					return nil
+				}
+				c.pingSent, pingBy = true, c.srv.now().Add(c.srv.cfg.pingTimeout)
+				c.send(nil, "", "PING", c.host)
+				continue
+			case errors.Is(err, io.EOF):
+				c.why = "Connection closed"
+				return nil
+			}
+			c.why = "Connection closed"
+			if c.closing() {
+				return nil
+			}
+			return err
+		}
+		c.pingSent = false
+		if tooLong {
+			c.numeric("417", "Input line was too long")
+			continue
+		}
+		msg, err := ircmsg.ParseLineStrict(line, true, maxBody)
+		if errors.Is(err, ircmsg.ErrorBodyTooLong) {
+			c.numeric("417", "Input line was too long")
+			continue
+		}
+		if err != nil {
+			continue // an empty or unparseable line: nothing to answer
+		}
+		if err := c.handle(msg); err != nil {
+			if errors.Is(err, errQuit) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+// readLine reads one line without its CRLF. A line longer than maxLine is
+// read to its end and reported as tooLong.
+func readLine(r *bufio.Reader) (line string, tooLong bool, err error) {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(buf)+len(chunk) <= maxLine {
+			buf = append(buf, chunk...)
+		} else {
+			tooLong = true
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return "", false, err
+		}
+		break
+	}
+	if tooLong {
+		return "", true, nil
+	}
+	return string(bytes.TrimRight(buf, "\r\n")), false, nil
+}
+
+// handle answers one message. An error ends the connection.
+func (c *client) handle(m ircmsg.Message) error {
+	cmd := strings.ToUpper(m.Command)
+	switch cmd {
+	case "CAP":
+		return c.capCmd(m)
+	case "PING":
+		c.send(nil, c.host, "PONG", c.host, param(m, 0))
+		return nil
+	case "PONG":
+		return nil
+	case "QUIT":
+		reason := "Quit"
+		if p := param(m, 0); p != "" && cleanText(p) == "" {
+			reason = "Quit: " + p
+		}
+		c.bye(reason)
+		return errQuit
+	case "NICK":
+		return c.nickCmd(m)
+	case "USER":
+		if c.registered {
+			c.numeric("462", "You may not reregister")
+			return nil
+		}
+		if len(m.Params) < 4 {
+			c.numeric("461", "USER", "Not enough parameters")
+			return nil
+		}
+		c.gotUser = true
+		return c.tryRegister()
+	case "AUTHENTICATE":
+		return c.authenticate(m)
+	case "PASS":
+		return nil // the password is the SASL one
+	}
+	if !c.registered {
+		c.numeric("451", "You have not registered")
+		return nil
+	}
+	switch cmd {
+	case "JOIN":
+		return c.joinCmd(m)
+	case "PART":
+		c.partCmd(m)
+	case "PRIVMSG", "NOTICE":
+		return c.sayCmd(cmd, m)
+	case "NAMES":
+		c.namesCmd(m)
+	case "CHATHISTORY":
+		c.historyCmd(m)
+	case "MODE":
+		c.modeCmd(m)
+	case "WHO":
+		c.whoCmd(m)
+	case "TOPIC":
+		c.topicCmd(m)
+	case "AWAY":
+		if param(m, 0) == "" {
+			c.numeric("305", "You are no longer marked as being away")
+		} else {
+			c.numeric("306", "You have been marked as being away")
+		}
+	case "WHOIS":
+		c.numeric("318", param(m, len(m.Params)-1), "End of /WHOIS list")
+	case "LIST":
+		c.numeric("323", "End of /LIST")
+	default:
+		c.numeric("421", m.Command, "Unknown command")
+	}
+	return nil
+}
+
+func param(m ircmsg.Message, i int) string {
+	if i >= 0 && i < len(m.Params) {
+		return m.Params[i]
+	}
+	return ""
+}
+
+// ---- registration
+
+func (c *client) capCmd(m ircmsg.Message) error {
+	sub := strings.ToUpper(param(m, 0))
+	switch sub {
+	case "LS":
+		if !c.registered {
+			c.negotiating = true
+		}
+		list := capList
+		if v, _ := strconv.Atoi(param(m, 1)); v >= 302 {
+			list = strings.Replace(list, "sasl", "sasl=PLAIN", 1)
+		}
+		c.send(nil, c.host, "CAP", c.target(), "LS", list)
+	case "LIST":
+		var on []string
+		for name, b := range capNames {
+			if c.has(b) {
+				on = append(on, name)
+			}
+		}
+		c.send(nil, c.host, "CAP", c.target(), "LIST", strings.Join(on, " "))
+	case "REQ":
+		if !c.registered {
+			c.negotiating = true
+		}
+		asked := param(m, 1)
+		caps := capBit(c.caps.Load())
+		for _, name := range strings.Fields(asked) {
+			off := strings.HasPrefix(name, "-")
+			b, ok := capNames[strings.TrimPrefix(name, "-")]
+			if !ok || (off && b == capSASL) {
+				c.send(nil, c.host, "CAP", c.target(), "NAK", asked)
+				return nil
+			}
+			if off {
+				caps &^= b
+			} else {
+				caps |= b
+			}
+		}
+		c.caps.Store(uint32(caps))
+		c.send(nil, c.host, "CAP", c.target(), "ACK", asked)
+	case "END":
+		if c.negotiating {
+			c.negotiating = false
+			return c.tryRegister()
+		}
+	default:
+		c.numeric("410", sub, "Invalid CAP command")
+	}
+	return nil
+}
+
+func (c *client) nickCmd(m ircmsg.Message) error {
+	n := param(m, 0)
+	if n == "" {
+		c.numeric("431", "No nickname given")
+		return nil
+	}
+	if c.registered {
+		if fold(n) != c.account {
+			c.numeric("400", "NICK", "Your nick is your account's, "+c.account+"; it can't change")
+		}
+		return nil
+	}
+	if !validNick(n) {
+		c.numeric("432", n, "Erroneous nickname: 2 to 16 of a-z, 0-9, _ and -, starting with a letter")
+		return nil
+	}
+	c.nick = fold(n)
+	return c.tryRegister()
+}
+
+// authenticate is SASL PLAIN (IRCv3 sasl-3.1): AUTHENTICATE PLAIN, then
+// the response in 400-byte base64 chunks.
+func (c *client) authenticate(m ircmsg.Message) error {
+	if c.registered || c.account != "" {
+		c.numeric("907", "You have already authenticated")
+		return nil
+	}
+	if !c.has(capSASL) {
+		c.numeric("904", "SASL authentication failed: request the sasl capability first")
+		return nil
+	}
+	p := param(m, 0)
+	if p == "*" {
+		c.saslOn = false
+		c.sasl.Clear()
+		c.numeric("906", "SASL authentication aborted")
+		return nil
+	}
+	if !c.saslOn {
+		if !strings.EqualFold(p, "PLAIN") {
+			c.numeric("908", "PLAIN", "are available SASL mechanisms")
+			c.numeric("904", "SASL authentication failed")
+			return nil
+		}
+		c.saslOn = true
+		c.sasl.Initialize(maxSASL)
+		c.send(nil, "", "AUTHENTICATE", "+")
+		return nil
+	}
+	done, data, err := c.sasl.Add(p)
+	if !done {
+		return nil
+	}
+	c.saslOn = false
+	if err != nil {
+		if errors.Is(err, ircutils.ErrSASLLimitExceeded) || errors.Is(err, ircutils.ErrSASLTooLong) {
+			c.numeric("905", "SASL message too long")
+		} else {
+			c.numeric("904", "SASL authentication failed")
+		}
+		return nil
+	}
+	return c.login(data)
+}
+
+// login checks a PLAIN response: authzid NUL authcid NUL passwd, where the
+// authcid is the nick asked for and passwd an id_token. passwd is a bearer
+// secret: it is never logged, never in a fact, never in a reply.
+func (c *client) login(data []byte) error {
+	parts := bytes.SplitN(data, []byte{0}, 3)
+	if len(parts) != 3 {
+		return c.loginFailed("SASL authentication failed", "malformed PLAIN response")
+	}
+	authzid, authcid, passwd := string(parts[0]), string(parts[1]), string(parts[2])
+	if authzid != "" && authzid != authcid {
+		return c.loginFailed("SASL authentication failed", "authzid differs from authcid")
+	}
+	if !validNick(authcid) {
+		return c.loginFailed("SASL authentication failed: a nick is 2 to 16 of a-z, 0-9, _ and -, starting with a letter", "invalid nick")
+	}
+	asked := fold(authcid)
+
+	claims, err := c.srv.verify.Verify(c.ctx, passwd)
+	if err != nil {
+		return c.loginFailed("SASL authentication failed", err.Error())
+	}
+	tenant := c.rc.Tenant
+	bound, err := c.srv.accts.lookup(c.ctx, tenant, claims.Issuer, claims.Subject)
+	if err != nil {
+		c.log.Warn("irc: reading an account binding", zap.String("err", err.Error()))
+		return c.loginFailed("SASL authentication failed: try again", "account lookup failed")
+	}
+	nick := bound
+	if nick == "" {
+		nick = asked
+	}
+	// The stack decides, and must say yes: no verdict is no.
+	v, err := c.ask(map[string]any{
+		"cmd": "LOGIN", "iss": claims.Issuer, "sub": claims.Subject, "aud": claims.Audience,
+		"nick": nick, "account": nick, "new": bound == "",
+	})
+	if err != nil {
+		if terminal(err) {
+			return err
+		}
+		return c.loginFailed("SASL authentication failed: sign-in is unavailable just now", "login run: "+err.Error())
+	}
+	if v.action != "allow" {
+		return c.loginFailed("SASL authentication failed"+v.reasonSuffix(), "the stack did not allow it")
+	}
+	if bound == "" {
+		bound, err = c.srv.accts.bind(c.ctx, tenant, claims.Issuer, claims.Subject, asked)
+		if errors.Is(err, errNickTaken) {
+			c.failures++
+			c.numeric("902", asked+" belongs to someone else; sign in with another nick")
+			return c.tooManyFailures()
+		}
+		if err != nil {
+			c.log.Warn("irc: binding a nick", zap.String("err", err.Error()))
+			return c.loginFailed("SASL authentication failed: try again", "binding failed")
+		}
+	}
+	c.account = bound
+	c.log.Info("irc: signed in", zap.String("account", bound), zap.String("issuer", claims.Issuer))
+	c.numeric("900", c.mask(), bound, "You are now logged in as "+bound)
+	c.numeric("903", "SASL authentication successful")
+	return nil
+}
+
+// loginFailed refuses a sign-in: reply is the client's, why the log's.
+func (c *client) loginFailed(reply, why string) error {
+	c.failures++
+	c.log.Info("irc: sign-in refused", zap.String("why", why))
+	c.numeric("904", reply)
+	return c.tooManyFailures()
+}
+
+func (c *client) tooManyFailures() error {
+	if c.failures >= c.srv.cfg.maxLogins {
+		c.bye("Too many failed sign-ins")
+		return errQuit
+	}
+	return nil
+}
+
+// tryRegister finishes registration once NICK, USER and CAP END are in.
+// Signing in is the only way onto the network.
+func (c *client) tryRegister() error {
+	if c.registered || c.negotiating || c.nick == "" || !c.gotUser {
+		return nil
+	}
+	if c.account == "" {
+		c.numeric("904", "Sign in with SASL: an id_token as the password")
+		c.bye("Sign in with SASL to use this network")
+		return errQuit
+	}
+	c.registered = true
+	c.nick = c.account
+	c.net = c.srv.network(c.rc.Tenant)
+	c.net.connect(c)
+
+	network := c.host
+	c.numeric("001", "Welcome to the "+network+" IRC network, "+c.account)
+	c.numeric("002", "Your host is "+c.host+", running thanks-computer")
+	c.numeric("003", "This server was created "+c.srv.start.UTC().Format(time.RFC1123))
+	c.numeric("004", c.host, "thanks-computer", "i", "bmnt")
+	c.numeric("005",
+		"NETWORK="+network, "CASEMAPPING=ascii", "CHANTYPES=#", "NICKLEN="+strconv.Itoa(nickLen),
+		"CHANNELLEN="+strconv.Itoa(channelLen), "CHANLIMIT=#:"+strconv.Itoa(maxChannels),
+		"PREFIX=(ov)@+", "CHANMODES=b,,,mnt", "TARGMAX=PRIVMSG:1,NOTICE:1,JOIN:"+strconv.Itoa(maxJoinTargets),
+		"CHATHISTORY="+strconv.Itoa(historyMax), "MSGREFTYPES=msgid,timestamp", "UTF8ONLY",
+		"are supported by this server")
+	c.numeric("422", "There is no message of the day")
+	return nil
+}
+
+// ---- channels
+
+func (c *client) joinCmd(m ircmsg.Message) error {
+	if len(m.Params) < 1 {
+		c.numeric("461", "JOIN", "Not enough parameters")
+		return nil
+	}
+	if m.Params[0] == "0" {
+		for _, ch := range c.channels {
+			c.net.part(c, ch, "Left all channels")
+			delete(c.channels, ch.folded)
+		}
+		return nil
+	}
+	names := strings.Split(m.Params[0], ",")
+	if len(names) > maxJoinTargets {
+		names = names[:maxJoinTargets]
+	}
+	for _, name := range names {
+		if !validChannel(name) {
+			c.numeric("479", name, "Illegal channel name")
+			continue
+		}
+		if c.channels[fold(name)] != nil {
+			continue
+		}
+		if len(c.channels) >= maxChannels {
+			c.numeric("405", name, "You have joined too many channels")
+			continue
+		}
+		v, err := c.ask(map[string]any{"cmd": "JOIN", "channel": name, "account": c.account, "nick": c.account})
+		if err != nil {
+			if terminal(err) {
+				return err
+			}
+			c.fail("JOIN", "TEMPORARILY_UNAVAILABLE", name, "Couldn't join just now; try again")
+			continue
+		}
+		if v.action == "deny" {
+			c.numeric("474", name, "Cannot join channel"+v.reasonSuffix())
+			continue
+		}
+		ch, err := c.net.join(c.ctx, c, name)
+		if err != nil {
+			c.log.Warn("irc: joining a channel", zap.String("err", err.Error()))
+			c.fail("JOIN", "TEMPORARILY_UNAVAILABLE", name, "Couldn't join just now; try again")
+			continue
+		}
+		c.channels[ch.folded] = ch
+	}
+	return nil
+}
+
+func (c *client) partCmd(m ircmsg.Message) {
+	if len(m.Params) < 1 {
+		c.numeric("461", "PART", "Not enough parameters")
+		return
+	}
+	reason := param(m, 1)
+	if cleanText(reason) != "" {
+		reason = ""
+	}
+	for _, name := range strings.Split(m.Params[0], ",") {
+		ch := c.channels[fold(name)]
+		if ch == nil {
+			c.numeric("442", name, "You're not on that channel")
+			continue
+		}
+		c.net.part(c, ch, reason)
+		delete(c.channels, ch.folded)
+	}
+}
+
+func (c *client) namesCmd(m ircmsg.Message) {
+	for _, name := range strings.Split(param(m, 0), ",") {
+		if ch := c.channels[fold(name)]; ch != nil {
+			c.names(ch.name, ch.nicks())
+		} else {
+			c.numeric("366", name, "End of /NAMES list")
+		}
+	}
+}
+
+// names is RPL_NAMREPLY in lines that fit, then RPL_ENDOFNAMES.
+func (c *client) names(channel string, nicks []string) {
+	var line []string
+	size := 0
+	for _, n := range nicks {
+		if size+len(n)+1 > 400 {
+			c.numeric("353", "=", channel, strings.Join(line, " "))
+			line, size = nil, 0
+		}
+		line = append(line, n)
+		size += len(n) + 1
+	}
+	if len(line) > 0 {
+		c.numeric("353", "=", channel, strings.Join(line, " "))
+	}
+	c.numeric("366", channel, "End of /NAMES list")
+}
+
+func (c *client) modeCmd(m ircmsg.Message) {
+	target := param(m, 0)
+	if !strings.HasPrefix(target, "#") {
+		if fold(target) == c.account {
+			c.numeric("221", "+")
+		} else {
+			c.numeric("502", "Can't change mode for other users")
+		}
+		return
+	}
+	ch := c.channels[fold(target)]
+	switch {
+	case ch == nil:
+		c.numeric("442", target, "You're not on that channel")
+	case len(m.Params) == 1:
+		c.numeric("324", ch.name, "+nt")
+	case m.Params[1] == "b" || m.Params[1] == "+b":
+		c.numeric("368", ch.name, "End of channel ban list")
+	default:
+		c.numeric("482", ch.name, "You're not a channel operator")
+	}
+}
+
+func (c *client) whoCmd(m ircmsg.Message) {
+	target := param(m, 0)
+	if ch := c.channels[fold(target)]; ch != nil {
+		for _, n := range ch.nicks() {
+			c.numeric("352", ch.name, n, cloak(n), c.host, n, "H", "0 "+n)
+		}
+	}
+	c.numeric("315", target, "End of /WHO list")
+}
+
+func (c *client) topicCmd(m ircmsg.Message) {
+	target := param(m, 0)
+	ch := c.channels[fold(target)]
+	switch {
+	case ch == nil:
+		c.numeric("442", target, "You're not on that channel")
+	case len(m.Params) == 1:
+		c.numeric("331", ch.name, "No topic is set")
+	default:
+		c.numeric("482", ch.name, "You're not a channel operator")
+	}
+}
+
+// ---- messages
+
+// sayCmd is PRIVMSG and NOTICE, to a channel: the stack's run, then the
+// channel's log, then everyone in it. A NOTICE is never answered with an
+// error.
+func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
+	notice := cmd == "NOTICE"
+	refuse := func(code string, params ...string) {
+		if !notice {
+			c.numeric(code, params...)
+		}
+	}
+	if len(m.Params) < 1 {
+		refuse("411", "No recipient given ("+cmd+")")
+		return nil
+	}
+	target := m.Params[0]
+	text := param(m, 1)
+	switch {
+	case strings.Contains(target, ","):
+		refuse("407", target, "Too many targets")
+		return nil
+	case !strings.HasPrefix(target, "#"):
+		refuse("401", target, "Direct messages are off on this network")
+		return nil
+	case text == "":
+		refuse("412", "No text to send")
+		return nil
+	}
+	ch := c.channels[fold(target)]
+	if ch == nil {
+		refuse("404", target, "You're not in that channel")
+		return nil
+	}
+	if why := cleanText(text); why != "" {
+		refuse("404", ch.name, why)
+		return nil
+	}
+	if c.tooLongToSend(cmd, ch.name, text) {
+		refuse("417", "Message too long")
+		return nil
+	}
+	action := strings.HasPrefix(text, "\x01ACTION ")
+	v, err := c.ask(map[string]any{
+		"cmd": cmd, "target": ch.name, "text": text, "action": action,
+		"account": c.account, "nick": c.account,
+	})
+	if err != nil {
+		if terminal(err) {
+			return err
+		}
+		if !notice {
+			c.fail(cmd, "TEMPORARILY_UNAVAILABLE", ch.name, "Not sent; try again")
+		}
+		return nil
+	}
+	if v.action == "deny" {
+		refuse("404", ch.name, "Message refused"+v.reasonSuffix())
+		return nil
+	}
+	typ := typePrivmsg
+	if notice {
+		typ = typeNotice
+	}
+	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.rc.RID})
+	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
+		Ref: ch.ref, Type: typ, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL,
+	})
+	if err != nil {
+		c.log.Warn("irc: appending to a channel's log", zap.String("err", err.Error()))
+		if !notice {
+			c.fail(cmd, "TEMPORARILY_UNAVAILABLE", ch.name, "Not sent; try again")
+		}
+		return nil
+	}
+	ch.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typ, Data: data})
+	// Fan-out is work outside the run: about a fuel per 20 deliveries.
+	c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+	return nil
+}
+
+// tooLongToSend reports whether the message, as relayed with this
+// connection's prefix, would pass the line limit.
+func (c *client) tooLongToSend(cmd, channel, text string) bool {
+	n := len(":"+c.prefix()+" "+cmd+" "+channel+" :"+text) + 2
+	return n > maxBody
+}
+
+// historyCmd is CHATHISTORY LATEST, the form pause uses on joining: the
+// latest lines, or those after a msgid or timestamp. The other forms come
+// later.
+func (c *client) historyCmd(m ircmsg.Message) {
+	sub := strings.ToUpper(param(m, 0))
+	target, ref := param(m, 1), param(m, 2)
+	if sub != "LATEST" {
+		c.fail("CHATHISTORY", "INVALID_PARAMS", sub, "Only LATEST is supported")
+		return
+	}
+	limit, err := strconv.Atoi(param(m, 3))
+	if err != nil || limit <= 0 {
+		c.fail("CHATHISTORY", "INVALID_PARAMS", param(m, 3), "Invalid limit")
+		return
+	}
+	limit = min(limit, historyMax)
+	ch := c.channels[fold(target)]
+	if ch == nil {
+		c.fail("CHATHISTORY", "INVALID_TARGET", sub, target, "You're not in that channel")
+		return
+	}
+	var afterSeq int64
+	var afterTime time.Time
+	switch {
+	case ref == "*":
+	case strings.HasPrefix(ref, "msgid="):
+		if id, _, seq, ok := parseMsgid(strings.TrimPrefix(ref, "msgid=")); ok && id == ch.chanID {
+			afterSeq = seq
+		}
+	case strings.HasPrefix(ref, "timestamp="):
+		t, err := time.Parse(time.RFC3339Nano, strings.TrimPrefix(ref, "timestamp="))
+		if err != nil {
+			c.fail("CHATHISTORY", "INVALID_PARAMS", ref, "Invalid timestamp")
+			return
+		}
+		afterTime = t
+	default:
+		c.fail("CHATHISTORY", "INVALID_PARAMS", ref, "Invalid message reference")
+		return
+	}
+	head, ok, err := c.srv.logs.Stat(c.ctx, ch.ref)
+	var entries []notebook.Entry
+	if err == nil && ok {
+		var res notebook.ReadResult
+		res, err = c.srv.logs.Read(c.ctx, notebook.ReadReq{Ref: ch.ref, Tail: limit})
+		entries = res.Entries
+	}
+	if err != nil {
+		c.log.Warn("irc: reading a channel's history", zap.String("err", err.Error()))
+		c.fail("CHATHISTORY", "MESSAGE_ERROR", sub, target, "History is unavailable just now")
+		return
+	}
+	batch := ""
+	if c.has(capBatch) {
+		batch = objectKey()[:10]
+		c.send(nil, c.host, "BATCH", "+"+batch, "chathistory", ch.name)
+	}
+	for _, e := range entries {
+		if e.Seq <= afterSeq || (!afterTime.IsZero() && !e.At.After(afterTime)) {
+			continue
+		}
+		var s said
+		if jsonUnmarshal(e.Data, &s) != nil {
+			continue
+		}
+		c.sendSaid(ch.name, e, s, msgid(ch.chanID, head.Generation, e.Seq), batch)
+	}
+	if batch != "" {
+		c.send(nil, c.host, "BATCH", "-"+batch)
+	}
+}
+
+// ---- policy
+
+// verdict is a run's answer, under @irc.res.
+type verdict struct{ action, reason string }
+
+// reasonSuffix is the stack's reason as the end of a reply: ": reason".
+func (v verdict) reasonSuffix() string {
+	r := v.reason
+	if r == "" || cleanText(r) != "" {
+		return ""
+	}
+	if len(r) > 200 {
+		r = r[:200]
+	}
+	return ": " + r
+}
+
+// ask runs one event in the connection's `_irc` stack. Its facts land
+// under @irc.*. Nothing secret goes in: no token, no raw line.
+func (c *client) ask(facts map[string]any) (verdict, error) {
+	res, err := c.rc.Emit(c.ctx, tcp.Event{Facts: facts})
+	if err != nil {
+		var denied *tcp.DeniedError
+		if errors.As(err, &denied) {
+			return verdict{action: "deny", reason: denied.Reason}, nil
+		}
+		return verdict{}, err
+	}
+	return verdict{
+		action: gjson.Get(res.Payload.Raw, "_txc.irc.res.action").String(),
+		reason: gjson.Get(res.Payload.Raw, "_txc.irc.res.reason").String(),
+	}, nil
+}
+
+// terminal reports an Emit error that ends the connection.
+func terminal(err error) bool {
+	return errors.Is(err, tcp.ErrRerouted) || errors.Is(err, tcp.ErrStopping)
+}
+
+// ---- leaving
+
+// bye ends the connection with ERROR, as servers do; why is what the
+// others hear in the QUIT.
+func (c *client) bye(why string) {
+	c.why = why
+	c.send(nil, "", "ERROR", "Closing link: "+why)
+}
+
+// finish runs once the read loop ends: the account's presence, the
+// stack's QUIT run, and the send queue flushed before the head closes the
+// socket.
+func (c *client) finish() {
+	if c.registered {
+		c.leaveAll()
+		facts := map[string]any{"cmd": "QUIT", "reason": c.why, "account": c.account, "nick": c.account}
+		_, _ = c.rc.Emit(c.ctx, tcp.Event{Facts: facts}) // after the fact; nothing it says can matter
+	}
+	c.doneOnce.Do(func() { close(c.done) })
+	c.wrote.Wait()
+	lingerClose(c.rc.Conn)
+}
+
+// leaveAll takes the connection out of its channels. If the account is
+// still on the network through another connection, a channel it is now
+// gone from hears a PART; if not, everyone who shared a channel with it
+// hears one QUIT.
+func (c *client) leaveAll() {
+	stillOn := c.net.disconnect(c)
+	reason := c.why
+	if reason == "" {
+		reason = "Connection closed"
+	}
+	quitTo := map[*client]bool{}
+	for _, ch := range c.channels {
+		for _, m := range c.net.leave(c, ch) {
+			if stillOn {
+				m.sendFrom(c, "PART", ch.name, reason)
+			} else {
+				quitTo[m] = true
+			}
+		}
+	}
+	c.channels = map[string]*channel{}
+	for m := range quitTo {
+		m.sendFrom(c, "QUIT", reason)
+	}
+}
+
+// lingerClose half-closes after the last line, so the client reads it
+// and a clean EOF rather than a reset, then discards a little of what it
+// was still sending.
+func lingerClose(conn net.Conn) {
+	cw, ok := conn.(interface{ CloseWrite() error })
+	if !ok || cw.CloseWrite() != nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, _ = io.CopyN(io.Discard, conn, 64<<10)
+}
+
+// ---- sending
+
+// writer drains the send queue onto the socket. Once the connection is
+// ending it writes what is queued, briefly, and stops.
+func (c *client) writer() {
+	defer c.wrote.Done()
+	write := func(b []byte) bool {
+		_ = c.rc.Conn.SetWriteDeadline(time.Now().Add(c.srv.lim.RespTimeout))
+		_, err := c.rc.Conn.Write(b)
+		return err == nil
+	}
+	for {
+		select {
+		case b := <-c.out:
+			if !write(b) {
+				c.doneOnce.Do(func() { close(c.done) })
+				_ = c.rc.Conn.Close()
+				return
+			}
+		case <-c.done:
+			stop := time.Now().Add(time.Second)
+			for time.Now().Before(stop) {
+				select {
+				case b := <-c.out:
+					if !write(b) {
+						return
+					}
+				default:
+					return
+				}
+			}
+			return
+		}
+	}
+}
+
+func (c *client) closing() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// enqueue queues a line for the client. A client too slow to keep up is
+// dropped rather than let its queue grow.
+func (c *client) enqueue(b []byte) {
+	if c.closing() {
+		return
+	}
+	select {
+	case c.out <- b:
+	default:
+		c.log.Info("irc: send queue full; dropping the connection")
+		c.doneOnce.Do(func() { close(c.done) })
+		_ = c.rc.Conn.Close()
+	}
+}
+
+func (c *client) send(tags map[string]string, source, cmd string, params ...string) {
+	msg := ircmsg.MakeMessage(tags, source, cmd, params...)
+	if trailingText(cmd, len(params)) {
+		msg.ForceTrailing()
+	}
+	b, err := msg.LineBytesStrict(false, 0)
+	if err != nil {
+		c.log.Debug("irc: unsendable line", zap.String("cmd", cmd), zap.String("err", err.Error()))
+		return
+	}
+	c.enqueue(b)
+}
+
+// trailingText reports whether a command's last parameter is text, sent
+// as a trailing parameter whatever it holds, as servers conventionally do
+// (`PRIVMSG #c :hi`, not `PRIVMSG #c hi`): some clients count on it.
+func trailingText(cmd string, n int) bool {
+	switch cmd {
+	case "PRIVMSG", "NOTICE", "PART", "TOPIC":
+		return n >= 2
+	case "QUIT", "ERROR":
+		return n >= 1
+	}
+	return len(cmd) == 3 && isDigit(cmd[0]) && n >= 2 // a numeric's text
+}
+
+// numeric sends a reply addressed to the client.
+func (c *client) numeric(code string, params ...string) {
+	c.send(nil, c.host, code, append([]string{c.target()}, params...)...)
+}
+
+// fail is a standard reply: FAIL <command> <code> [<context>…] <description>.
+func (c *client) fail(cmd, code string, rest ...string) {
+	c.send(nil, c.host, "FAIL", append([]string{cmd, code}, rest...)...)
+}
+
+// target is how replies address the client.
+func (c *client) target() string {
+	switch {
+	case c.registered:
+		return c.account
+	case c.nick != "":
+		return c.nick
+	}
+	return "*"
+}
+
+// prefix is the connection's source: nick!user@host, where the host is a
+// cloak of the account, never the client's address.
+func (c *client) prefix() string { return c.account + "!" + c.account + "@" + cloak(c.account) }
+
+func (c *client) mask() string {
+	n := c.account
+	if n == "" {
+		n = c.target()
+	}
+	return n + "!" + n + "@" + cloak(n)
+}
+
+func cloak(account string) string { return "user/" + account }
+
+// sendFrom sends who's command (JOIN, PART, QUIT) to c, tagged as c asked.
+func (c *client) sendFrom(who *client, cmd string, params ...string) {
+	if len(params) > 0 && params[len(params)-1] == "" && cmd != "JOIN" {
+		params = params[:len(params)-1]
+	}
+	var tags map[string]string
+	if c.has(capAccountTag) {
+		tags = map[string]string{"account": who.account}
+	}
+	if c.has(capServerTime) {
+		if tags == nil {
+			tags = map[string]string{}
+		}
+		tags["time"] = c.srv.now().UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	c.send(tags, who.prefix(), cmd, params...)
+}
+
+// sendSaid sends a logged message to c, live or as history.
+func (c *client) sendSaid(channel string, e notebook.Entry, s said, id, batch string) {
+	cmd := "PRIVMSG"
+	if e.Type == typeNotice {
+		cmd = "NOTICE"
+	}
+	tags := map[string]string{}
+	if c.has(capServerTime) {
+		tags["time"] = e.At.UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	if c.has(capMessageTags) {
+		tags["msgid"] = id
+	}
+	if c.has(capAccountTag) {
+		tags["account"] = s.Account
+	}
+	if batch != "" {
+		tags["batch"] = batch
+	}
+	c.send(tags, s.Nick+"!"+s.Account+"@"+cloak(s.Account), cmd, channel, s.Text)
+}

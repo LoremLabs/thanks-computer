@@ -44,6 +44,7 @@ var authorWritable = []string{
 	"contacts.res", // the contacts answer-lane verdict (ok/msg/code/card/vcard)
 	"git.res",      // the git answer-lane verdict on a push (ok/msg/code)
 	"tcp.res",      // the tcp head's verdict for one connect/line run (write/action)
+	"irc.res",      // the irc handler's verdict on a sign-in, join or message (action/reason)
 	"goto",         // flow control: jump to another stage
 	"halt",         // flow control: stop the pipeline
 	"delete",       // prune envelope paths (targets are separately guarded)

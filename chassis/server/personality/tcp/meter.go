@@ -109,7 +109,7 @@ func (c *connection) Write(p []byte) (int, error) {
 // one. Nothing accrued leaves the field off, and the run starts from zero
 // as any other would.
 func (tcp *TCPController) precharge(b *jsonx.Builder, c *connection) {
-	if f := c.meter.take(tcp.lim.maxRunFuel); f > 0 {
+	if f := c.meter.take(tcp.lim.MaxRunFuel); f > 0 {
 		b.Set("_txc.fuel_used", f)
 	}
 }
