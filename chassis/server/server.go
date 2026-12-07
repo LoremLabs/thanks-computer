@@ -2987,7 +2987,9 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	tcpDeps := tcp.Deps{
 		NodeID:   resolveUsageNodeID(conf.Fqdn),
 		Notebook: notebookStore,
-		KVShared: conf.KVStore == redisstore.StoreName,
+		// Every backend but the bundled SQLite one is a database the nodes share.
+		NotebookShared: notebookStore != nil && conf.NotebookStore != "sqlite",
+		KVShared:       conf.KVStore == redisstore.StoreName,
 	}
 	if kv != nil {
 		tcpDeps.KV = kvstore.New(kv, 0, 0)

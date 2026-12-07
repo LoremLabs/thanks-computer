@@ -90,6 +90,9 @@ type frame struct {
 const (
 	frameMsg  = "msg"
 	frameConn = "conn"
+	// frameSync asks the other nodes to read the sender's snapshot again:
+	// it is back after its lease ran out, and they may have dropped it.
+	frameSync = "sync"
 )
 
 // connDoc is one connection as other nodes see it: whose it is and which

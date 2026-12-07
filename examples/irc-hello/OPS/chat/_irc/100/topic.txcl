@@ -1,0 +1,8 @@
+# chat/_irc scope 100 — who may set a channel's topic.
+#
+# Reading a topic needs nothing. Changing one fails closed, like a sign-in:
+# without @irc.res.action = "allow" it is refused (482), since a topic is
+# shown to everyone who joins. @irc.topic is the new topic, empty to clear
+# it. Here: one account, the one bound to your nick on first sign-in.
+WHEN @irc.cmd == "TOPIC" && @irc.account == "you"
+  EMIT @irc.res.action = "allow"

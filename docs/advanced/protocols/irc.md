@@ -22,9 +22,12 @@ txco serve --personalities web,admin,tcp \
 ```
 
 The handler needs the node's notebook store (history) and KV store (nick
-bindings); without either it refuses to start. On one node any store works;
-the KV store must be shared (`--kvstore redis`) once several nodes serve one
-network.
+bindings and topics). Without a KV store it refuses to start. A notebook store
+that failed to open (a database that couldn't be reached when the node
+started) costs the node its chat, not its start: each IRC connection is told
+`ERROR :Closing link: Chat is unavailable on this server; try again`, the log
+says why, and chat comes back when the node restarts. On one node any store
+works; both must be shared once several nodes serve one network.
 
 A connection is routed like any on the TCP head: by hostname (TLS SNI, or the
 edge's PROXY header) into `<stack>/_irc`, or for a plaintext local listener by
@@ -90,6 +93,7 @@ under `@irc.res.*`.
 | `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in) | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `JOIN` | `channel`, `account`, `nick` | `action = "deny"`, `reason` → `474` | joins |
 | `PRIVMSG`, `NOTICE` | `target` (the channel), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
+| `TOPIC` (a change) | `channel`, `topic` (empty to clear it), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
 
 A JOIN of several channels is one run per channel. A failed or timed-out run
@@ -110,8 +114,14 @@ sender's next event.
 ## What a client gets
 
 - Commands: `CAP` (302), `AUTHENTICATE`, `NICK`, `USER`, `PING`/`PONG`,
-  `JOIN`, `PART`, `PRIVMSG`, `NOTICE`, `NAMES`, `CHATHISTORY LATEST`, `QUIT`,
-  and minimal `MODE`, `WHO`, `WHOIS`, `TOPIC`, `AWAY` and `LIST` replies.
+  `JOIN`, `PART`, `PRIVMSG`, `NOTICE`, `NAMES`, `TOPIC`, `CHATHISTORY
+  LATEST`, `QUIT`, and minimal `MODE`, `WHO`, `WHOIS`, `AWAY` and `LIST`
+  replies.
+- **Topics.** Anyone in a channel can read its topic, and a client is sent it
+  on joining. Changing it needs the stack's `allow`, as on a `+t` channel: a
+  topic is shown to everyone who joins. A change is announced to the channel
+  and kept until the next one (not subject to `--irc-history-ttl`); up to 390
+  bytes (`TOPICLEN`).
 - Capabilities: `sasl` (PLAIN), `server-time`, `message-tags`, `echo-message`,
   `batch`, `draft/chathistory`, `account-tag`, `multi-prefix`.
 - Every message carries a `msgid`, and `account` and `time` tags for clients
@@ -129,6 +139,8 @@ sender's next event.
 Each channel's messages go to a notebook in the chassis-reserved `_txc.irc`
 namespace, which no rule can append to or delete, with the
 `--irc-history-ttl` expiry. Members hear messages in log order, each once.
+Topic changes go in the log too, so that they are heard in order with what is
+said, but `CHATHISTORY` returns messages only.
 `CHATHISTORY LATEST <channel> * <n>` (up to 100) answers in a `chathistory`
 batch; `CHATHISTORY LATEST <channel> msgid=<id> <n>` or `timestamp=<t>`
 returns what came after.
@@ -137,8 +149,9 @@ returns what came after.
 
 With `--irc-relay`, every node running the `irc` handler serves the same
 networks: people on different nodes share channels, presence and history. The
-nodes need a shared KV store (`--kvstore redis`, which the handler checks) and
-a shared notebook store (Postgres), as well as the relay.
+nodes need a shared KV store (`--kvstore redis`) and a shared notebook store
+(Postgres), as well as the relay; the handler refuses to start with a relay
+and either store node-local.
 
 - **What is said** is appended to the channel's log, which orders it, and
   relayed so that members on other nodes hear it at once. A frame the relay
@@ -159,6 +172,10 @@ a shared notebook store (Postgres), as well as the relay.
   restarting`, spread over `--tcp-drain-timeout`, and says nothing more about
   them. A client that reconnects to another node before the lease runs out is
   never seen to leave.
+- **A node cut off** from KV, or stalled, for longer than its lease is counted
+  dead by the others while it may still be serving: they see its people
+  leave. When it renews its lease again it lists itself, rewrites its
+  snapshots and asks the others to read them, and they see its people return.
 
 The relay is a small interface (`irc.Relay`) open core defines and ships no
 backend for: thanks-computer-service registers `nats`, one wildcard

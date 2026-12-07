@@ -66,8 +66,12 @@ type Env struct {
 	NodeID string
 	Logger *zap.Logger
 	// Notebook is the node's notebook store: shared across nodes on a
-	// Postgres backend, node-local on the bundled SQLite one.
-	Notebook *notebook.Store
+	// Postgres backend, node-local on the bundled SQLite one, which
+	// NotebookShared tells apart. Nil when the store failed to open: a
+	// handler that needs it refuses its connections rather than the node
+	// refusing to start.
+	Notebook       *notebook.Store
+	NotebookShared bool
 	// KV is the tenant-scoped key-value store, without a value cap or a
 	// TTL clamp: the chassis's own view, as the websocket directory uses.
 	// KVShared says it is shared across nodes (redis); a node-local one
@@ -78,10 +82,11 @@ type Env struct {
 
 // Deps are the node's stores, handed to the controller before Start.
 type Deps struct {
-	NodeID   string
-	Notebook *notebook.Store
-	KV       *kv.KV
-	KVShared bool
+	NodeID         string
+	Notebook       *notebook.Store
+	NotebookShared bool
+	KV             *kv.KV
+	KVShared       bool
 }
 
 // LineHandler is the default handler: the newline-delimited protocol the

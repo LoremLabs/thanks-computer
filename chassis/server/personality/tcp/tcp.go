@@ -234,13 +234,14 @@ func (tcp *TCPController) SetDeps(d Deps) { tcp.deps = d }
 // env is what the factory of handler name is built with.
 func (tcp *TCPController) env(name string) Env {
 	return Env{
-		Name:     name,
-		Limits:   tcp.lim,
-		NodeID:   tcp.deps.NodeID,
-		Logger:   tcp.pu.Logger.With(zap.String("handler", name)),
-		Notebook: tcp.deps.Notebook,
-		KV:       tcp.deps.KV,
-		KVShared: tcp.deps.KVShared,
+		Name:           name,
+		Limits:         tcp.lim,
+		NodeID:         tcp.deps.NodeID,
+		Logger:         tcp.pu.Logger.With(zap.String("handler", name)),
+		Notebook:       tcp.deps.Notebook,
+		NotebookShared: tcp.deps.NotebookShared,
+		KV:             tcp.deps.KV,
+		KVShared:       tcp.deps.KVShared,
 	}
 }
 

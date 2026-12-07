@@ -378,7 +378,7 @@ func TestHandlerBuiltOncePerNameWithDeps(t *testing.T) {
 	pu := &processor.Unit{Conf: conf, Logger: zap.NewNop(), Bus: make(chan *event.Envelope)}
 	ctx, cancel := context.WithCancel(context.Background())
 	ctrl := NewController(ctx, pu)
-	ctrl.SetDeps(Deps{NodeID: "node-a", KVShared: true})
+	ctrl.SetDeps(Deps{NodeID: "node-a", KVShared: true, NotebookShared: true})
 	ctrl.Start()
 	t.Cleanup(func() { cancel(); ctrl.Stop() })
 
@@ -389,7 +389,7 @@ func TestHandlerBuiltOncePerNameWithDeps(t *testing.T) {
 		t.Fatalf("factory ran %d times for two listeners, want once", n)
 	}
 	env := builtEnv.Load().(Env)
-	if env.Name != "built" || env.NodeID != "node-a" || !env.KVShared || env.Logger == nil {
+	if env.Name != "built" || env.NodeID != "node-a" || !env.KVShared || !env.NotebookShared || env.Logger == nil {
 		t.Errorf("env = %+v", env)
 	}
 	if env.Limits.RespTimeout != 7*time.Second {

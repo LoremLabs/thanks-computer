@@ -272,7 +272,7 @@ func (c *client) handle(m ircmsg.Message) error {
 	case "WHO":
 		c.whoCmd(m)
 	case "TOPIC":
-		c.topicCmd(m)
+		return c.topicCmd(m)
 	case "AWAY":
 		if param(m, 0) == "" {
 			c.numeric("305", "You are no longer marked as being away")
@@ -518,7 +518,7 @@ func (c *client) tryRegister() error {
 	c.numeric("004", c.host, "thanks-computer", "i", "bmnt")
 	c.numeric("005",
 		"NETWORK="+network, "CASEMAPPING=ascii", "CHANTYPES=#", "NICKLEN="+strconv.Itoa(nickLen),
-		"CHANNELLEN="+strconv.Itoa(channelLen), "CHANLIMIT=#:"+strconv.Itoa(maxChannels),
+		"CHANNELLEN="+strconv.Itoa(channelLen), "CHANLIMIT=#:"+strconv.Itoa(maxChannels), "TOPICLEN="+strconv.Itoa(topicLen),
 		"PREFIX=(ov)@+", "CHANMODES=b,,,mnt", "TARGMAX=PRIVMSG:1,NOTICE:1,JOIN:"+strconv.Itoa(maxJoinTargets),
 		"CHATHISTORY="+strconv.Itoa(historyMax), "MSGREFTYPES=msgid,timestamp", "UTF8ONLY",
 		"are supported by this server")
@@ -660,17 +660,74 @@ func (c *client) whoCmd(m ircmsg.Message) {
 	c.numeric("315", target, "End of /WHO list")
 }
 
-func (c *client) topicCmd(m ircmsg.Message) {
+// topicCmd reads a channel's topic or, with the stack's leave, changes it.
+// Like a +t channel's, a change needs an affirmative allow: a topic is
+// shown to everyone who joins.
+func (c *client) topicCmd(m ircmsg.Message) error {
 	target := param(m, 0)
 	ch := c.channels[fold(target)]
-	switch {
-	case ch == nil:
+	if ch == nil {
 		c.numeric("442", target, "You're not on that channel")
-	case len(m.Params) == 1:
-		c.numeric("331", ch.name, "No topic is set")
-	default:
-		c.numeric("482", ch.name, "You're not a channel operator")
+		return nil
 	}
+	if len(m.Params) == 1 {
+		ch.mu.Lock()
+		t := ch.topic
+		ch.mu.Unlock()
+		if t.Text == "" {
+			c.numeric("331", ch.name, "No topic is set")
+		} else {
+			c.sendTopic(ch.name, t)
+		}
+		return nil
+	}
+	text := m.Params[1]
+	if why := cleanText(text); why != "" {
+		c.fail("TOPIC", "INVALID_TEXT", ch.name, why)
+		return nil
+	}
+	text = truncTopic(text)
+	v, err := c.ask(map[string]any{
+		"cmd": "TOPIC", "channel": ch.name, "topic": text, "account": c.account, "nick": c.account,
+	})
+	if err != nil {
+		if terminal(err) {
+			return err
+		}
+		c.fail("TOPIC", "TEMPORARILY_UNAVAILABLE", ch.name, "Topic not changed; try again")
+		return nil
+	}
+	if v.action != "allow" {
+		c.numeric("482", ch.name, "You can't change this channel's topic"+v.reasonSuffix())
+		return nil
+	}
+	t := topicDoc{Text: text, Setter: c.account, At: c.srv.now().UTC()}
+	if err := c.srv.topics.put(c.ctx, c.net.tenant, ch.chanID, t); err != nil {
+		c.log.Warn("irc: storing a channel's topic", zap.String("err", err.Error()))
+		c.fail("TOPIC", "TEMPORARILY_UNAVAILABLE", ch.name, "Topic not changed; try again")
+		return nil
+	}
+	data, _ := jsonMarshal(t)
+	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
+		Ref: ch.ref, Type: typeTopic, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL,
+	})
+	if err != nil {
+		// Stored, so it is what anyone joining from now on is shown; those
+		// in the channel now hear of it with the next change.
+		c.log.Warn("irc: appending to a channel's log", zap.String("err", err.Error()))
+		c.fail("TOPIC", "TEMPORARILY_UNAVAILABLE", ch.name, "Topic stored but not announced")
+		return nil
+	}
+	ch.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typeTopic, Data: data})
+	c.net.publishSaid(ch.folded, res, typeTopic, data)
+	c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+	return nil
+}
+
+// sendTopic is RPL_TOPIC and RPL_TOPICWHOTIME.
+func (c *client) sendTopic(channel string, t topicDoc) {
+	c.numeric("332", channel, t.Text)
+	c.numeric("333", channel, t.Setter, strconv.FormatInt(t.At.Unix(), 10))
 }
 
 // ---- messages
@@ -820,7 +877,7 @@ func (c *client) historyCmd(m ircmsg.Message) {
 		c.send(nil, c.host, "BATCH", "+"+batch, "chathistory", ch.name)
 	}
 	for _, e := range entries {
-		if e.Seq <= afterSeq || (!afterTime.IsZero() && !e.At.After(afterTime)) {
+		if e.Seq <= afterSeq || (!afterTime.IsZero() && !e.At.After(afterTime)) || e.Type == typeTopic {
 			continue
 		}
 		var s said
@@ -1069,7 +1126,8 @@ func cloak(account string) string { return "user/" + account }
 // sendFrom sends an account's command (JOIN, PART, QUIT) to c, tagged as
 // c asked.
 func (c *client) sendFrom(account, cmd string, params ...string) {
-	if len(params) > 0 && params[len(params)-1] == "" && cmd != "JOIN" {
+	// An empty reason is left out; an empty topic is a topic cleared.
+	if len(params) > 0 && params[len(params)-1] == "" && cmd != "JOIN" && cmd != "TOPIC" {
 		params = params[:len(params)-1]
 	}
 	var tags map[string]string

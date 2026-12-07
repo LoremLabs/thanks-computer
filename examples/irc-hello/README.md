@@ -9,6 +9,7 @@ client that joins later gets it back with `CHATHISTORY`.
 OPS/chat/100/home.txcl         the web front door (says where the chat is)
 OPS/chat/_irc/100/login.txcl   who may sign in: tokens for "pause"
 OPS/chat/_irc/100/join.txcl    which channels exist: #lobby
+OPS/chat/_irc/100/topic.txcl   who may set a topic: change "you" to your nick
 ingress.yaml                   routes the plaintext listener to chat/_irc
 ```
 

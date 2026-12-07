@@ -25,6 +25,7 @@ package irc
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -115,6 +116,7 @@ type server struct {
 	lim    tcp.Limits
 	verify verifier
 	accts  accounts
+	topics topics
 	logs   *notebook.Store
 	now    func() time.Time
 	start  time.Time
@@ -132,7 +134,13 @@ type server struct {
 
 func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 	if env.Notebook == nil {
-		return nil, errors.New("irc needs a notebook store: a channel's log is its order and its history")
+		// The store failed to open at start (a Postgres one that couldn't
+		// be reached; the bundled SQLite one stops the node instead), and
+		// stays off until a restart. Chat can't run without a channel's
+		// log, but that is no reason to stop everything else this node
+		// serves.
+		env.Logger.Error("irc: no notebook store on this node, so its irc connections are refused until it restarts")
+		return unavailable{}, nil
 	}
 	if env.KV == nil {
 		return nil, errors.New("irc needs a KV store, for the nicks bound to identities")
@@ -157,6 +165,9 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 		if !env.KVShared {
 			return nil, errors.New("irc: --irc-relay " + name + " needs a KV store the nodes share (--kvstore redis): presence and nick bindings live there")
 		}
+		if !env.NotebookShared {
+			return nil, errors.New("irc: --irc-relay " + name + " needs a notebook store the nodes share (--notebook-store postgres): each channel's log is its order and its history")
+		}
 		if open, err = lookupRelay(name); err != nil {
 			return nil, err
 		}
@@ -175,12 +186,22 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 	return s, nil
 }
 
+// unavailable is the handler on a node without its notebook store: each
+// connection is told so, and can try again, perhaps through another node.
+type unavailable struct{}
+
+func (unavailable) ServeConn(_ context.Context, rc tcp.RoutedConn) error {
+	_ = rc.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(rc.Conn, "ERROR :Closing link: Chat is unavailable on this server; try again\r\n")
+	return err
+}
+
 func newServer(log *zap.Logger, cfg settings, env tcp.Env, v verifier) *server {
 	now := time.Now
 	return &server{
 		log: log, cfg: cfg, lim: env.Limits, verify: v,
-		accts: accounts{kv: env.KV, now: now},
-		logs:  env.Notebook, now: now, start: now(),
+		accts: accounts{kv: env.KV, now: now}, topics: topics{kv: env.KV},
+		logs: env.Notebook, now: now, start: now(),
 		nets: map[string]*network{}, clients: map[*client]struct{}{},
 	}
 }

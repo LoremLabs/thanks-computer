@@ -62,6 +62,11 @@ type cluster struct {
 	quit     chan struct{}
 	stopOnce sync.Once
 	missedAt atomic.Int64 // unix nanos of the last resync for Missed
+
+	// renewed is when the lease was last renewed: the loop's own. A
+	// renewal a lease's length after the last one means the lease ran out
+	// in between, and the others may have counted this node dead.
+	renewed time.Time
 }
 
 type leaseDoc struct {
@@ -94,6 +99,8 @@ type peer struct {
 type snapWriter struct {
 	dirty, writing bool
 	wrote          time.Time
+	// announce: once the next write lands, ask the other nodes to read it.
+	announce bool
 }
 
 // show is a change to an account's presence elsewhere, for the members
@@ -125,6 +132,8 @@ func newCluster(s *server, open RelayConstructor, node string, kv *kvstore.KV) (
 	defer cancel()
 	if err := cl.renewLease(ctx); err != nil {
 		s.log.Warn("irc: writing this node's lease", zap.String("err", err.Error()))
+	} else {
+		cl.renewed = s.now()
 	}
 	go cl.loop()
 	return cl, nil
@@ -159,6 +168,14 @@ func (cl *cluster) tick() {
 	}
 	if err := cl.renewLease(ctx); err != nil {
 		cl.srv.log.Warn("irc: renewing this node's lease", zap.String("err", err.Error()))
+	} else {
+		now := cl.srv.now()
+		// Expiry is kept to the whole second, so allow one.
+		lapsed := cl.renewed.IsZero() || now.Sub(cl.renewed) >= cl.cfg().leaseTTL-time.Second
+		cl.renewed = now
+		if lapsed {
+			cl.rejoin()
+		}
 	}
 	nets := cl.srv.activeNetworks()
 	seen := map[string]bool{}
@@ -294,8 +311,11 @@ func (cl *cluster) listSelf(ctx context.Context, tenant string) error {
 	})
 }
 
-// prune takes dead instances off a tenant's node list and deletes their
-// snapshots: tidying, since a view of them already counts for nothing.
+// prune takes dead instances off a tenant's node list. Their snapshots are
+// left to expire (snapTTL): one counts for nothing without a live lease,
+// and an instance that was only cut off, not dead, finds its snapshot
+// still there when it comes back (see rejoin), however the prune and its
+// return interleave.
 func (cl *cluster) prune(ctx context.Context, tenant string, dead []string) {
 	err := cl.editNodes(ctx, tenant, func(insts []string) ([]string, bool) {
 		kept := slices.DeleteFunc(slices.Clone(insts), func(i string) bool { return slices.Contains(dead, i) })
@@ -304,13 +324,33 @@ func (cl *cluster) prune(ctx context.Context, tenant string, dead []string) {
 	if err != nil {
 		cl.srv.log.Debug("irc: pruning the node list", zap.String("err", err.Error()))
 	}
-	refs := make([]kvstore.Ref, len(dead))
-	for i, inst := range dead {
-		refs[i] = kvstore.Ref{Namespace: clusterNS, Key: "snap." + inst}
+}
+
+// rejoin is for a node whose lease ran out while it went on serving:
+// stalled, or cut off from KV, long enough for the others to count it dead,
+// show its people leaving and take it off their node lists. It lists
+// itself again and rewrites its snapshots, then asks the others to read
+// them (frameSync); and it re-reads them, having perhaps missed frames too.
+func (cl *cluster) rejoin() {
+	nets := cl.srv.activeNetworks()
+	if len(nets) == 0 {
+		return
 	}
-	for chunk := range slices.Chunk(refs, kvstore.MaxBatchItems) {
-		_ = cl.kv.DeleteMany(ctx, tenant, chunk)
+	cl.srv.log.Warn("irc: this node's lease ran out while it was serving; rejoining", zap.Int("networks", len(nets)))
+	for _, n := range nets {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := cl.listSelf(ctx, n.tenant); err != nil {
+				n.srv.log.Warn("irc: listing this node for the tenant", zap.String("err", err.Error()))
+			}
+			n.mu.Lock()
+			n.snap.announce = true
+			n.dirtyLocked()
+			n.mu.Unlock()
+		}()
 	}
+	cl.missed()
 }
 
 // deliver takes a frame another node published.
@@ -335,6 +375,8 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 		if fr.Conn != nil {
 			n.relayedConn(fr)
 		}
+	case frameSync:
+		n.relayedSync(fr)
 	}
 }
 
@@ -436,6 +478,8 @@ func (n *network) writeSnapshot() {
 			doc.Conns = append(doc.Conns, connDoc{ID: d.ID, Account: d.Account, Channels: slices.Clone(d.Channels)})
 		}
 		n.snap.dirty = false
+		announce := n.snap.announce
+		n.snap.announce = false
 		n.mu.Unlock()
 
 		sort.Slice(doc.Conns, func(i, j int) bool { return doc.Conns[i].ID < doc.Conns[j].ID })
@@ -446,10 +490,15 @@ func (n *network) writeSnapshot() {
 		n.mu.Lock()
 		if err != nil {
 			n.snap.dirty = true
+			n.snap.announce = n.snap.announce || announce
 		} else {
 			n.snap.wrote = n.srv.now()
 		}
 		n.mu.Unlock()
+		if err == nil && announce {
+			b, _ := json.Marshal(frame{Kind: frameSync, Inst: cl.inst, Ver: doc.Ver})
+			cl.relay.Publish(n.tenant, b)
+		}
 		if err != nil {
 			n.srv.log.Warn("irc: writing this node's snapshot", zap.String("err", err.Error()))
 			select {
@@ -485,6 +534,24 @@ func (n *network) deactivateLocked() {
 }
 
 // ---- the other nodes, derived
+
+// relayedSync is another instance asking to be read again: it has its
+// lease back, and this node may have dropped it meanwhile.
+func (n *network) relayedSync(fr frame) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.active {
+		return
+	}
+	p := n.peers[fr.Inst]
+	if p == nil {
+		p = &peer{inst: fr.Inst, conns: map[string]*connDoc{}, pending: map[int64]frame{}}
+		n.peers[fr.Inst] = p
+	}
+	if fr.Ver > p.ver {
+		n.armPeerSyncLocked(p, 0)
+	}
+}
 
 // relayedConn applies a change to another instance's connection, in
 // version order.

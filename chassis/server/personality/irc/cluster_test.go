@@ -3,12 +3,16 @@ package irc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kvtools/valkeyrie/store"
+	kvstore "github.com/loremlabs/thanks-computer/chassis/kv"
 	"go.uber.org/zap"
 )
 
@@ -147,6 +151,7 @@ func clusterSettings(s *settings) {
 func newClusterHarness(t *testing.T) (h *harness, a, b *server) {
 	h = newHarness(t, clusterSettings)
 	h.env.KVShared = true
+	h.env.NotebookShared = true
 	h.hub = newHub()
 	return h, h.addNode("node-a"), h.addNode("node-b")
 }
@@ -159,6 +164,79 @@ func (h *harness) addNode(name string) *server {
 	}
 	h.t.Cleanup(s.cl.stop)
 	return s
+}
+
+// cuttable is one node's way to the shared KV store, which can be cut, as
+// a node partitioned from Redis is: every call fails until it is back.
+type cuttable struct {
+	store.Store
+	cut atomic.Bool
+}
+
+var errKVCut = errors.New("kv: unreachable from this node")
+
+func (c *cuttable) Put(ctx context.Context, k string, v []byte, o *store.WriteOptions) error {
+	if c.cut.Load() {
+		return errKVCut
+	}
+	return c.Store.Put(ctx, k, v, o)
+}
+
+func (c *cuttable) Get(ctx context.Context, k string, o *store.ReadOptions) (*store.KVPair, error) {
+	if c.cut.Load() {
+		return nil, errKVCut
+	}
+	return c.Store.Get(ctx, k, o)
+}
+
+func (c *cuttable) Delete(ctx context.Context, k string) error {
+	if c.cut.Load() {
+		return errKVCut
+	}
+	return c.Store.Delete(ctx, k)
+}
+
+func (c *cuttable) Exists(ctx context.Context, k string, o *store.ReadOptions) (bool, error) {
+	if c.cut.Load() {
+		return false, errKVCut
+	}
+	return c.Store.Exists(ctx, k, o)
+}
+
+func (c *cuttable) List(ctx context.Context, dir string, o *store.ReadOptions) ([]*store.KVPair, error) {
+	if c.cut.Load() {
+		return nil, errKVCut
+	}
+	return c.Store.List(ctx, dir, o)
+}
+
+func (c *cuttable) AtomicPut(ctx context.Context, k string, v []byte, prev *store.KVPair, o *store.WriteOptions) (bool, *store.KVPair, error) {
+	if c.cut.Load() {
+		return false, nil, errKVCut
+	}
+	return c.Store.AtomicPut(ctx, k, v, prev, o)
+}
+
+func (c *cuttable) AtomicDelete(ctx context.Context, k string, prev *store.KVPair) (bool, error) {
+	if c.cut.Load() {
+		return false, errKVCut
+	}
+	return c.Store.AtomicDelete(ctx, k, prev)
+}
+
+// addCuttableNode is addNode with a way to KV of its own, which the test
+// can cut.
+func (h *harness) addCuttableNode(name string) (*server, *cuttable) {
+	h.t.Helper()
+	c := &cuttable{Store: h.kvs}
+	env := h.env
+	env.KV = kvstore.New(c, 0, 0)
+	s := newServer(h.zlog.With(zap.String("node", name)), h.cfg, env, h.verify)
+	if _, err := newCluster(s, h.hub.open, name, env.KV); err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(s.cl.stop)
+	return s, c
 }
 
 // crash stops a node the hard way: off the bus, its lease no longer
@@ -429,4 +507,33 @@ func TestActivatingReadsWhoIsElsewhere(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Error("a node with no connections kept the other nodes' presence")
+}
+
+// TestNodeCutOffFromKVComesBack — a node that can't reach KV for longer
+// than its lease is counted dead by the others while it is still serving,
+// so they see its people go. Once it reaches KV again it puts itself back,
+// and they see them return at once, not at the next periodic resync.
+func TestNodeCutOffFromKVComesBack(t *testing.T) {
+	h := newHarness(t, clusterSettings)
+	h.env.KVShared, h.env.NotebookShared = true, true
+	h.hub = newHub()
+	a, kvA := h.addCuttableNode("node-a")
+	b := h.addNode("node-b")
+	alice := h.dialTo(a, "alice")
+	alice.signIn("alice", h.token("a", "pause"))
+	alice.join("#lobby")
+	bob := h.dialTo(b, "bob")
+	bob.signIn("bob", h.token("b", "pause"))
+	bob.join("#lobby")
+	alice.expect("bob!bob@user/bob JOIN #lobby")
+	h.written(a)
+
+	kvA.cut.Store(true)
+	bob.expect("alice!alice@user/alice QUIT :" + lostWhy)
+	kvA.cut.Store(false)
+	bob.expect("alice!alice@user/alice JOIN #lobby")
+
+	// alice was served all along, and still is.
+	alice.send("PRIVMSG #lobby :still here")
+	bob.expect("PRIVMSG #lobby :still here")
 }

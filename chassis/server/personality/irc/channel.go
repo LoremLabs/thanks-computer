@@ -161,6 +161,7 @@ type channel struct {
 	members  map[*client]struct{}
 	accounts map[string]int  // account → its connections in the channel, here
 	shown    map[string]bool // the accounts the members here know are present
+	topic    topicDoc        // read when the channel is set up here, then kept by its log
 
 	// The sequencer. next is the seq to deliver next, 0 while the channel
 	// has no local member (nothing to deliver to, and the head to start
@@ -203,6 +204,13 @@ func (n *network) join(ctx context.Context, c *client, name string) (*channel, e
 		if ok {
 			ch.gen, ch.next = head.Generation, head.HighSeq+1
 		}
+		// The topic after the head (see topic.go): a change since is
+		// either in KV already or delivered from the log.
+		t, err := n.srv.topics.get(ctx, n.tenant, ch.chanID)
+		if err != nil {
+			n.srv.log.Warn("irc: reading a channel's topic", zap.String("err", err.Error()))
+		}
+		ch.topic = t
 		// Whoever is here through other nodes: the joiner's NAMES says so.
 		ch.shown = n.elsewhere(f)
 	}
@@ -211,6 +219,9 @@ func (n *network) join(ctx context.Context, c *client, name string) (*channel, e
 	n.joined(c, f)
 	ch.reconcileLocked(c.account)
 	c.sendFrom(c.account, "JOIN", ch.name)
+	if ch.topic.Text != "" {
+		c.sendTopic(ch.name, ch.topic)
+	}
 	c.names(ch.name, ch.nicksLocked())
 	return ch, nil
 }
@@ -263,6 +274,7 @@ func (ch *channel) removeLocked(c *client) {
 	}
 	if len(ch.members) == 0 {
 		ch.next, ch.fillTo, ch.pending, ch.shown = 0, 0, map[int64]notebook.Entry{}, map[string]bool{}
+		ch.topic = topicDoc{}
 		if ch.fill != nil {
 			ch.fill.Stop()
 			ch.fill = nil
@@ -480,9 +492,26 @@ func (ch *channel) gapFill() {
 	}
 }
 
+// topicLocked takes a topic change from the log: everyone here hears it,
+// unless a newer one has been seen already (two set at once).
+func (ch *channel) topicLocked(e notebook.Entry) {
+	var t topicDoc
+	if json.Unmarshal(e.Data, &t) != nil || !t.newer(ch.topic) {
+		return
+	}
+	ch.topic = t
+	for m := range ch.members {
+		m.sendFrom(t.Setter, "TOPIC", ch.name, t.Text)
+	}
+}
+
 // deliverLocked sends one logged message to every member here. The
 // connection that sent it hears it only with echo-message.
 func (ch *channel) deliverLocked(e notebook.Entry) {
+	if e.Type == typeTopic {
+		ch.topicLocked(e)
+		return
+	}
 	var s said
 	if json.Unmarshal(e.Data, &s) != nil {
 		return

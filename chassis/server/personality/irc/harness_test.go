@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kvtools/valkeyrie"
+	"github.com/kvtools/valkeyrie/store"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
@@ -70,6 +71,7 @@ type harness struct {
 	ctx    context.Context
 
 	// What a node is built from, for more nodes (cluster_test.go).
+	kvs  store.Store // the KV store underneath env.KV
 	env  tcp.Env
 	cfg  settings
 	zlog *zap.Logger
@@ -113,7 +115,7 @@ func newHarness(t *testing.T, tune func(*settings)) *harness {
 	h := &harness{t: t, verify: &fakeVerifier{tokens: map[string]oidc.Claims{}}, logs: logs}
 	env := tcp.Env{Name: Name, Limits: tcp.Limits{RespTimeout: 2 * time.Second}, Logger: zap.New(core),
 		Notebook: nb, KV: kvstore.New(store, 0, 0)}
-	h.env, h.cfg, h.zlog = env, cfg, zap.New(core)
+	h.env, h.cfg, h.zlog, h.kvs = env, cfg, zap.New(core), store
 	h.srv = newServer(zap.New(core), cfg, env, h.verify)
 	h.rules.Store(rules(allowLogins))
 	ctx, cancel := context.WithCancel(context.Background())

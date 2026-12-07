@@ -21,6 +21,7 @@ const historyNS = "_txc.irc"
 const (
 	typePrivmsg = "privmsg"
 	typeNotice  = "notice"
+	typeTopic   = "topic" // a topicDoc; not played back as history (yet)
 )
 
 // chanRef is the notebook of channel id in tenant.
