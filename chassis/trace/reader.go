@@ -153,6 +153,14 @@ type Reader interface {
 	RawFS() (http.FileSystem, bool)
 }
 
+// TenantGetter is what a Reader offers when knowing the tenant narrows the
+// search for a trace: an archive keyed by tenant reads that tenant's keys
+// alone, not every tenant's. It is optional. tenant is never empty; the
+// result is ErrNotFound for a trace of another tenant.
+type TenantGetter interface {
+	GetForTenant(ctx context.Context, rid, tenant string, full bool) (RequestDetail, error)
+}
+
 // ReaderConstructor builds a Reader from StoreConfig (same config the
 // Sink side gets).
 type ReaderConstructor func(StoreConfig) (Reader, error)

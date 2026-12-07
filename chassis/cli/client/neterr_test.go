@@ -86,6 +86,19 @@ func TestPrettifyTimeout(t *testing.T) {
 	}
 }
 
+// A dial that timed out never reached the chassis; a request that timed
+// out after connecting reached a slow one. The messages say which.
+func TestPrettifyTimeoutSaysWhere(t *testing.T) {
+	dial := &url.Error{Op: "Get", URL: "http://slow.example/", Err: &net.OpError{Op: "dial", Net: "tcp", Err: timeoutErr{}}}
+	if got := prettifyNetworkError(dial, "http://slow.example:8081").Error(); !strings.Contains(got, "timed out connecting") {
+		t.Errorf("dial timeout: %q", got)
+	}
+	slow := &url.Error{Op: "Get", URL: "http://slow.example/", Err: timeoutErr{}}
+	if got := prettifyNetworkError(slow, "http://slow.example:8081").Error(); !strings.Contains(got, "timed out waiting for an answer") {
+		t.Errorf("answer timeout: %q", got)
+	}
+}
+
 func TestPrettifyPassthroughUnknown(t *testing.T) {
 	// An error we don't have a friendlier translation for must pass
 	// through verbatim — pretending to recognise everything hides

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -764,7 +765,7 @@ func (c *Controller) handleCreateChallenge(w http.ResponseWriter, r *http.Reques
 		existing, lookupErr := c.tenants.ActiveChallenge(r.Context(), host.ID, req.Method)
 		switch {
 		case lookupErr == nil && existing != nil:
-			rec := buildChallengeRecord(*existing, host.Hostname)
+			rec := buildChallengeRecord(*existing, host.Hostname, hostnamePortSuffix(c.pu.Conf))
 			rec.Reused = true
 			writeJSON(w, http.StatusOK, rec)
 			return
@@ -806,7 +807,7 @@ func (c *Controller) handleCreateChallenge(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	rec := buildChallengeRecord(ch, host.Hostname)
+	rec := buildChallengeRecord(ch, host.Hostname, hostnamePortSuffix(c.pu.Conf))
 	rec.Rotated = rotated
 	writeJSON(w, http.StatusCreated, rec)
 }
@@ -816,7 +817,7 @@ func (c *Controller) handleCreateChallenge(w http.ResponseWriter, r *http.Reques
 // the "reused" (200) and "fresh mint" (201) branches of
 // handleCreateChallenge so the CLI sees an identical schema regardless
 // of which path the server took.
-func buildChallengeRecord(ch tenants.Challenge, hostname string) challengeRecord {
+func buildChallengeRecord(ch tenants.Challenge, hostname, portSuffix string) challengeRecord {
 	rec := challengeRecord{
 		ID:        ch.ID,
 		Method:    ch.Method,
@@ -834,9 +835,9 @@ Then run: txco auth tenant hostnames verify %s`,
 		rec.Instructions = fmt.Sprintf(
 			`Point %s at this chassis (or confirm DNS is already set),
 then run: txco auth tenant hostnames verify %s
-The chassis will fetch http://%s/.well-known/txco-verify/%s
+The chassis will fetch http://%s%s/.well-known/txco-verify/%s
 and expect the body to equal %q.`,
-			hostname, hostname, hostname, ch.Token, ch.Token)
+			hostname, hostname, hostname, portSuffix, ch.Token, ch.Token)
 	}
 	return rec
 }
@@ -873,48 +874,65 @@ func (c *Controller) handleVerifyHostname(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Find the active challenge — methods are independent; we try
-	// the most-recent active one across both. The caller picked the
-	// method when they issued the challenge.
-	var active *tenants.Challenge
+	// A hostname may hold an active challenge per method, and either
+	// proves ownership: try each, newest first. One that has expired
+	// doesn't stop the other being tried.
+	var (
+		pending []tenants.Challenge
+		expired []string
+	)
 	for _, m := range []string{"http-01", "dns-txt"} {
 		ch, lookupErr := c.tenants.ActiveChallenge(r.Context(), host.ID, m)
-		if errors.Is(lookupErr, tenants.ErrChallengeExpired) {
-			writeJSONError(w, http.StatusConflict, "challenge_expired",
-				map[string]any{"method": m, "hint": "issue a new challenge"})
+		switch {
+		case errors.Is(lookupErr, tenants.ErrChallengeExpired):
+			expired = append(expired, m)
+		case errors.Is(lookupErr, tenants.ErrNotFound):
+		case lookupErr != nil:
+			writeJSONError(w, http.StatusInternalServerError, "lookup_active_challenge",
+				map[string]any{"err": lookupErr.Error(), "method": m})
 			return
-		}
-		if lookupErr == nil && ch != nil {
-			active = ch
-			break
+		case ch != nil:
+			pending = append(pending, *ch)
 		}
 	}
-	if active == nil {
+	if len(pending) == 0 {
+		if len(expired) > 0 {
+			writeJSONError(w, http.StatusConflict, "challenge_expired",
+				map[string]any{"method": expired[0], "hint": "issue a new challenge"})
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "no_active_challenge",
 			map[string]any{"hint": "POST /challenges first"})
 		return
 	}
+	sort.SliceStable(pending, func(i, j int) bool {
+		return pending[i].CreatedAt.After(pending[j].CreatedAt)
+	})
 
-	v := &tenants.Verifier{
-		AllowPrivateAddresses: c.pu.Conf.VerifyAllowPrivateAddresses,
-	}
-	var verifyErr error
-	switch active.Method {
-	case "dns-txt":
-		verifyErr = v.VerifyDNS(r.Context(), host.Hostname, active.Token)
-	case "http-01":
-		verifyErr = v.VerifyHTTP(r.Context(), host.Hostname,
-			hostnamePortSuffix(c.pu.Conf), active.Token)
-	}
-
-	if verifyErr != nil {
+	var active *tenants.Challenge
+	failed := map[string]any{}
+	for i := range pending {
+		ch := &pending[i]
+		verifyErr := c.verifyChallenge(r.Context(), host.Hostname, *ch)
+		if verifyErr == nil {
+			active = ch
+			break
+		}
 		lastErr := verifyErr.Error()
-		if recordErr := c.tenants.RecordChallengeAttempt(r.Context(), active.ID, lastErr, false); recordErr != nil {
+		failed[ch.Method] = lastErr
+		if recordErr := c.tenants.RecordChallengeAttempt(r.Context(), ch.ID, lastErr, false); recordErr != nil {
 			c.pu.Logger.Warn("record challenge failure",
 				zap.String("err", recordErr.Error()))
 		}
-		writeJSONError(w, http.StatusConflict, "verification_failed",
-			map[string]any{"method": active.Method, "last_error": lastErr})
+	}
+	if active == nil {
+		// method/last_error name the newest challenge, as when there was
+		// only ever one; errors has every method tried.
+		detail := map[string]any{"method": pending[0].Method, "last_error": failed[pending[0].Method]}
+		if len(pending) > 1 {
+			detail["errors"] = failed
+		}
+		writeJSONError(w, http.StatusConflict, "verification_failed", detail)
 		return
 	}
 
@@ -1085,7 +1103,7 @@ func (c *Controller) handleHostnameStatus(w http.ResponseWriter, r *http.Request
 			ExpiresAt:    ch.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 			Expired:      expired,
 			LastError:    ch.LastError,
-			Instructions: buildChallengeRecord(*ch, host.Hostname).Instructions,
+			Instructions: buildChallengeRecord(*ch, host.Hostname, hostnamePortSuffix(c.pu.Conf)).Instructions,
 		}
 		if ch.AttemptedAt != nil {
 			sc.AttemptedAt = ch.AttemptedAt.UTC().Format("2006-01-02T15:04:05Z")
@@ -1105,12 +1123,34 @@ func newChallengeToken() (string, error) {
 	return "tcv_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b[:]), nil
 }
 
-// hostnamePortSuffix derives the URL port suffix for HTTP-01 fetches
-// from the chassis's configured web inlet address. For ":8080" it
-// returns ":8080"; for ":80" or "" it returns "" (default HTTP port,
-// omitted). Production deployments behind an LB on port 80/443 use
-// "".
+// verifyChallenge proves one challenge: its TXT record, or its token
+// served over plain HTTP. A method it doesn't know fails.
+func (c *Controller) verifyChallenge(ctx context.Context, hostname string, ch tenants.Challenge) error {
+	if c.checkChallenge != nil {
+		return c.checkChallenge(ctx, hostname, ch)
+	}
+	v := &tenants.Verifier{
+		AllowPrivateAddresses: c.pu.Conf.VerifyAllowPrivateAddresses,
+	}
+	switch ch.Method {
+	case "dns-txt":
+		return v.VerifyDNS(ctx, hostname, ch.Token)
+	case "http-01":
+		return v.VerifyHTTP(ctx, hostname, hostnamePortSuffix(c.pu.Conf), ch.Token)
+	}
+	return fmt.Errorf("unknown challenge method %q", ch.Method)
+}
+
+// hostnamePortSuffix is the port the HTTP-01 verifier fetches on, as a URL
+// suffix ("" for 80): --verify-http-port where a proxy takes the hostname's
+// HTTP, else this chassis's own --web-addr.
 func hostnamePortSuffix(conf config.Config) string {
+	if p := strings.TrimPrefix(strings.TrimSpace(conf.VerifyHTTPPort), ":"); p != "" {
+		if p == "80" {
+			return ""
+		}
+		return ":" + p
+	}
 	addr := conf.WebAddr
 	if addr == "" || addr == ":80" {
 		return ""

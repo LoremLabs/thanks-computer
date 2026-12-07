@@ -162,8 +162,9 @@ A plain SPA fallback answers an unknown client route with 200 and the shell;
 the client router renders its not-found view. Where the status matters,
 prerender the route, add an op that knows it, or render on the server.
 
-An empty body doesn't answer: a 200 or 302 whose `@web.res.body` is empty
-falls through to the envelope JSON. Give a redirect a short body.
+An empty body is a body: `@web.res.body = b64""` answers with nothing, as a
+204 or a bare 404 should. Only a response with no `@web.res.body` at all falls
+through to the envelope JSON.
 
 ## `_` paths
 

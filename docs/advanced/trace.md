@@ -49,7 +49,7 @@ txco trace last             # alias for the most recent rid
 txco trace <rid> --verbose  # include payloads (full mode only)
 ```
 
-Other flags: `--step`, `--json`, `--plain`, `--grep`, `--watch`.
+Other flags: `--step`, `--json`, `--plain`, `--grep`, `--limit`, `--watch`.
 
 The admin UI's Traces tab shows the same data with a step-by-step explorer.
 

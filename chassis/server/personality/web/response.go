@@ -141,7 +141,8 @@ func applyAdmission(output string) string {
 // wall-clock, a failed continuation or deferred op, a cancel) as the
 // failure it is: 500 unless the payload carries its own status (an
 // abort's 503), never cached, and the body the error alone
-// ({"error": {...}}), never the envelope, even where SHOW_PRIVATE_VARS
+// ({"error": {...}}) unless the run set one of its own (an empty one
+// included), never the envelope, even where SHOW_PRIVATE_VARS
 // (dev) shows envelopes. Without it a failed compute answered 200 with the
 // writer's own _txc bookkeeping as its body.
 func failureResponse(output string) string {
@@ -151,7 +152,7 @@ func failureResponse(output string) string {
 	if !gjson.Get(output, "_txc.web.res.headers.cache-control").Exists() {
 		output, _ = sjson.Set(output, "_txc.web.res.headers.cache-control.0", "no-store")
 	}
-	if gjson.Get(output, "_txc.web.res.body").String() == "" {
+	if !hasBody(output) {
 		body, ok := stripTopLevelUnderscoreFast(output)
 		if !ok {
 			body = stripTopLevelUnderscoreSlow(output)
@@ -161,11 +162,18 @@ func failureResponse(output string) string {
 	return output
 }
 
+// hasBody reports whether the run set _txc.web.res.body. An empty body is
+// a body: a 404 or 204 with nothing in it. Only a missing (or null) one
+// leaves the response to the envelope.
+func hasBody(output string) bool {
+	b := gjson.Get(output, "_txc.web.res.body")
+	return b.Exists() && b.Type != gjson.Null
+}
+
 // getOutput convert a body from base64, or return json
 func getOutput(output string, hidePrivate bool) ([]byte, error) {
 
-	b64BodyString := gjson.Get(output, "_txc.web.res.body").String()
-	if b64BodyString == "" {
+	if !hasBody(output) {
 		// no body = return raw output
 
 		// Per-event override: if _txc.flag_private is true, keep
@@ -188,7 +196,7 @@ func getOutput(output string, hidePrivate bool) ([]byte, error) {
 		return []byte(output), nil
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(b64BodyString)
+	decoded, err := base64.StdEncoding.DecodeString(gjson.Get(output, "_txc.web.res.body").String())
 	if err != nil {
 		return nil, err
 	}

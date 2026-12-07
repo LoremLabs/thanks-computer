@@ -108,6 +108,18 @@ func TestGetOutput(t *testing.T) {
       true,
       nil,
 		},
+		// An empty body is a body: nothing, not the envelope.
+		{
+			`{"a":1,"_txc":{"web":{"res":{"body":"","status":404}}}}`,
+			true,
+			[]byte{},
+		},
+		// A null body is no body: the envelope.
+		{
+			`{"a":1,"_txc":{"web":{"res":{"body":null,"status":200}}}}`,
+			true,
+			[]byte(`{"a":1}`),
+		},
 		// _txc.flag_private overrides hidePrivate=true: _* fields stay.
 		{
 			`{"a":1,"_txc":{"flag_private":true,"web":{"res":{"headers":{"content-type":["application/json"]},"status":200}}}}`,
@@ -149,6 +161,11 @@ func TestFailureResponse(t *testing.T) {
 			"a cancel",
 			`{"err":"canceled"}`,
 			"500", "no-store", `{"err":"canceled"}`,
+		},
+		{
+			"its own empty body stands",
+			`{"error":{"message":"x"},"_txc":{"web":{"res":{"body":""}}}}`,
+			"500", "no-store", ``,
 		},
 		{
 			"its own cache-control and body stand",

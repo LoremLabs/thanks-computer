@@ -745,3 +745,50 @@ func TestHandleTraceRequest_StepVersion(t *testing.T) {
 		t.Error("not on the wire as stack_version")
 	}
 }
+
+// tenantReader is an archive that can narrow a lookup to one tenant.
+type tenantReader struct {
+	inlineOnlyReader
+	gets, tenantGets []string
+}
+
+func (r *tenantReader) Get(_ context.Context, rid string, _ bool) (trace.RequestDetail, error) {
+	r.gets = append(r.gets, rid)
+	return trace.RequestDetail{RID: rid, Tenant: "acme", Status: "ok"}, nil
+}
+
+func (r *tenantReader) GetForTenant(_ context.Context, rid, tenant string, _ bool) (trace.RequestDetail, error) {
+	r.tenantGets = append(r.tenantGets, tenant+"/"+rid)
+	if tenant != "acme" {
+		return trace.RequestDetail{}, trace.ErrNotFound
+	}
+	return trace.RequestDetail{RID: rid, Tenant: "acme", Status: "ok"}, nil
+}
+
+// A caller confined to a tenant has its trace looked up in that tenant's
+// traces alone, where the backend can; the operator's view still looks
+// everywhere.
+func TestHandleTraceRequest_NarrowsToTheTenant(t *testing.T) {
+	c := newTestController(t, config.Config{Personalities: "admin"})
+	rdr := &tenantReader{}
+	c.traceReader = rdr
+
+	get := func(as func(*http.Request) *http.Request) int {
+		req := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/x", nil), map[string]string{"rid": "rid-acme"})
+		w := httptest.NewRecorder()
+		c.handleTraceRequest(w, as(req))
+		return w.Code
+	}
+	if code := get(func(r *http.Request) *http.Request { return asTenant(r, "acme") }); code != http.StatusOK {
+		t.Errorf("owner read: status %d, want 200", code)
+	}
+	if code := get(func(r *http.Request) *http.Request { return asTenant(r, "other") }); code != http.StatusNotFound {
+		t.Errorf("cross-tenant read: status %d, want 404", code)
+	}
+	if code := get(asSuperAdmin); code != http.StatusOK {
+		t.Errorf("operator read: status %d, want 200", code)
+	}
+	if strings.Join(rdr.tenantGets, ",") != "acme/rid-acme,other/rid-acme" || strings.Join(rdr.gets, ",") != "rid-acme" {
+		t.Errorf("tenant lookups %v, whole-archive lookups %v", rdr.tenantGets, rdr.gets)
+	}
+}

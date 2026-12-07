@@ -91,3 +91,25 @@ func TestContinuation202ReplacesHeaderArrays(t *testing.T) {
 		})
 	}
 }
+
+// TestRunKeepsAnEmptyBody: `@web.res.body = b64""` reaches the web head as
+// an empty body, present, which it sends as nothing (personality/web
+// hasBody), not as a missing one that falls back to the envelope.
+func TestRunKeepsAnEmptyBody(t *testing.T) {
+	pu, _ := newTestUnit(t)
+	seedOp(t, pu, "svc", 100, "notfound",
+		`EMIT @web.res.status = 404, @web.res.body = b64"", @halt = true`)
+
+	resCh := make(chan event.Payload, 16)
+	if err := pu.Run(context.Background(), `{}`, "svc/100", resCh); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	msgs := drain(resCh)
+	if len(msgs) != 1 {
+		t.Fatalf("want one payload, got %+v", msgs)
+	}
+	body := gjson.Get(msgs[0].Raw, "_txc.web.res.body")
+	if !body.Exists() || body.Type != gjson.String || body.String() != "" {
+		t.Errorf("body = %s (%v), want an empty string; payload %s", body.Raw, body.Type, msgs[0].Raw)
+	}
+}

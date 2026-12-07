@@ -2644,9 +2644,8 @@ func (pu *Unit) emitContinuation202(ctx context.Context, raw, rcid string, resCh
 			{Path: "_txc.web.res.headers.location", Val: []string{pollURL}},
 			{Path: "_txc.web.res.headers.content-type", Val: []string{"text/plain; charset=utf-8"}},
 			{Path: "_txc.web.res.headers.cache-control", Val: []string{"no-store"}},
-			// Non-empty body: the inlet treats an empty _txc.web.res.body as
-			// "no body → emit the whole envelope". The browser discards this
-			// and follows Location.
+			// A short body, as redirects carry; the browser discards it and
+			// follows Location.
 			{Path: "_txc.web.res.body", Val: base64.StdEncoding.EncodeToString([]byte("redirecting…\n"))},
 		})
 	} else {

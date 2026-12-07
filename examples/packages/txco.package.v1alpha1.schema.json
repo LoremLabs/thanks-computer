@@ -168,7 +168,7 @@
     },
     "requires": {
       "type": "object",
-      "description": "Reserved for Phase 4 — designed now, NOT resolved in v1.",
+      "description": "Reserved.",
       "additionalProperties": false,
       "properties": {
         "packages": {

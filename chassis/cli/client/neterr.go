@@ -55,16 +55,17 @@ func prettifyNetworkError(err error, chassisAddr string) error {
 			Cause: err,
 		}
 	}
-	// Timeout — chassis is reachable but didn't answer in time.
-	// `errors.Is(err, context.DeadlineExceeded)` covers explicit
-	// context timeouts; the url.Error.Timeout() check catches the
-	// http.Client.Timeout case.
+	// Timeout: the url.Error.Timeout() check catches the
+	// http.Client.Timeout case. A dial that timed out never reached the
+	// chassis; otherwise it connected and was slow to answer.
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Timeout() {
-		return &NetworkError{
-			Msg:   fmt.Sprintf("timed out connecting to chassis at %s", host),
-			Cause: err,
+		msg := fmt.Sprintf("timed out waiting for an answer from the chassis at %s", host)
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Op == "dial" {
+			msg = fmt.Sprintf("timed out connecting to chassis at %s", host)
 		}
+		return &NetworkError{Msg: msg, Cause: err}
 	}
 	// Other syscalls worth calling out by friendly name. EHOSTUNREACH
 	// shows up on a wrong-network host; ENETUNREACH on a broken

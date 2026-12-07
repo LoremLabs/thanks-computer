@@ -212,7 +212,15 @@ func (c *Controller) handleTraceRequest(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "trace read error", http.StatusInternalServerError)
 		return
 	}
-	d, err := rdr.Get(r.Context(), rid, full)
+	var (
+		d   trace.RequestDetail
+		err error
+	)
+	if tg, ok := rdr.(trace.TenantGetter); ok && tenant != "" {
+		d, err = tg.GetForTenant(r.Context(), rid, tenant, full)
+	} else {
+		d, err = rdr.Get(r.Context(), rid, full)
+	}
 	if err != nil {
 		if errors.Is(err, trace.ErrNotFound) {
 			http.Error(w, "trace not found", http.StatusNotFound)

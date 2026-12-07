@@ -310,12 +310,6 @@ func notebookExport(ctx context.Context, d notebookDeps, in []byte) (event.Paylo
 	if truncated {
 		next = last
 	}
-	if buf.Len() == 0 {
-		// An empty @web.res.body means "no body" to the web personality,
-		// which would serve the envelope instead; an NDJSON reader skips a
-		// blank line.
-		buf.WriteByte('\n')
-	}
 	body := buf.Bytes()
 	notebookChargeBytes(ctx, int64(len(body)), in)
 

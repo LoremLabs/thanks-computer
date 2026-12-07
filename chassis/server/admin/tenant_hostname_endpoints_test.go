@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/loremlabs/thanks-computer/chassis/auth"
 	"github.com/loremlabs/thanks-computer/chassis/config"
+	"github.com/loremlabs/thanks-computer/chassis/tenants"
 )
 
 // seedStackForTest inserts a minimal stacks row so the hostname-create
@@ -771,5 +773,158 @@ func TestHostnameRefusesUnhostedStack(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("%d hostname rows bound to an unhosted stack, want 0", n)
+	}
+}
+
+// verifyFixture claims verify.example.com for the default tenant, which
+// issues its dns-txt challenge, then issues an http-01 one: the newer.
+func verifyFixture(t *testing.T) *Controller {
+	t.Helper()
+	c := newHostnameTestController(t)
+	body := mustJSON(t, map[string]any{"hostname": "verify.example.com", "stack": "default/web"})
+	rr := httptest.NewRecorder()
+	c.handleCreateHostname(rr, withTenantContext(
+		httptest.NewRequest(http.MethodPost, "/v1/tenants/default/hostnames",
+			bytes.NewReader(body)), "tnt_default"))
+	if rr.Code != http.StatusCreated && rr.Code != http.StatusOK {
+		t.Fatalf("claim: %d %s", rr.Code, rr.Body.String())
+	}
+	for _, m := range []string{"dns-txt", "http-01"} {
+		rr := httptest.NewRecorder()
+		req := mustMuxVarsRequest(t, http.MethodPost,
+			"/v1/tenants/default/hostnames/verify.example.com/challenges", "tnt_default",
+			map[string]string{"hostname": "verify.example.com"})
+		req.Body = io.NopCloser(bytes.NewReader(mustJSON(t, map[string]any{"method": m})))
+		req.Header.Set("Content-Type", "application/json")
+		c.handleCreateChallenge(rr, req)
+		if rr.Code != http.StatusCreated && rr.Code != http.StatusOK {
+			t.Fatalf("challenge %s: %d %s", m, rr.Code, rr.Body.String())
+		}
+	}
+	// The http-01 challenge is the newer, whatever the clock's resolution.
+	if _, err := c.pu.RuntimeDB.Exec(
+		`UPDATE tenant_hostname_challenges SET created_at = '2026-01-01T00:00:00Z' WHERE method = 'dns-txt'`); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func verify(t *testing.T, c *Controller) *httptest.ResponseRecorder {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	c.handleVerifyHostname(rr, mustMuxVarsRequest(t, http.MethodPost,
+		"/v1/tenants/default/hostnames/verify.example.com/verify", "tnt_default",
+		map[string]string{"hostname": "verify.example.com"}))
+	return rr
+}
+
+// passOnly is a challenge check that only method passes.
+func passOnly(method string, tried *[]string) func(context.Context, string, tenants.Challenge) error {
+	return func(_ context.Context, _ string, ch tenants.Challenge) error {
+		*tried = append(*tried, ch.Method)
+		if ch.Method == method {
+			return nil
+		}
+		return errors.New(ch.Method + " failed")
+	}
+}
+
+// TestVerifyTriesEveryActiveChallenge — an http-01 challenge that can't
+// pass (the edge redirects :80, say) no longer hides a TXT record that
+// does: verify tries both, newest first.
+func TestVerifyTriesEveryActiveChallenge(t *testing.T) {
+	c := verifyFixture(t)
+	var tried []string
+	c.checkChallenge = passOnly("dns-txt", &tried)
+	if rr := verify(t, c); rr.Code != http.StatusOK {
+		t.Fatalf("verify: %d %s", rr.Code, rr.Body.String())
+	}
+	if strings.Join(tried, ",") != "http-01,dns-txt" {
+		t.Errorf("tried %v, want the newer http-01 first, then dns-txt", tried)
+	}
+	host, err := c.tenants.LookupActiveHostname(context.Background(), "verify.example.com")
+	if err != nil || host.VerifiedAt == nil {
+		t.Fatalf("not verified: %+v %v", host, err)
+	}
+}
+
+// TestVerifySkipsAnExpiredChallenge — an expired http-01 challenge used
+// to answer challenge_expired without trying the live dns-txt one.
+func TestVerifySkipsAnExpiredChallenge(t *testing.T) {
+	c := verifyFixture(t)
+	if _, err := c.pu.RuntimeDB.Exec(
+		`UPDATE tenant_hostname_challenges SET expires_at = '2026-01-02T00:00:00Z' WHERE method = 'http-01'`); err != nil {
+		t.Fatal(err)
+	}
+	var tried []string
+	c.checkChallenge = passOnly("dns-txt", &tried)
+	if rr := verify(t, c); rr.Code != http.StatusOK {
+		t.Fatalf("verify: %d %s", rr.Code, rr.Body.String())
+	}
+	if strings.Join(tried, ",") != "dns-txt" {
+		t.Errorf("tried %v, want only dns-txt", tried)
+	}
+
+	// With every challenge expired, it says so.
+	c2 := verifyFixture(t)
+	if _, err := c2.pu.RuntimeDB.Exec(
+		`UPDATE tenant_hostname_challenges SET expires_at = '2026-01-02T00:00:00Z'`); err != nil {
+		t.Fatal(err)
+	}
+	c2.checkChallenge = passOnly("dns-txt", &tried)
+	if rr := verify(t, c2); rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "challenge_expired") {
+		t.Fatalf("all expired: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// TestVerifyReportsEveryFailure — when nothing passes, the answer names
+// the newest challenge (as with one) and lists each method's error.
+func TestVerifyReportsEveryFailure(t *testing.T) {
+	c := verifyFixture(t)
+	var tried []string
+	c.checkChallenge = passOnly("none", &tried)
+	rr := verify(t, c)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("verify: %d %s", rr.Code, rr.Body.String())
+	}
+	var got struct {
+		Detail struct {
+			Method    string            `json:"method"`
+			LastError string            `json:"last_error"`
+			Errors    map[string]string `json:"errors"`
+		} `json:"detail"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v %s", err, rr.Body.String())
+	}
+	d := got.Detail
+	if d.Method != "http-01" || d.LastError != "http-01 failed" ||
+		d.Errors["http-01"] != "http-01 failed" || d.Errors["dns-txt"] != "dns-txt failed" {
+		t.Errorf("detail = %+v; body %s", d, rr.Body.String())
+	}
+	host, err := c.tenants.LookupActiveHostname(context.Background(), "verify.example.com")
+	if err != nil || host.VerifiedAt != nil {
+		t.Fatalf("verified without a passing check: %+v %v", host, err)
+	}
+}
+
+// TestHostnamePortSuffix — the verifier fetches on --verify-http-port when
+// a proxy takes the hostname's HTTP, else on --web-addr's port.
+func TestHostnamePortSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		web, verify, want string
+	}{
+		{":8080", "", ":8080"},
+		{"", "", ""},
+		{":80", "", ""},
+		{"127.0.0.1:8081", "", ":8081"},
+		{":8080", "80", ""},
+		{":8080", ":80", ""},
+		{":8080", "8000", ":8000"},
+	} {
+		got := hostnamePortSuffix(config.Config{WebAddr: tc.web, VerifyHTTPPort: tc.verify})
+		if got != tc.want {
+			t.Errorf("web %q, verify %q: got %q, want %q", tc.web, tc.verify, got, tc.want)
+		}
 	}
 }

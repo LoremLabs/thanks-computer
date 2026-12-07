@@ -246,11 +246,10 @@ func TestNotebookExportNDJSON(t *testing.T) {
 	if !gjson.Get(raw, "_notebook.truncated").Bool() || len(body) > 80 || !strings.HasSuffix(string(body), "\n") {
 		t.Errorf("byte-capped export = %s (body %q)", raw, body)
 	}
-	// Empty notebook: still a body, still NDJSON-safe.
+	// Empty notebook: an empty body (no lines), not a missing one.
 	raw = callNotebook(t, notebookExport, d, "t1", `{"notebook":"task/none"}`, "")
 	nbWantOK(t, raw)
-	body, _ = base64.StdEncoding.DecodeString(gjson.Get(raw, "_txc.web.res.body").String())
-	if string(body) != "\n" || gjson.Get(raw, "_notebook.count").Int() != 0 {
+	if b := gjson.Get(raw, "_txc.web.res.body"); !b.Exists() || b.String() != "" || gjson.Get(raw, "_notebook.count").Int() != 0 {
 		t.Errorf("empty export = %s", raw)
 	}
 	raw = callNotebook(t, notebookExport, d, "t1", `{"notebook":"task/3","format":"csv"}`, "")

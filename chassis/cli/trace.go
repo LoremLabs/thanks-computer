@@ -43,7 +43,8 @@ func runTrace(args []string, stdout, stderr io.Writer) int {
 	verbose := fs.BoolP("verbose", "v", false, "include in/out payloads (requires --trace-mode=full)")
 	step := fs.String("step", "", "drill into a single step (e.g. \"100\" or \"100-hello\")")
 	plain := fs.Bool("plain", false, "force plain text output even on a TTY (skips the curses UI)")
-	grep := fs.String("grep", "", "list mode only: filter to traces whose step name or operation contains this substring")
+	grep := fs.String("grep", "", "list mode only: only traces that contain this text, case-insensitive (an archive backend searches what a trace's summary holds: its src, stack, route, status, tags and steps)")
+	limit := fs.Int("limit", 0, "list mode only: how many traces to list (default 50; the chassis lists at most 500)")
 	watch := fs.Int("watch", 0, "list mode only: auto-reload every N seconds (TUI only; uses ETags for cheap polling)")
 	fs.Usage = func() {
 		banner.PrintLogo(stderr)
@@ -94,7 +95,7 @@ Flags:
 
 	// No-rid mode: list the recent traces and let the user pick one.
 	if fs.NArg() == 0 {
-		return runTraceListMode(c, stdout, stderr, *plain, *asJSON, *grep, *watch)
+		return runTraceListMode(c, stdout, stderr, *plain, *asJSON, *grep, *limit, *watch)
 	}
 	rid := fs.Arg(0)
 
@@ -479,10 +480,11 @@ func traceModeOrUnset(s string) string {
 // runTraceListMode is the no-rid path: fetch a list of recent traces
 // and either launch the interactive browser (TTY) or print a plain
 // table (piped / --plain). grep, when non-empty, is forwarded to the
-// server's substring filter. watchSec, when > 0, enables periodic
-// auto-reload in the TUI (ignored in plain/JSON modes).
-func runTraceListMode(c *client.Client, stdout, stderr io.Writer, plain, asJSON bool, grep string, watchSec int) int {
-	list, err := c.ListTraces(context.Background(), 0, grep)
+// server's substring filter, and limit (0: the server's default) bounds
+// the list. watchSec, when > 0, enables periodic auto-reload in the TUI
+// (ignored in plain/JSON modes).
+func runTraceListMode(c *client.Client, stdout, stderr io.Writer, plain, asJSON bool, grep string, limit, watchSec int) int {
+	list, err := c.ListTraces(context.Background(), limit, grep)
 	if err != nil {
 		fmt.Fprintf(stderr, "trace: %v\n", err)
 		return 1
@@ -502,7 +504,7 @@ func runTraceListMode(c *client.Client, stdout, stderr io.Writer, plain, asJSON 
 
 	if !plain && banner.IsTTY(stdout) {
 		watchInterval := time.Duration(watchSec) * time.Second
-		if err := runTraceListTUI(c, list, grep, watchInterval); err != nil {
+		if err := runTraceListTUI(c, list, grep, limit, watchInterval); err != nil {
 			fmt.Fprintf(stderr, "trace: %v\n", err)
 			return 1
 		}
