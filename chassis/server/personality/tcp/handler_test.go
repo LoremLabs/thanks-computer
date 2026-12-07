@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -427,4 +428,77 @@ func TestHandlerFactsUnderResRefused(t *testing.T) {
 	if n := runs.Load(); n != 1 {
 		t.Errorf("%d runs, want 1: a refused event must not reach the pipeline", n)
 	}
+}
+
+// drainer holds its connections open until Drain, which says goodbye on
+// each and ends it.
+type drainer struct {
+	mu    sync.Mutex
+	conns map[net.Conn]drainee
+}
+
+type drainee struct{ bye, done chan struct{} }
+
+func (d *drainer) ServeConn(ctx context.Context, rc RoutedConn) error {
+	e := drainee{bye: make(chan struct{}), done: make(chan struct{})}
+	defer close(e.done)
+	d.mu.Lock()
+	d.conns[rc.Conn] = e
+	d.mu.Unlock()
+	fmt.Fprintf(rc.Conn, "hi\n")
+	// Not ctx: the server cancels it before Stop, and a Drainer's
+	// connections outlive that until Drain.
+	<-e.bye
+	_, err := fmt.Fprintf(rc.Conn, "goodbye, node restarting\n")
+	return err
+}
+
+// Drain says goodbye on every connection and waits for them to end.
+func (d *drainer) Drain(ctx context.Context) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return fmt.Errorf("Drain's context has no deadline")
+	}
+	d.mu.Lock()
+	ending := make([]drainee, 0, len(d.conns))
+	for c, e := range d.conns {
+		close(e.bye)
+		ending = append(ending, e)
+		delete(d.conns, c)
+	}
+	d.mu.Unlock()
+	for _, e := range ending {
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+var theDrainer = &drainer{conns: map[net.Conn]drainee{}}
+
+func init() {
+	RegisterHandler("drainer", func(*processor.Unit, Env) (Handler, error) { return theDrainer, nil })
+}
+
+// TestStopLetsADrainerSayGoodbye — Stop calls a Drainer handler's Drain
+// before it closes the connections, so what Drain has a handler say
+// reaches the client before EOF.
+func TestStopLetsADrainerSayGoodbye(t *testing.T) {
+	h := newHarness(t, withHandler("drainer"), nil, func(*event.Envelope) event.DispatchResult {
+		return event.DispatchResult{Payload: verdict("", ""), Tenant: "t1", Stack: "shop/_drainer",
+			Ingress: "host:d.example", HostnameVerified: true}
+	})
+	conn, r := dial(t, h.addr)
+	defer conn.Close()
+	if got := readLineT(t, r); got != "hi\n" {
+		t.Fatalf("got %q", got)
+	}
+	h.cancel()
+	h.ctrl.Stop()
+	if got := readLineT(t, r); got != "goodbye, node restarting\n" {
+		t.Fatalf("got %q before EOF, want the goodbye", got)
+	}
+	expectEOF(t, r)
 }

@@ -17,8 +17,9 @@
 //   - Each JOIN, PRIVMSG and NOTICE is a run in `<stack>/_irc` before it
 //     takes effect; a rule refuses one with `@irc.res.action = "deny"`.
 //
-// This is milestone M0 of pause's docs/0003: one node. Several nodes (a
-// relay, presence across nodes, drain) come next.
+// One node is a whole network. With --irc-relay, several nodes serve the
+// same networks: what is said reaches every node's members, and presence
+// is derived from each node's own connections (cluster.go).
 package irc
 
 import (
@@ -26,6 +27,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -56,6 +58,22 @@ type settings struct {
 	historyTTL      time.Duration // how long a channel keeps what was said
 	fillWait        time.Duration // how long an early message waits for the one before it
 	maxLogins       int           // failed sign-ins before the connection is closed
+
+	// With a relay (cluster.go).
+	leaseTTL    time.Duration // how long this node's lease outlives its last renewal
+	leaseEvery  time.Duration // how often it is renewed, and others' checked
+	resyncEvery time.Duration // how often presence is re-read in full anyway
+	syncRetry   time.Duration // how soon a snapshot behind a gap is read again
+	settle      time.Duration // when presence is read a second time after activating
+	snapTTL     time.Duration // how long a snapshot outlives its last write
+	snapEvery   time.Duration // how often an unchanged snapshot is rewritten
+}
+
+// clusterDefaults are the relay settings a node runs with.
+func clusterDefaults(s *settings) {
+	s.leaseTTL, s.leaseEvery = 30*time.Second, 10*time.Second
+	s.resyncEvery, s.syncRetry, s.settle = 5*time.Minute, time.Second, time.Second
+	s.snapTTL, s.snapEvery = 24*time.Hour, 6*time.Hour
 }
 
 func parseSettings(conf config.Config) (settings, error) {
@@ -85,6 +103,7 @@ func parseSettings(conf config.Config) (settings, error) {
 	if s.sendQ <= 0 {
 		s.sendQ = 1024
 	}
+	clusterDefaults(&s)
 	return s, nil
 }
 
@@ -99,9 +118,16 @@ type server struct {
 	logs   *notebook.Store
 	now    func() time.Time
 	start  time.Time
+	cl     *cluster // nil: this node is the whole network
 
-	mu   sync.Mutex
-	nets map[string]*network // by tenant
+	// draining: the node is stopping, and says nothing more about who
+	// leaves it, to its own clients or the other nodes. Each of them may be
+	// back through another node before anyone needs to know.
+	draining atomic.Bool
+
+	mu      sync.Mutex
+	nets    map[string]*network // by tenant
+	clients map[*client]struct{}
 }
 
 func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
@@ -126,11 +152,27 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 	for _, t := range trusts {
 		log.Info("irc: trusting id_tokens", zap.String("issuer", t.Issuer), zap.Strings("audiences", t.Audiences))
 	}
-	if !env.KVShared {
+	var open RelayConstructor
+	if name := strings.TrimSpace(pu.Conf.IRCRelay); name != "" {
+		if !env.KVShared {
+			return nil, errors.New("irc: --irc-relay " + name + " needs a KV store the nodes share (--kvstore redis): presence and nick bindings live there")
+		}
+		if open, err = lookupRelay(name); err != nil {
+			return nil, err
+		}
+	} else if !env.KVShared {
 		log.Info("irc: the KV store is this node's own, so nick bindings are too")
 	}
 	// The verifier's background key refreshes live as long as the node.
-	return newServer(log, cfg, env, oidc.NewVerifier(context.Background(), trusts, nil)), nil
+	s := newServer(log, cfg, env, oidc.NewVerifier(context.Background(), trusts, nil))
+	if open != nil {
+		cl, err := newCluster(s, open, env.NodeID, env.KV)
+		if err != nil {
+			return nil, err
+		}
+		log.Info("irc: sharing networks with other nodes", zap.String("relay", pu.Conf.IRCRelay), zap.String("instance", cl.inst))
+	}
+	return s, nil
 }
 
 func newServer(log *zap.Logger, cfg settings, env tcp.Env, v verifier) *server {
@@ -139,10 +181,77 @@ func newServer(log *zap.Logger, cfg settings, env tcp.Env, v verifier) *server {
 		log: log, cfg: cfg, lim: env.Limits, verify: v,
 		accts: accounts{kv: env.KV, now: now},
 		logs:  env.Notebook, now: now, start: now(),
-		nets: map[string]*network{},
+		nets: map[string]*network{}, clients: map[*client]struct{}{},
 	}
 }
 
 func (s *server) ServeConn(ctx context.Context, rc tcp.RoutedConn) error {
-	return newClient(s, ctx, rc).serve()
+	c := newClient(s, ctx, rc)
+	s.mu.Lock()
+	s.clients[c] = struct{}{}
+	s.mu.Unlock()
+	// The head's context ends when the node starts shutting down, before
+	// Drain: from then on, connections ending are the node going away.
+	stop := context.AfterFunc(ctx, s.shuttingDown)
+	defer func() {
+		stop()
+		s.mu.Lock()
+		delete(s.clients, c)
+		s.mu.Unlock()
+		close(c.ended)
+	}()
+	return c.serve()
+}
+
+func (s *server) shuttingDown() {
+	s.draining.Store(true)
+	if s.cl != nil {
+		s.cl.draining.Store(true)
+	}
+}
+
+// Drain ends every connection with `ERROR :Server restarting`, spread over
+// most of the drain window so the clients don't all reconnect at once,
+// and waits for them to go. With a relay, the node says nothing about
+// them to the other nodes: its snapshot stands until its lease runs out,
+// so a client back on another node by then was never seen to leave.
+func (s *server) Drain(ctx context.Context) error {
+	s.shuttingDown()
+	if s.cl != nil {
+		s.cl.stop()
+	}
+	s.mu.Lock()
+	clients := make([]*client, 0, len(s.clients))
+	for c := range s.clients {
+		clients = append(clients, c)
+	}
+	s.mu.Unlock()
+	window := 3 * time.Second
+	if d, ok := ctx.Deadline(); ok {
+		window = time.Until(d) * 3 / 5
+	}
+	var step time.Duration
+	if len(clients) > 1 {
+		step = window / time.Duration(len(clients)-1)
+	}
+	for i, c := range clients {
+		c.kick("Server restarting")
+		if i < len(clients)-1 && step > 0 {
+			select {
+			case <-time.After(step):
+			case <-ctx.Done():
+				step = 0
+			}
+		}
+	}
+	for _, c := range clients {
+		select {
+		case <-c.ended:
+		case <-ctx.Done():
+		}
+	}
+	if s.cl != nil {
+		return s.cl.relay.Close()
+	}
+	return nil
 }

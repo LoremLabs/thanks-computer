@@ -69,6 +69,12 @@ type harness struct {
 	logs   *observer.ObservedLogs
 	ctx    context.Context
 
+	// What a node is built from, for more nodes (cluster_test.go).
+	env  tcp.Env
+	cfg  settings
+	zlog *zap.Logger
+	hub  *hub
+
 	rules atomic.Value // rules
 
 	mu     sync.Mutex
@@ -107,6 +113,7 @@ func newHarness(t *testing.T, tune func(*settings)) *harness {
 	h := &harness{t: t, verify: &fakeVerifier{tokens: map[string]oidc.Claims{}}, logs: logs}
 	env := tcp.Env{Name: Name, Limits: tcp.Limits{RespTimeout: 2 * time.Second}, Logger: zap.New(core),
 		Notebook: nb, KV: kvstore.New(store, 0, 0)}
+	h.env, h.cfg, h.zlog = env, cfg, zap.New(core)
 	h.srv = newServer(zap.New(core), cfg, env, h.verify)
 	h.rules.Store(rules(allowLogins))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -172,6 +179,12 @@ type testClient struct {
 // dial opens a connection to the handler, as the head would hand it one.
 func (h *harness) dial(name string) *testClient {
 	h.t.Helper()
+	return h.dialTo(h.srv, name)
+}
+
+// dialTo opens a connection to one node's handler.
+func (h *harness) dialTo(srv *server, name string) *testClient {
+	h.t.Helper()
 	srvEnd, cliEnd := net.Pipe()
 	rc := tcp.RoutedConn{
 		Conn: srvEnd, RID: name + "-" + string(rune('a'+h.n.Add(1))), Listener: "irc",
@@ -180,7 +193,7 @@ func (h *harness) dial(name string) *testClient {
 	}
 	c := &testClient{t: h.t, name: name, conn: cliEnd, r: bufio.NewReader(cliEnd), done: make(chan error, 1)}
 	go func() {
-		err := h.srv.ServeConn(h.ctx, rc)
+		err := srv.ServeConn(h.ctx, rc)
 		_ = srvEnd.Close() // the head closes the socket when ServeConn returns
 		c.done <- err
 	}()

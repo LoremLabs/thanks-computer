@@ -243,6 +243,12 @@ func (h *ircHandler) ServeConn(ctx context.Context, rc tcp.RoutedConn) error {
   notebook store and a KV handle (nil when the node has none). A factory
   error stops the node from starting.
   A panic in `ServeConn` costs that connection, not the chassis.
+- A handler that is also a `tcp.Drainer` ends its own connections when
+  the node stops: `Stop` closes the listeners, calls `Drain(ctx)` (the
+  context ends after `--tcp-drain-timeout`), and only then closes what is
+  left. `irc` uses it to say `ERROR :Server restarting`, spread over the
+  window. The server cancels `ServeConn`'s context before `Stop`, so a
+  Drainer's connections must not end on that context alone.
 - The stack's verdict for a new source needs its own author-writable
   subtree (`@irc.res.*`), allow-listed alongside `tcp.res` when the
   handler lands. Names another head owns (`mail`, `http`, `cron`, …) are

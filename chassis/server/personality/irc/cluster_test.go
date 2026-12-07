@@ -1,0 +1,432 @@
+package irc
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+)
+
+// hub is the relay for nodes in one test process: each node's frames go
+// to every other node, in order, unless the test says to drop or hold
+// them. Like a real bus, it never blocks a publisher.
+type hub struct {
+	mu    sync.Mutex
+	nodes map[string]*hubNode // by origin
+	rule  func(from, to string, fr frame) hubVerdict
+	held  []hubFrame
+}
+
+type hubVerdict int
+
+const (
+	pass hubVerdict = iota
+	drop
+	hold
+)
+
+type hubFrame struct {
+	to     *hubNode
+	tenant string
+	b      []byte
+}
+
+type hubNode struct {
+	h    *hub
+	cfg  RelayConfig
+	q    chan hubFrame
+	done chan struct{}
+	once sync.Once
+}
+
+func newHub() *hub { return &hub{nodes: map[string]*hubNode{}} }
+
+func (h *hub) open(cfg RelayConfig) (Relay, error) {
+	n := &hubNode{h: h, cfg: cfg, q: make(chan hubFrame, 4096), done: make(chan struct{})}
+	h.mu.Lock()
+	h.nodes[cfg.Origin] = n
+	h.mu.Unlock()
+	go func() {
+		for {
+			select {
+			case f := <-n.q:
+				n.cfg.Deliver(f.tenant, f.b)
+			case <-n.done:
+				return
+			}
+		}
+	}()
+	return n, nil
+}
+
+func (n *hubNode) Publish(tenant string, b []byte) { n.h.publish(n.cfg.Origin, tenant, b) }
+
+func (n *hubNode) Close() error {
+	n.h.cut(n.cfg.Origin)
+	n.once.Do(func() { close(n.done) })
+	return nil
+}
+
+func (h *hub) publish(from, tenant string, b []byte) {
+	var fr frame
+	_ = json.Unmarshal(b, &fr)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.nodes[from] == nil {
+		return // cut off
+	}
+	for origin, n := range h.nodes {
+		if origin == from {
+			continue
+		}
+		v := pass
+		if h.rule != nil {
+			v = h.rule(from, origin, fr)
+		}
+		switch v {
+		case drop:
+		case hold:
+			h.held = append(h.held, hubFrame{to: n, tenant: tenant, b: b})
+		default:
+			select {
+			case n.q <- hubFrame{tenant: tenant, b: b}:
+			default: // a slow consumer loses frames
+			}
+		}
+	}
+}
+
+func (h *hub) setRule(r func(from, to string, fr frame) hubVerdict) {
+	h.mu.Lock()
+	h.rule = r
+	h.mu.Unlock()
+}
+
+// release delivers the held frames, last first.
+func (h *hub) release() {
+	h.mu.Lock()
+	held := h.held
+	h.held = nil
+	h.mu.Unlock()
+	for _, f := range slices.Backward(held) {
+		f.to.q <- hubFrame{tenant: f.tenant, b: f.b}
+	}
+}
+
+// cut takes a node off the bus: it neither sends nor receives.
+func (h *hub) cut(origin string) {
+	h.mu.Lock()
+	delete(h.nodes, origin)
+	h.mu.Unlock()
+}
+
+// missed tells a node the bus may have lost frames for it.
+func (h *hub) missed(s *server) {
+	h.mu.Lock()
+	n := h.nodes[s.cl.inst]
+	h.mu.Unlock()
+	n.cfg.Missed()
+}
+
+// clusterSettings are fast clocks for presence in tests. KV keeps expiry
+// in whole seconds, so a lease is no shorter than 2s.
+func clusterSettings(s *settings) {
+	s.leaseTTL, s.leaseEvery = 2*time.Second, 200*time.Millisecond
+	s.resyncEvery, s.syncRetry, s.settle = time.Hour, 50*time.Millisecond, 100*time.Millisecond
+	s.snapTTL, s.snapEvery = time.Hour, time.Hour
+	s.fillWait = 50 * time.Millisecond
+}
+
+// newClusterHarness is two nodes sharing one KV store, one notebook store
+// and the hub: what several txco nodes share in production.
+func newClusterHarness(t *testing.T) (h *harness, a, b *server) {
+	h = newHarness(t, clusterSettings)
+	h.env.KVShared = true
+	h.hub = newHub()
+	return h, h.addNode("node-a"), h.addNode("node-b")
+}
+
+func (h *harness) addNode(name string) *server {
+	h.t.Helper()
+	s := newServer(h.zlog.With(zap.String("node", name)), h.cfg, h.env, h.verify)
+	if _, err := newCluster(s, h.hub.open, name, h.env.KV); err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(s.cl.stop)
+	return s
+}
+
+// crash stops a node the hard way: off the bus, its lease no longer
+// renewed, its connections dropped without a word to anyone.
+func (h *harness) crash(s *server) {
+	s.cl.draining.Store(true)
+	s.cl.stop()
+	h.hub.cut(s.cl.inst)
+	s.mu.Lock()
+	for c := range s.clients {
+		_ = c.rc.Conn.Close()
+	}
+	s.mu.Unlock()
+}
+
+// written waits until a node's snapshot for the tenant is current.
+func (h *harness) written(s *server) {
+	h.t.Helper()
+	n := s.network("t1")
+	for range 200 {
+		n.mu.Lock()
+		done := !n.snap.dirty && !n.snap.writing
+		n.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.t.Fatal("the snapshot was never written")
+}
+
+// quietFor checks nothing arrives for d.
+func (c *testClient) quietFor(d time.Duration) {
+	c.t.Helper()
+	_ = c.conn.SetReadDeadline(time.Now().Add(d))
+	if l, err := c.r.ReadString('\n'); err == nil {
+		c.t.Fatalf("%s: expected nothing, got %q", c.name, strings.TrimRight(l, "\r\n"))
+	}
+}
+
+// TestTwoNodesChat — the same network on two nodes: who is in a channel,
+// and what is said in it, whichever node each person is on.
+func TestTwoNodesChat(t *testing.T) {
+	h, a, b := newClusterHarness(t)
+	alice := h.dialTo(a, "alice")
+	alice.signIn("alice", h.token("a", "pause"), "echo-message", "message-tags")
+	alice.join("#lobby")
+	h.written(a)
+
+	bob := h.dialTo(b, "bob")
+	bob.signIn("bob", h.token("b", "pause"), "message-tags")
+	bob.send("JOIN #lobby")
+	bob.expect("bob!bob@user/bob JOIN #lobby")
+	bob.expect("353 bob = #lobby :alice bob")
+	bob.expect(" 366 ")
+	alice.expect("bob!bob@user/bob JOIN #lobby")
+
+	alice.send("PRIVMSG #lobby :hello from a")
+	alice.expect("PRIVMSG #lobby :hello from a")
+	got := bob.expect("alice!alice@user/alice PRIVMSG #lobby :hello from a")
+	bob.send("PRIVMSG #lobby :hello from b")
+	alice.expect("bob!bob@user/bob PRIVMSG #lobby :hello from b")
+	if !strings.Contains(got, "-1 :") {
+		t.Errorf("first message's msgid isn't seq 1: %q", got)
+	}
+
+	// One log: history on either node is the same.
+	bob.send("CHATHISTORY LATEST #lobby * 10")
+	bob.expect("PRIVMSG #lobby :hello from a")
+	bob.expect("PRIVMSG #lobby :hello from b")
+
+	bob.send("PART #lobby :later")
+	alice.expect("bob!bob@user/bob PART #lobby :later")
+	bob.send("QUIT :bye")
+	alice.quiet() // bob had left every channel alice is in
+}
+
+// TestAccountPresenceAcrossNodes — an account with a connection on each
+// node is one presence: others hear it join once, and leave once, when
+// its last connection goes.
+func TestAccountPresenceAcrossNodes(t *testing.T) {
+	h, a, b := newClusterHarness(t)
+	bob := h.dialTo(a, "bob")
+	bob.signIn("bob", h.token("b", "pause"))
+	bob.join("#lobby")
+
+	a1 := h.dialTo(a, "alice-1")
+	a1.signIn("alice", h.token("a", "pause"))
+	a1.join("#lobby")
+	bob.expect("alice!alice@user/alice JOIN #lobby")
+
+	a2 := h.dialTo(b, "alice-2")
+	a2.signIn("alice", h.token("a", "pause"))
+	a2.send("JOIN #lobby")
+	a2.expect("353 alice = #lobby :alice bob")
+	bob.quietFor(200 * time.Millisecond) // a second connection: nothing to see
+
+	a1.send("QUIT :first one")
+	a1.closed()
+	bob.quietFor(200 * time.Millisecond) // still here, on the other node
+
+	a2.send("PART #lobby :off to work")
+	bob.expect("alice!alice@user/alice PART #lobby :off to work")
+
+	a2.send("JOIN #lobby")
+	bob.expect("alice!alice@user/alice JOIN #lobby")
+	a2.send("QUIT :done")
+	bob.expect("alice!alice@user/alice QUIT :Quit: done")
+}
+
+// TestCrashedNodeIsReaped — a node that dies says nothing; its lease runs
+// out, and the others see its people leave.
+func TestCrashedNodeIsReaped(t *testing.T) {
+	h, a, b := newClusterHarness(t)
+	alice := h.dialTo(a, "alice")
+	alice.signIn("alice", h.token("a", "pause"))
+	alice.join("#lobby")
+	bob := h.dialTo(b, "bob")
+	bob.signIn("bob", h.token("b", "pause"))
+	bob.join("#lobby")
+	alice.expect("bob!bob@user/bob JOIN #lobby")
+
+	start := time.Now()
+	h.crash(a)
+	bob.expect("alice!alice@user/alice QUIT :" + lostWhy)
+	if d := time.Since(start); d < 500*time.Millisecond {
+		t.Errorf("reaped after %v, before the lease (%v) could have run out", d, h.cfg.leaseTTL)
+	}
+}
+
+// TestDrainLosesNobody — a node draining for a restart says goodbye to its
+// clients; one that reconnects to another node before its old node's lease
+// runs out is never seen to leave.
+func TestDrainLosesNobody(t *testing.T) {
+	h, a, b := newClusterHarness(t)
+	alice := h.dialTo(a, "alice")
+	alice.signIn("alice", h.token("a", "pause"))
+	alice.join("#lobby")
+	carol := h.dialTo(a, "carol")
+	carol.signIn("carol", h.token("c", "pause"))
+	carol.join("#lobby")
+	bob := h.dialTo(b, "bob")
+	bob.signIn("bob", h.token("b", "pause"))
+	bob.join("#lobby")
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	go func() { _ = a.Drain(ctx) }()
+	// Whichever goes first, the other isn't told: both are leaving node a,
+	// and either may be back through another node.
+	alice.expect("ERROR :Closing link: Server restarting", " QUIT ", " PART ")
+	alice.closed()
+
+	again := h.dialTo(b, "alice-again")
+	again.signIn("alice", h.token("a", "pause"))
+	again.join("#lobby")
+	carol.expect("ERROR :Closing link: Server restarting", " QUIT ", " PART ")
+
+	// alice came back; carol didn't, and is seen to go when the lease ends.
+	// (again reads it too: on a net.Pipe an unread write blocks, and fails
+	// the connection when the write deadline passes.)
+	bob.expect("carol!carol@user/carol QUIT :"+lostWhy, "alice!alice@user/alice")
+	again.expect("carol!carol@user/carol QUIT :"+lostWhy, "alice!alice@user/alice")
+	bob.quietFor(h.cfg.leaseTTL)
+}
+
+// TestRelayLosesAndReordersFrames — the relay is best effort: a lost or
+// late frame costs latency, never a message or a presence.
+func TestRelayLosesAndReordersFrames(t *testing.T) {
+	h, a, b := newClusterHarness(t)
+	alice := h.dialTo(a, "alice")
+	alice.signIn("alice", h.token("a", "pause"))
+	alice.join("#lobby")
+	bob := h.dialTo(b, "bob")
+	bob.signIn("bob", h.token("b", "pause"))
+	bob.join("#lobby")
+	alice.expect("bob!bob@user/bob JOIN #lobby")
+	aInst := a.cl.inst
+
+	textIs := func(fr frame, text string) bool {
+		var s said
+		return fr.Kind == frameMsg && json.Unmarshal(fr.Data, &s) == nil && s.Text == text
+	}
+
+	// A lost message is read from the log once the next one shows the gap.
+	h.hub.setRule(func(from, _ string, fr frame) hubVerdict {
+		if from == aInst && textIs(fr, "one") {
+			return drop
+		}
+		return pass
+	})
+	alice.send("PRIVMSG #lobby :one", "PRIVMSG #lobby :two")
+	bob.expect("PRIVMSG #lobby :one", "two")
+	bob.expect("PRIVMSG #lobby :two")
+
+	// Frames that arrive backwards are heard in order.
+	h.hub.setRule(func(from, _ string, fr frame) hubVerdict {
+		if from == aInst && fr.Kind == frameMsg {
+			return hold
+		}
+		return pass
+	})
+	alice.send("PRIVMSG #lobby :three", "PRIVMSG #lobby :four")
+	alice.quiet()
+	h.hub.release()
+	bob.expect("PRIVMSG #lobby :three", "four")
+	bob.expect("PRIVMSG #lobby :four")
+
+	// A lost presence frame is recovered from the snapshot once a later
+	// one shows the gap.
+	h.hub.setRule(func(from, _ string, fr frame) hubVerdict {
+		if from == aInst && fr.Kind == frameConn && fr.Conn.Account == "carol" && len(fr.Conn.Channels) > 0 {
+			return drop
+		}
+		return pass
+	})
+	carol := h.dialTo(a, "carol")
+	carol.signIn("carol", h.token("c", "pause"))
+	carol.join("#lobby")
+	dave := h.dialTo(a, "dave")
+	dave.signIn("dave", h.token("d", "pause"))
+	bob.expect("carol!carol@user/carol JOIN #lobby")
+
+	// Lost with nothing after it: the relay says it may have lost frames
+	// (it reconnected), and the node re-reads presence and the log.
+	h.hub.setRule(func(from, _ string, fr frame) hubVerdict {
+		if from == aInst {
+			return drop
+		}
+		return pass
+	})
+	dave.join("#lobby")
+	alice.send("PRIVMSG #lobby :while you were out")
+	alice.expect("dave!dave@user/dave JOIN #lobby") // a's own members hear at once
+	bob.quiet()
+	h.hub.setRule(nil)
+	h.hub.missed(b)
+	bob.expect("dave!dave@user/dave JOIN #lobby")
+	bob.expect("PRIVMSG #lobby :while you were out")
+}
+
+// TestActivatingReadsWhoIsElsewhere — a node's first connection to a
+// network brings the other nodes' people with it, and a node with nobody
+// on a network keeps nothing about it.
+func TestActivatingReadsWhoIsElsewhere(t *testing.T) {
+	h, a, b := newClusterHarness(t)
+	alice := h.dialTo(a, "alice")
+	alice.signIn("alice", h.token("a", "pause"))
+	alice.join("#lobby")
+	alice.join("#den")
+	h.written(a)
+
+	bob := h.dialTo(b, "bob")
+	bob.signIn("bob", h.token("b", "pause"))
+	bob.send("JOIN #den")
+	bob.expect("353 bob = #den :alice bob")
+	bob.send("QUIT :bye")
+	bob.closed()
+
+	n := b.network("t1")
+	for range 100 {
+		n.mu.Lock()
+		empty := !n.active && len(n.peers) == 0 && len(n.inChan) == 0 && len(n.onNet) == 0
+		n.mu.Unlock()
+		if empty {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Error("a node with no connections kept the other nodes' presence")
+}

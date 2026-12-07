@@ -79,6 +79,8 @@ type client struct {
 	done     chan struct{} // closed when the connection is ending
 	doneOnce sync.Once
 	wrote    sync.WaitGroup
+	ended    chan struct{}          // closed when ServeConn returns
+	kicked   atomic.Pointer[string] // why the node is ending the connection (Drain)
 
 	caps atomic.Uint32 // read by others
 
@@ -108,6 +110,7 @@ func newClient(s *server, ctx context.Context, rc tcp.RoutedConn) *client {
 		log:      s.log.With(zap.String("rid", rc.RID)),
 		out:      make(chan []byte, s.cfg.sendQ),
 		done:     make(chan struct{}),
+		ended:    make(chan struct{}),
 		channels: map[string]*channel{},
 	}
 }
@@ -133,12 +136,19 @@ func (c *client) serve() error {
 		if err := c.rc.Conn.SetReadDeadline(deadline); err != nil {
 			return err
 		}
+		if why := c.kicked.Load(); why != nil {
+			c.bye(*why)
+			return nil
+		}
 		line, tooLong, err := readLine(r)
 		if err != nil {
 			var ne net.Error
 			switch {
 			case errors.As(err, &ne) && ne.Timeout():
 				switch {
+				case c.kicked.Load() != nil:
+					c.bye(*c.kicked.Load())
+					return nil
 				case !c.registered && !c.srv.now().Before(registerBy):
 					c.bye("Registration timed out")
 					return nil
@@ -499,7 +509,7 @@ func (c *client) tryRegister() error {
 	c.registered = true
 	c.nick = c.account
 	c.net = c.srv.network(c.rc.Tenant)
-	c.net.connect(c)
+	c.net.connect(c.ctx, c)
 
 	network := c.host
 	c.numeric("001", "Welcome to the "+network+" IRC network, "+c.account)
@@ -739,6 +749,7 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 		return nil
 	}
 	ch.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typ, Data: data})
+	c.net.publishSaid(ch.folded, res, typ, data)
 	// Fan-out is work outside the run: about a fuel per 20 deliveries.
 	c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
 	return nil
@@ -866,6 +877,13 @@ func terminal(err error) bool {
 
 // bye ends the connection with ERROR, as servers do; why is what the
 // others hear in the QUIT.
+// kick has the node end the connection, from another goroutine: the read
+// loop wakes, says why, and finishes as for any other ending.
+func (c *client) kick(why string) {
+	c.kicked.Store(&why)
+	_ = c.rc.Conn.SetReadDeadline(time.Now())
+}
+
 func (c *client) bye(why string) {
 	c.why = why
 	c.send(nil, "", "ERROR", "Closing link: "+why)
@@ -890,16 +908,20 @@ func (c *client) finish() {
 // gone from hears a PART; if not, everyone who shared a channel with it
 // hears one QUIT.
 func (c *client) leaveAll() {
-	stillOn := c.net.disconnect(c)
 	reason := c.why
 	if reason == "" {
 		reason = "Connection closed"
 	}
+	stillOn := c.net.disconnect(c, reason)
+	quiet := c.srv.draining.Load()
 	quitTo := map[*client]bool{}
 	for _, ch := range c.channels {
 		for _, m := range c.net.leave(c, ch) {
+			if quiet {
+				continue
+			}
 			if stillOn {
-				m.sendFrom(c, "PART", ch.name, reason)
+				m.sendFrom(c.account, "PART", ch.name, reason)
 			} else {
 				quitTo[m] = true
 			}
@@ -907,7 +929,7 @@ func (c *client) leaveAll() {
 	}
 	c.channels = map[string]*channel{}
 	for m := range quitTo {
-		m.sendFrom(c, "QUIT", reason)
+		m.sendFrom(c.account, "QUIT", reason)
 	}
 }
 
@@ -1044,14 +1066,15 @@ func (c *client) mask() string {
 
 func cloak(account string) string { return "user/" + account }
 
-// sendFrom sends who's command (JOIN, PART, QUIT) to c, tagged as c asked.
-func (c *client) sendFrom(who *client, cmd string, params ...string) {
+// sendFrom sends an account's command (JOIN, PART, QUIT) to c, tagged as
+// c asked.
+func (c *client) sendFrom(account, cmd string, params ...string) {
 	if len(params) > 0 && params[len(params)-1] == "" && cmd != "JOIN" {
 		params = params[:len(params)-1]
 	}
 	var tags map[string]string
 	if c.has(capAccountTag) {
-		tags = map[string]string{"account": who.account}
+		tags = map[string]string{"account": account}
 	}
 	if c.has(capServerTime) {
 		if tags == nil {
@@ -1059,7 +1082,7 @@ func (c *client) sendFrom(who *client, cmd string, params ...string) {
 		}
 		tags["time"] = c.srv.now().UTC().Format("2006-01-02T15:04:05.000Z")
 	}
-	c.send(tags, who.prefix(), cmd, params...)
+	c.send(tags, account+"!"+account+"@"+cloak(account), cmd, params...)
 }
 
 // sendSaid sends a logged message to c, live or as history.

@@ -37,6 +37,18 @@ type Handler interface {
 	ServeConn(ctx context.Context, rc RoutedConn) error
 }
 
+// Drainer is a handler that can end its connections gracefully when the
+// node stops: say goodbye in its protocol, spread the reconnects out, keep
+// state another node will take over. Stop calls Drain after the listeners
+// close and before it closes the connections that are left, with a context
+// that ends after --tcp-drain-timeout. Drain returns once its connections
+// have ended, or when the context does: whatever is still open then is
+// closed. A handler that isn't a Drainer has its connections closed at
+// once, as before.
+type Drainer interface {
+	Drain(ctx context.Context) error
+}
+
 // HandlerFactory builds a handler once, at Start, from the node's Env. An
 // error stops the node from starting, as a port it cannot bind does.
 type HandlerFactory func(pu *processor.Unit, env Env) (Handler, error)

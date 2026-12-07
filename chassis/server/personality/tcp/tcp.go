@@ -86,6 +86,7 @@ type TCPController struct {
 
 	mu        sync.Mutex
 	listeners []net.Listener
+	handlers  map[string]Handler // one per handler name, shared by its listeners
 	addrs     []net.Addr
 	conns     map[*connection]struct{}
 	perTenant map[string]int
@@ -340,6 +341,12 @@ func (tcp *TCPController) Start() {
 					zap.String("handler", spec.Handler), zap.String("err", err.Error()))
 			}
 			handlers[spec.Handler] = h
+			tcp.mu.Lock()
+			if tcp.handlers == nil {
+				tcp.handlers = map[string]Handler{}
+			}
+			tcp.handlers[spec.Handler] = h
+			tcp.mu.Unlock()
 		}
 
 		tcp.pu.Logger.Info("tcp controller started",
@@ -878,10 +885,12 @@ func (tcp *TCPController) waitErr() error {
 	return ErrRunTimeout
 }
 
-// Stop closes the listeners, then every open connection, and waits for
-// their handlers to unwind, bounded by --tcp-drain-timeout. The server
-// has already run the in-flight drain and cancelled ctx by the time this
-// is called, so any run still waiting on the bus is already unblocking.
+// Stop closes the listeners, lets each Drainer handler end its own
+// connections (bounded by --tcp-drain-timeout), then closes every
+// connection left and waits for their handlers to unwind, bounded by
+// --tcp-drain-timeout again. The server has already run the in-flight
+// drain and cancelled ctx by the time this is called, so any run still
+// waiting on the bus is already unblocking.
 func (tcp *TCPController) Stop() {
 	if !tcp.pu.Conf.HasPersonality("tcp") {
 		return
@@ -895,6 +904,30 @@ func (tcp *TCPController) Stop() {
 			tcp.pu.Logger.Error("listeners close error", zap.String("err", err.Error()))
 		}
 	}
+	var drainers []Drainer
+	for _, h := range tcp.handlers {
+		if d, ok := h.(Drainer); ok {
+			drainers = append(drainers, d)
+		}
+	}
+	tcp.mu.Unlock()
+	if len(drainers) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), tcp.lim.DrainTimeout)
+		var dwg sync.WaitGroup
+		for _, d := range drainers {
+			dwg.Add(1)
+			go func() {
+				defer dwg.Done()
+				if err := d.Drain(ctx); err != nil {
+					tcp.pu.Logger.Warn("tcp handler drain", zap.String("err", err.Error()))
+				}
+			}()
+		}
+		dwg.Wait()
+		cancel()
+	}
+
+	tcp.mu.Lock()
 	live := make([]*connection, 0, len(tcp.conns))
 	for c := range tcp.conns {
 		live = append(live, c)

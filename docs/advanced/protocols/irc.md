@@ -7,9 +7,9 @@ inlet before anything happens, so who may enter, which channels exist and what
 may be said are the stack's rules. What is said is kept in a notebook per
 channel, in order, and replayed with `CHATHISTORY`._
 
-Status: one node. Several nodes sharing one network (a relay between them,
-presence across them) is the next step; until then run the `irc` listener on
-one node.
+One node is a whole network. Several nodes can serve the same networks, so
+that losing or restarting one drops only its own connections; see
+[Several nodes](#several-nodes).
 
 ## Turning it on
 
@@ -49,6 +49,7 @@ stack and hostname of the tenant.
 | `--irc-ping-timeout` | `30s` | …and closed if nothing comes back within this |
 | `--irc-sendq` | `1024` | lines queued for a slow client before it is dropped |
 | `--irc-history-ttl` | `720h` | how long a channel keeps what was said |
+| `--irc-relay` | none | how nodes serving the same networks reach each other: a relay backend the build registers (thanks-computer-service: `nats`) |
 
 ## Signing in
 
@@ -131,6 +132,37 @@ namespace, which no rule can append to or delete, with the
 `CHATHISTORY LATEST <channel> * <n>` (up to 100) answers in a `chathistory`
 batch; `CHATHISTORY LATEST <channel> msgid=<id> <n>` or `timestamp=<t>`
 returns what came after.
+
+## Several nodes
+
+With `--irc-relay`, every node running the `irc` handler serves the same
+networks: people on different nodes share channels, presence and history. The
+nodes need a shared KV store (`--kvstore redis`, which the handler checks) and
+a shared notebook store (Postgres), as well as the relay.
+
+- **What is said** is appended to the channel's log, which orders it, and
+  relayed so that members on other nodes hear it at once. A frame the relay
+  loses or delivers late only delays a message: a node reads the gap from the
+  log, and after the relay reconnects it reads whatever came after the last
+  message it delivered.
+- **Presence** follows one rule: a node is the authority only for the
+  connections attached to it. Each node keeps a snapshot of its connections
+  per tenant in KV (in the reserved `_txc.irc` namespace) and relays each
+  change to them. The other nodes derive who is where from those snapshots
+  and changes, and a node's snapshot counts only while its lease (a KV key
+  with a 30 s TTL, renewed every 10 s) is live. KV is written when presence
+  changes, and for the lease, never per message.
+- **A node that dies** says nothing. Its lease runs out, and within about 40
+  s the other nodes see its people leave, unless they are already back
+  through another node, in which case nobody sees them leave at all.
+- **A node that stops** (SIGTERM) ends each connection with `ERROR :Server
+  restarting`, spread over `--tcp-drain-timeout`, and says nothing more about
+  them. A client that reconnects to another node before the lease runs out is
+  never seen to leave.
+
+The relay is a small interface (`irc.Relay`) open core defines and ships no
+backend for: thanks-computer-service registers `nats`, one wildcard
+subscription per node on `txco.irc.>`.
 
 See [`examples/irc-hello`](../../../examples/irc-hello/) for a stack to try it
 with.
