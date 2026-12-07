@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -123,5 +125,32 @@ func TestCallDeclSourceList(t *testing.T) {
 	}
 	if entries, err := src.List(context.Background(), "gone"); err != nil || len(entries) != 0 {
 		t.Errorf("a revoked tenant lists nothing: %v %v", entries, err)
+	}
+}
+
+// The call list reads uncached declarations together too, in its order.
+func TestCallDeclSourceListReadsTogether(t *testing.T) {
+	fs, err := filestore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cas := &slowCAS{Store: fs, delay: 20 * time.Millisecond}
+	db, _ := fleetDecls(t, calldecl.Dir, 12, cas)
+	src := &callDeclSource{dbc: &dbcache.DbCache{Db: db, Source: db, Logger: zap.NewNop()}, fcas: cas}
+
+	got, err := src.List(context.Background(), "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 12 {
+		t.Fatalf("want 12 entries, got %d", len(got))
+	}
+	for i, e := range got {
+		if e.Name != fmt.Sprintf("n%02d", i) || e.Err != nil || e.Decl == nil {
+			t.Errorf("entry %d = %+v", i, e)
+		}
+	}
+	if m := cas.most.Load(); m < 2 || m > declReadsAtOnce {
+		t.Errorf("most reads at once = %d, want 2 to %d", m, declReadsAtOnce)
 	}
 }

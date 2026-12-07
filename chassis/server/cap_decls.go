@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"sync"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/loremlabs/thanks-computer/chassis/capdecl"
 	"github.com/loremlabs/thanks-computer/chassis/dbcache"
 	"github.com/loremlabs/thanks-computer/chassis/filecas"
@@ -68,6 +70,28 @@ func (s *capDeclSource) resolve(ctx context.Context, content, hash string) (*cap
 	}
 	s.cache.Store(hash, d)
 	return d, nil
+}
+
+// declReadsAtOnce is how many declarations one list resolves at the same
+// time. A fleet row holds only a fingerprint, so a declaration this node
+// has not parsed yet is a read from the content store. One at a time, a
+// cold node's list could outlast the op's timeout and return the rest
+// broken; together, it takes about as long as its slowest few reads.
+const declReadsAtOnce = 8
+
+// resolveEach calls resolve for each index in [0, n), up to
+// declReadsAtOnce at once, and returns when all have. Each call must
+// write only its own index.
+func resolveEach(n int, resolve func(i int)) {
+	var g errgroup.Group
+	g.SetLimit(declReadsAtOnce)
+	for i := range n {
+		g.Go(func() error {
+			resolve(i)
+			return nil
+		})
+	}
+	_ = g.Wait()
 }
 
 // Lookup resolves (tenant slug, capability name) → the declaring stack and
@@ -131,6 +155,7 @@ func (s *capDeclSource) List(ctx context.Context, tenant string) ([]capEntry, er
 	rows.Close()
 
 	out := make([]capEntry, 0, len(found))
+	var keep []row
 	seen := map[string]bool{}
 	for _, r := range found {
 		name := capdecl.Name(r.path)
@@ -138,9 +163,11 @@ func (s *capDeclSource) List(ctx context.Context, tenant string) ([]capEntry, er
 			continue // not a declaration; or a duplicate Lookup would not pick
 		}
 		seen[name] = true
-		e := capEntry{Name: name, Stack: r.stack}
-		e.Decl, e.Err = s.resolve(ctx, r.content, r.hash)
-		out = append(out, e)
+		out = append(out, capEntry{Name: name, Stack: r.stack})
+		keep = append(keep, r)
 	}
+	resolveEach(len(out), func(i int) {
+		out[i].Decl, out[i].Err = s.resolve(ctx, keep[i].content, keep[i].hash)
+	})
 	return out, nil
 }

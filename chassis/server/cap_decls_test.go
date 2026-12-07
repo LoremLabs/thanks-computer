@@ -6,12 +6,16 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/loremlabs/thanks-computer/chassis/capdecl"
 	"github.com/loremlabs/thanks-computer/chassis/dbcache"
+	"github.com/loremlabs/thanks-computer/chassis/filecas"
 	"github.com/loremlabs/thanks-computer/chassis/filecas/filestore"
 )
 
@@ -152,5 +156,112 @@ func TestCapDeclSourceList(t *testing.T) {
 		if got, err := src.List(ctx, tenant); err != nil || len(got) != 0 {
 			t.Errorf("List(%s) = %+v %v", tenant, got, err)
 		}
+	}
+}
+
+// slowCAS is a content store whose reads take a while, as a cold node's
+// reads from a remote store do. It counts reads and the most in flight at
+// once; the read of `fail` fails.
+type slowCAS struct {
+	filecas.Store
+	delay           time.Duration
+	fail            string
+	reads, in, most atomic.Int32
+}
+
+func (c *slowCAS) Get(ctx context.Context, hash string) ([]byte, error) {
+	c.reads.Add(1)
+	n := c.in.Add(1)
+	defer c.in.Add(-1)
+	for m := c.most.Load(); n > m && !c.most.CompareAndSwap(m, n); m = c.most.Load() {
+	}
+	time.Sleep(c.delay)
+	if hash == c.fail {
+		return nil, errors.New("read failed")
+	}
+	return c.Store.Get(ctx, hash)
+}
+
+// fleetDecls: tenant acme's stack loop holds n declarations under dir, named
+// n00, n01, …, as fleet rows (fingerprint only, bytes in cas). It returns
+// the database and each row's hash, in name order.
+func fleetDecls(t *testing.T, dir string, n int, cas filecas.Store) (*sql.DB, []string) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	for _, q := range []string{
+		`CREATE TABLE tenants (tenant_id TEXT PRIMARY KEY, slug TEXT, revoked_at TEXT)`,
+		`CREATE TABLE stacks (stack_id TEXT PRIMARY KEY, tenant_id TEXT, name TEXT, active_version INTEGER)`,
+		`CREATE TABLE stack_files (version_id INTEGER, path TEXT, content TEXT, content_hash TEXT)`,
+		`INSERT INTO tenants VALUES ('tnt1','acme',NULL)`,
+		`INSERT INTO stacks VALUES ('stk','tnt1','loop',1)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	hashes := make([]string, 0, n)
+	for i := range n {
+		body := []byte(fmt.Sprintf("description: Declaration %d.\nentry: 100\n", i))
+		sum := sha256.Sum256(body)
+		h := hex.EncodeToString(sum[:])
+		if err := cas.Put(context.Background(), h, body); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO stack_files VALUES (1, ?, '', ?)`, fmt.Sprintf("%s/n%02d.yaml", dir, i), h); err != nil {
+			t.Fatal(err)
+		}
+		hashes = append(hashes, h)
+	}
+	return db, hashes
+}
+
+// A cold node reads the declarations it has not parsed from the content
+// store: a list reads them together, keeps its order, and a read that fails
+// breaks only its own entry, which the next list reads again.
+func TestCapDeclSourceListReadsTogether(t *testing.T) {
+	fs, err := filestore.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cas := &slowCAS{Store: fs, delay: 20 * time.Millisecond}
+	db, hashes := fleetDecls(t, capdecl.Dir, 24, cas)
+	cas.fail = hashes[5]
+	src := &capDeclSource{dbc: &dbcache.DbCache{Db: db, Source: db, Logger: zap.NewNop()}, fcas: cas}
+
+	got, err := src.List(context.Background(), "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 24 {
+		t.Fatalf("want 24 entries, got %d", len(got))
+	}
+	for i, e := range got {
+		broken := i == 5
+		if e.Name != fmt.Sprintf("n%02d", i) || (e.Err != nil) != broken || (e.Decl == nil) != broken {
+			t.Errorf("entry %d = %+v, want n%02d broken=%v", i, e, i, broken)
+		}
+	}
+	if m := cas.most.Load(); m < 2 || m > declReadsAtOnce {
+		t.Errorf("most reads at once = %d, want 2 to %d", m, declReadsAtOnce)
+	}
+
+	cas.fail = ""
+	cas.reads.Store(0)
+	got, err = src.List(context.Background(), "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, e := range got {
+		if e.Err != nil || e.Decl == nil {
+			t.Errorf("second list: entry %d = %+v", i, e)
+		}
+	}
+	if r := cas.reads.Load(); r != 1 {
+		t.Errorf("second list read %d declarations, want only the one that failed", r)
 	}
 }

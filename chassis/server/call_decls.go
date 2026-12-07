@@ -123,14 +123,17 @@ func (s *callDeclSource) List(ctx context.Context, tenant string) ([]callEntry, 
 	rows.Close()
 
 	out := make([]callEntry, 0, len(found))
+	var keep []row
 	for _, r := range found {
 		name := calldecl.Name(r.path)
 		if name == "" {
 			continue // not a declaration
 		}
-		e := callEntry{Stack: r.stack, Name: name}
-		e.Decl, e.Err = s.resolve(ctx, r.content, r.hash)
-		out = append(out, e)
+		out = append(out, callEntry{Stack: r.stack, Name: name})
+		keep = append(keep, r)
 	}
+	resolveEach(len(out), func(i int) {
+		out[i].Decl, out[i].Err = s.resolve(ctx, keep[i].content, keep[i].hash)
+	})
 	return out, nil
 }
