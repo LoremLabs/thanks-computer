@@ -266,9 +266,6 @@ func (c *Controller) Start() {
 	// Caddy on_demand_tls authorization hook for customer custom
 	// domains (loopback-only by deployment; yes/no, no secrets).
 	r.HandleFunc(tlsAskPath, c.handleTLSAsk).Methods(http.MethodGet)
-	// HTTP-01 hostname checks: a live challenge's token, for the node's
-	// proxy to pass here (verify_token.go; no secrets, the asker names it).
-	r.HandleFunc(verifyTokenPrefix+"{token}", c.handleVerifyToken).Methods(http.MethodGet)
 	// Admin UI: static SPA, unauthenticated so the browser can load
 	// HTML/JS/CSS without signing. The JSON endpoints it calls
 	// (/v1/ops, /traces/*) still flow through the auth middleware

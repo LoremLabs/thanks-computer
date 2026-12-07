@@ -79,9 +79,6 @@ func skipErrorLog(p string) bool {
 		return true
 	case p == "/favicon.ico" || p == "/favicon.png":
 		return true
-	case strings.HasPrefix(p, verifyTokenPrefix):
-		// Public, so anyone's guess 404s here; nothing worth logging.
-		return true
 	}
 	return false
 }

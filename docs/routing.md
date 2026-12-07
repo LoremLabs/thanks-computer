@@ -37,7 +37,7 @@ Then run:
 txco auth tenant hostnames verify acme.example.com
 ```
 
-Rows land in the `tenant_hostnames` table (mutated via this CLI or the [admin API](./advanced/admin-api.md)); new bindings are visible on the next request — no restart. Rows carry ownership verification (DNS / HTTP-01 challenges via `txco auth tenant hostnames challenge`; `verify` tries each live challenge, newest first, and either proves it); with `--require-hostname-verification=true` unverified rows don't route. An HTTP-01 check fetches the hostname on the chassis's own web port; behind a proxy that takes the hostname's plain HTTP, set `--verify-http-port 80` and have the proxy pass `/.well-known/txco-verify/` to the chassis that issued the challenge. `--dev-auto-verify-local-hostnames` (default `true`) auto-verifies `localhost`-style names for development.
+Rows land in the `tenant_hostnames` table (mutated via this CLI or the [admin API](./advanced/admin-api.md)); new bindings are visible on the next request — no restart. Rows carry ownership verification (DNS / HTTP-01 challenges via `txco auth tenant hostnames challenge`; `verify` tries each live challenge, newest first, and either proves it); with `--require-hostname-verification=true` unverified rows don't route. An HTTP-01 check fetches the hostname on the chassis's own web port; behind a proxy that takes the hostname's plain HTTP, set `--verify-http-port 80` and have the proxy pass `/.well-known/txco-verify/` to the chassis, whose web head answers it. `--dev-auto-verify-local-hostnames` (default `true`) auto-verifies `localhost`-style names for development.
 
 ## Static YAML bindings
 
