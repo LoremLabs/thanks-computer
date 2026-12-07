@@ -103,6 +103,9 @@ type RoutedConn struct {
 	// ServeConn returns.
 	Conn net.Conn
 
+	// RID is the connection's id: the rid of the connect run that routed
+	// it. Each Emit is a run with a rid of its own, carrying this one as
+	// @tcp.conn.
 	RID      string
 	Listener string
 

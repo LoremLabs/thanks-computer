@@ -31,3 +31,17 @@ func NewTimeSort() ID { return New() }
 
 // String returns the base58 encoding of the underlying 16-byte ULID.
 func (id ID) String() string { return base58.Encode(id.u[:]) }
+
+// Time is when the ID written as s was made: its ULID's millisecond
+// timestamp. ok is false when s isn't one (not base58 of 16 bytes). Any
+// 16 bytes decode, so a caller that takes s from outside checks that the
+// time is plausible.
+func Time(s string) (t time.Time, ok bool) {
+	b, err := base58.Decode(s)
+	if err != nil || len(b) != len(ulid.ULID{}) {
+		return time.Time{}, false
+	}
+	var u ulid.ULID
+	copy(u[:], b)
+	return ulid.Time(u.Time()), true
+}

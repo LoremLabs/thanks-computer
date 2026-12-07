@@ -99,7 +99,11 @@ type TCPController struct {
 // and the tenant the connect run pinned it to.
 type connection struct {
 	net.Conn
+	// rid is the connection's id: the rid of its connect run. Each later
+	// event's run has a rid of its own and carries this as @tcp.conn, with
+	// seq counting the connection's runs.
 	rid     string
+	seq     atomic.Int64
 	spec    listenerSpec
 	handler Handler
 	tls     tlsFacts
@@ -535,10 +539,14 @@ func (tcp *TCPController) edgeFacts(c *connection) error {
 // edge's PROXY header, and the envelope does not say which. On a
 // `;proxy=` listener the socket addresses below are the header's too: the
 // real client, and the address it dialled at the edge.
-func (tcp *TCPController) stamp(b *jsonx.Builder, c *connection, src string) {
+func (tcp *TCPController) stamp(b *jsonx.Builder, c *connection, src, rid string) {
 	b.Set("_txc.src", src)
 	b.Set("_ts", time.Now().Format(time.RFC3339))
-	b.Set("_txc.rid", c.rid)
+	b.Set("_txc.rid", rid)
+	// The connection the run belongs to, and which of its runs this is
+	// (0, the connect run, whose rid is the connection's).
+	b.Set("_txc.tcp.conn", c.rid)
+	b.Set("_txc.tcp.seq", c.seq.Add(1)-1)
 	// Listener name is what the ingress router keys on when there is no
 	// hostname. Operator names come from `name=addr` entries in
 	// --tcp-listen-addrs; bare addresses keep the back-compat "default".
@@ -603,7 +611,7 @@ func (tcp *TCPController) serve(c *connection) {
 	}
 
 	b := jsonx.New()
-	tcp.stamp(b, c, "tcp")
+	tcp.stamp(b, c, "tcp", c.rid)
 	// The connection's own cost rides its runs (meter): accepting it is
 	// charged here, on the connect run.
 	c.meter.add(tcp.lim.ConnFuel)
@@ -622,7 +630,7 @@ func (tcp *TCPController) serve(c *connection) {
 	// was denied, failed, or asked to close — so adding a listener never
 	// forces every stack to write an accept rule. A `@tcp.res.write` here
 	// is the greeting; nothing else is echoed.
-	res, err := tcp.dispatch(c, "tcp", payload, tcp.lim.ConnectTimeout)
+	res, err := tcp.dispatch(c, c.rid, "tcp", payload, tcp.lim.ConnectTimeout)
 	if err != nil {
 		tcp.decided(c, "failed")
 		return
@@ -786,7 +794,9 @@ func (tcp *TCPController) emit(ctx context.Context, c *connection, ev Event) (ev
 	if ev.Body != nil {
 		b.Set("_txc.client.body", base64.StdEncoding.EncodeToString(ev.Body))
 	}
-	tcp.stamp(b, c, src)
+	// Each event is a run of its own, with its own rid and trace.
+	rid := hxid.NewTimeSort().String()
+	tcp.stamp(b, c, src, rid)
 	tcp.precharge(b, c)
 	// Pre-stamped the websocket head's way: detect-tenant sees a route
 	// already proposed and leaves it, boot/100 promotes it.
@@ -796,7 +806,7 @@ func (tcp *TCPController) emit(ctx context.Context, c *connection, ev Event) (ev
 	b.Set("_txc.route.hostname_verified", c.route.HostnameVerified)
 	b.Set("_txc.route.to", c.route.Stack+"/0")
 
-	res, err := tcp.dispatchCtx(ctx, c, src, b.String(), tcp.lim.RespTimeout)
+	res, err := tcp.dispatchCtx(ctx, c, rid, src, b.String(), tcp.lim.RespTimeout)
 	if err != nil {
 		return event.DispatchResult{}, err
 	}
@@ -804,7 +814,7 @@ func (tcp *TCPController) emit(ctx context.Context, c *connection, ev Event) (ev
 	// never leaves _sys, and whatever _sys/boot produced is not this
 	// connection's answer.
 	if res.Tenant != c.route.Tenant || res.Stack != c.route.Stack {
-		tcp.pu.Logger.Info("tcp event rerouted", zap.String("rid", c.rid),
+		tcp.pu.Logger.Info("tcp event rerouted", zap.String("rid", rid), zap.String("conn", c.rid),
 			zap.String("tenant", c.route.Tenant), zap.String("stack", c.route.Stack),
 			zap.String("now_tenant", res.Tenant), zap.String("now_stack", res.Stack))
 		return event.DispatchResult{}, ErrRerouted
@@ -834,19 +844,19 @@ func (tcp *TCPController) decided(c *connection, decision string) {
 // dispatch runs one event through the bus and waits for the bus loop's
 // DispatchResult. An error means the connection is finished: the run
 // timed out, the chassis is shutting down, or the pipeline failed.
-func (tcp *TCPController) dispatch(c *connection, src, payload string, timeout time.Duration) (event.DispatchResult, error) {
-	return tcp.dispatchCtx(tcp.ctx, c, src, payload, timeout)
+func (tcp *TCPController) dispatch(c *connection, rid, src, payload string, timeout time.Duration) (event.DispatchResult, error) {
+	return tcp.dispatchCtx(tcp.ctx, c, rid, src, payload, timeout)
 }
 
 // dispatchCtx is dispatch under a handler's context, which derives from
 // tcp.ctx so chassis shutdown cancels an in-flight wait either way.
-func (tcp *TCPController) dispatchCtx(parent context.Context, c *connection, src, payload string, timeout time.Duration) (event.DispatchResult, error) {
+func (tcp *TCPController) dispatchCtx(parent context.Context, c *connection, rid, src, payload string, timeout time.Duration) (event.DispatchResult, error) {
 	if tcp.stopping.Load() {
 		return event.DispatchResult{}, ErrStopping
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	ctx = context.WithValue(ctx, config.CtxKeyRid, c.rid)
+	ctx = context.WithValue(ctx, config.CtxKeyRid, rid)
 
 	// Buffered: an answer that lands after our timeout is dropped instead
 	// of parking the bus loop on a send nobody reads.
@@ -856,7 +866,7 @@ func (tcp *TCPController) dispatchCtx(parent context.Context, c *connection, src
 	select {
 	case tcp.pu.Bus <- env:
 	case <-ctx.Done():
-		tcp.pu.Logger.Info("tcp dispatch abandoned", zap.String("rid", c.rid), zap.String("err", ctx.Err().Error()))
+		tcp.pu.Logger.Info("tcp dispatch abandoned", zap.String("rid", rid), zap.String("conn", c.rid), zap.String("err", ctx.Err().Error()))
 		return event.DispatchResult{}, tcp.waitErr()
 	}
 	if tcp.pu.Logger.Core().Enabled(zap.DebugLevel) {
@@ -865,7 +875,7 @@ func (tcp *TCPController) dispatchCtx(parent context.Context, c *connection, src
 	select {
 	case res := <-resCh:
 		if res.Err != nil {
-			tcp.pu.Logger.Warn("tcp run failed", zap.String("rid", c.rid), zap.String("err", res.Err.Error()))
+			tcp.pu.Logger.Warn("tcp run failed", zap.String("rid", rid), zap.String("conn", c.rid), zap.String("err", res.Err.Error()))
 			return event.DispatchResult{}, ErrRunFailed
 		}
 		if tcp.pu.Logger.Core().Enabled(zap.DebugLevel) {

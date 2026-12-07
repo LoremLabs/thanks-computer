@@ -1778,11 +1778,23 @@ type TraceSummary struct {
 	Tags map[string]string `json:"tags,omitempty"`
 }
 
+// TraceListQuery is which traces to list, newest first.
+type TraceListQuery struct {
+	// Limit is how many (<= 0: the server's default, 50; it lists at
+	// most 500).
+	Limit int
+	// Grep keeps the traces that contain this text, case-insensitive.
+	Grep string
+	// Since and Until keep the traces that started in [Since, Until); a
+	// zero one leaves that end open.
+	Since, Until time.Time
+}
+
 // ListTraces fetches recent traces. See ListTracesETag for the
 // ETag-aware variant; this thin wrapper is kept for callers that
 // don't care about caching.
-func (c *Client) ListTraces(ctx context.Context, limit int, grep string) (*TraceListResponse, error) {
-	resp, _, _, err := c.ListTracesETag(ctx, limit, grep, "")
+func (c *Client) ListTraces(ctx context.Context, q TraceListQuery) (*TraceListResponse, error) {
+	resp, _, _, err := c.ListTracesETag(ctx, q, "")
 	return resp, err
 }
 
@@ -1793,17 +1805,21 @@ func (c *Client) ListTraces(ctx context.Context, limit int, grep string) (*Trace
 //   - on a fresh 200 response, etag is the server's new ETag — pass
 //     it on the next call to short-circuit if nothing changed.
 //
-// limit<=0 means the server default (50; server caps at 500). When
-// grep is non-empty the server filters to traces whose files contain
-// the substring (case-insensitive).
-func (c *Client) ListTracesETag(ctx context.Context, limit int, grep, ifNoneMatch string) (*TraceListResponse, string, bool, error) {
+// q says which traces (TraceListQuery).
+func (c *Client) ListTracesETag(ctx context.Context, q TraceListQuery, ifNoneMatch string) (*TraceListResponse, string, bool, error) {
 	endpoint := c.tracesURL("/requests.json")
 	params := url.Values{}
-	if limit > 0 {
-		params.Set("limit", strconv.Itoa(limit))
+	if q.Limit > 0 {
+		params.Set("limit", strconv.Itoa(q.Limit))
 	}
-	if grep != "" {
-		params.Set("grep", grep)
+	if q.Grep != "" {
+		params.Set("grep", q.Grep)
+	}
+	if !q.Since.IsZero() {
+		params.Set("since", q.Since.UTC().Format(time.RFC3339Nano))
+	}
+	if !q.Until.IsZero() {
+		params.Set("until", q.Until.UTC().Format(time.RFC3339Nano))
 	}
 	if encoded := params.Encode(); encoded != "" {
 		endpoint += "?" + encoded

@@ -5,6 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"sort"
+	"time"
+
+	"github.com/loremlabs/thanks-computer/chassis/hxid"
 )
 
 // ErrNotFound is returned by Reader.Get when the rid is absent.
@@ -22,6 +25,31 @@ type ListQuery struct {
 	// that tenant slug (admin tenant-scoping). Empty = no filter (the
 	// super-admin/operator chassis-wide view).
 	Tenant string
+	// Since and Until bound when the listed traces started: [Since,
+	// Until). A zero one leaves that end open. A trace's start is its
+	// rid's time (RIDTime), so a backend can skip what is outside the
+	// window without reading it.
+	Since, Until time.Time
+}
+
+// InWindow reports whether a trace that started at t is inside q's window.
+func (q ListQuery) InWindow(t time.Time) bool {
+	return (q.Since.IsZero() || !t.Before(q.Since)) && (q.Until.IsZero() || t.Before(q.Until))
+}
+
+// Windowed reports whether q bounds the traces' start at either end.
+func (q ListQuery) Windowed() bool { return !q.Since.IsZero() || !q.Until.IsZero() }
+
+// RIDTime is when the request with this rid started, read from the rid: a
+// chassis rid is an hxid, made as its run began. ok is false for a rid
+// that is not one, or whose time is implausible (before 2020, or more
+// than a day ahead of this clock).
+func RIDTime(rid string) (time.Time, bool) {
+	t, ok := hxid.Time(rid)
+	if !ok || t.Before(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)) || t.After(time.Now().Add(24*time.Hour)) {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 // Summary is one row in the trace list (the wire shape the admin list

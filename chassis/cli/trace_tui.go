@@ -126,7 +126,15 @@ func openStepListPage(app *tview.Application, pages *tview.Pages, resp *client.T
 // watchInterval > 0 starts a background ticker that polls
 // ListTracesETag every interval; the server uses ETags to make the
 // "unchanged" case a stat-only check, so frequent polling is cheap.
-func runTraceListTUI(c *client.Client, initial *client.TraceListResponse, initialGrep string, limit int, watchInterval time.Duration) error {
+func runTraceListTUI(c *client.Client, initial *client.TraceListResponse, q client.TraceListQuery, watchInterval time.Duration) error {
+	initialGrep := q.Grep
+	// query is q with the grep the browser has now. The watch goroutine
+	// calls it too, so it copies and never writes q.
+	query := func(grep string) client.TraceListQuery {
+		qq := q
+		qq.Grep = grep
+		return qq
+	}
 	app := tview.NewApplication()
 	pages := tview.NewPages()
 
@@ -231,7 +239,7 @@ func runTraceListTUI(c *client.Client, initial *client.TraceListResponse, initia
 	// runs synchronously on the UI goroutine.
 	applyFilter := func(grep string) {
 		prev := rememberSelected()
-		list, etag, _, err := c.ListTracesETag(context.Background(), limit, grep, "")
+		list, etag, _, err := c.ListTracesETag(context.Background(), query(grep), "")
 		if err != nil {
 			footer.SetText("[red]list failed: " + tview.Escape(err.Error()) + "[-]")
 			return
@@ -321,7 +329,7 @@ func runTraceListTUI(c *client.Client, initial *client.TraceListResponse, initia
 					etag, grep := currentETag, currentGrep
 					mu.Unlock()
 
-					list, newEtag, notModified, err := c.ListTracesETag(ctx, limit, grep, etag)
+					list, newEtag, notModified, err := c.ListTracesETag(ctx, query(grep), etag)
 					if err != nil || notModified {
 						// Silently skip errors during watch — a hiccup
 						// shouldn't take over the screen. The user will

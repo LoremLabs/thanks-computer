@@ -1160,6 +1160,17 @@ func runPipeline(
 	return finalPayload, fuelUsed, err
 }
 
+// runTags are the tags the chassis puts on a run's trace. A TCP event's
+// run names its connection (@tcp.conn): each of a connection's runs is a
+// trace of its own, and the tag lists them together and lets a grep find
+// them, an archive's too. A stack's own tag of the same name wins.
+func runTags(raw string) map[string]string {
+	if conn := gjson.Get(raw, "_txc.tcp.conn"); conn.Type == gjson.String && conn.String() != "" {
+		return map[string]string{"tcp.conn": conn.String()}
+	}
+	return nil
+}
+
 // runWithTrace dispatches the processor through runPipeline and, when
 // tracing is enabled, records the request to the trace sink. The tee
 // now lives in runPipeline rather than here: usage logging and tenant
@@ -1199,6 +1210,7 @@ func runWithTrace(
 		Payload:   []byte(raw),
 	})
 	tracer = processor.ScrubbingTracer(ctx, tracer)
+	trace.EmitTags(tracer, runTags(raw))
 	ctx = trace.WithContext(ctx, tracer)
 
 	finalPayload, fuelUsed, err = runPipeline(ctx, pu, envelope, raw, stage, capture)

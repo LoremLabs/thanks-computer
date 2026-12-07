@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // fileReader is the filesystem-backed Reader. It is a verbatim move of
@@ -391,6 +392,21 @@ func (fr *fileReader) List(_ context.Context, q ListQuery) (ListResult, error) {
 		}
 		return dirs[i].Name() > dirs[j].Name()
 	})
+	if q.Windowed() {
+		// A trace's start is its rid's time; one whose rid has none (a
+		// resume-<...>) goes by when it was last written.
+		in := dirs[:0]
+		for _, e := range dirs {
+			t, ok := RIDTime(e.Name())
+			if !ok {
+				t = time.Unix(0, mtime[e.Name()])
+			}
+			if q.InWindow(t) {
+				in = append(in, e)
+			}
+		}
+		dirs = in
+	}
 
 	limit := fileListDefaultLimit
 	if q.Limit > 0 {
@@ -401,7 +417,7 @@ func (fr *fileReader) List(_ context.Context, q ListQuery) (ListResult, error) {
 	}
 	grep := strings.ToLower(q.Grep)
 
-	etag := computeListETag(dir, dirs, limit, grep, q.Tenant)
+	etag := computeListETag(dir, dirs, limit, grep, q.Tenant, windowKey(q))
 	res := ListResult{ETag: etag}
 	if etag != "" && q.IfNoneMatch != "" && q.IfNoneMatch == etag {
 		res.NotModified = true
@@ -451,9 +467,18 @@ func (fr *fileReader) List(_ context.Context, q ListQuery) (ListResult, error) {
 	return res, nil
 }
 
-func computeListETag(reqRoot string, dirs []os.DirEntry, limit int, grep, tenant string) string {
+// windowKey is q's window for an ETag: the same list in another window is
+// another answer.
+func windowKey(q ListQuery) string {
+	if !q.Windowed() {
+		return ""
+	}
+	return fmt.Sprintf(" window=%d-%d", q.Since.UnixMilli(), q.Until.UnixMilli())
+}
+
+func computeListETag(reqRoot string, dirs []os.DirEntry, limit int, grep, tenant, window string) string {
 	h := fnv.New64a()
-	fmt.Fprintf(h, "v=1 limit=%d grep=%s tenant=%s total=%d\n", limit, grep, tenant, len(dirs))
+	fmt.Fprintf(h, "v=1 limit=%d grep=%s tenant=%s%s total=%d\n", limit, grep, tenant, window, len(dirs))
 	top := limit
 	if grep != "" || tenant != "" {
 		top = fileListGrepScanMax

@@ -33,6 +33,8 @@ heads: `@tcp.*` holds facts the chassis observed (read-only),
 
 | Field | Meaning |
 |---|---|
+| `@tcp.conn` | The connection's id: the rid of its connect run. Every event is a run with its own rid and trace; each trace is tagged `tcp.conn`, so `txco trace --grep <conn>` lists a connection's runs |
+| `@tcp.seq` | Which of the connection's runs this is: 0 for the connect run, then 1, 2, … |
 | `@tcp.listener` | Listener name (`--tcp-listen-addrs=webhooks=:5050,iot=:5051`; bare addresses are `default`) |
 | `@tcp.local.{ip,port}` | The address the client connected *to* — route on raw port without any ingress config |
 | `@tcp.remote.port` | The client's port (`@client.ip` is its address) |

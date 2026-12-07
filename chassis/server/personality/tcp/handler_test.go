@@ -502,3 +502,50 @@ func TestStopLetsADrainerSayGoodbye(t *testing.T) {
 	}
 	expectEOF(t, r)
 }
+
+// TestEachEventIsARunOfItsOwn — the connect run's rid is the connection's
+// id (RoutedConn.RID); every event after it is a run with a rid of its
+// own, carrying the connection as @tcp.conn and its place as @tcp.seq, so
+// each has its own trace instead of all sharing the connection's.
+func TestEachEventIsARunOfItsOwn(t *testing.T) {
+	connID := make(chan string, 1)
+	helloServe.Store(func(ctx context.Context, rc RoutedConn) error {
+		connID <- rc.RID
+		for range 2 {
+			if _, err := rc.Emit(ctx, Event{Body: []byte("x")}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	envs := make(chan *event.Envelope, 3)
+	h := newHarness(t, withHandler("hello"), nil, func(env *event.Envelope) event.DispatchResult {
+		envs <- env
+		if env.Src == "tcp" {
+			return inHello(verdict("", ""))
+		}
+		return inHello(event.Payload{Raw: `{}`, Type: event.JSON})
+	})
+	_, r := dial(t, h.addr)
+	expectEOF(t, r)
+
+	id := <-connID
+	seen := map[string]bool{}
+	for seq := range 3 {
+		raw := (<-envs).Payload.Raw
+		rid := gjson.Get(raw, "_txc.rid").String()
+		if seq == 0 && rid != id {
+			t.Errorf("connect run rid %q, want the connection's id %q", rid, id)
+		}
+		if rid == "" || seen[rid] {
+			t.Errorf("run %d: rid %q is empty or another run's", seq, rid)
+		}
+		seen[rid] = true
+		if got := gjson.Get(raw, "_txc.tcp.conn").String(); got != id {
+			t.Errorf("run %d: @tcp.conn = %q, want %q", seq, got, id)
+		}
+		if got := gjson.Get(raw, "_txc.tcp.seq").Int(); got != int64(seq) {
+			t.Errorf("run %d: @tcp.seq = %d", seq, got)
+		}
+	}
+}

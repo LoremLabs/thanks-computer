@@ -47,7 +47,20 @@ txco trace                  # list recent traces with rid, tenant, src, route, d
 txco trace <rid>            # one-row-per-step table for that request
 txco trace last             # alias for the most recent rid
 txco trace <rid> --verbose  # include payloads (full mode only)
+txco trace --since 15m      # the traces that started in the last 15 minutes
+txco trace --since 2026-12-07 --before 2026-12-07T12:00 --grep irc
+txco trace --before <rid>   # the ones that started before that request: the next page
 ```
+
+`--since` and `--before` take a duration back from now (`90s`, `15m`, `3d`), a
+local date or time (`2026-12-07`, `2026-12-07 16:00`, `16:00` today), an RFC
+3339 time, or a request id. A request id is a ULID, so it says when its request
+started, to the millisecond; the window is on that start, and an archive backend
+reads only the part of the archive inside it.
+
+Every TCP event (an IRC message, a line) is a run with a request id and a trace
+of its own. Each carries the tag `tcp.conn`: the connection's id, which is the
+rid of its connect run. `txco trace --grep <conn>` lists a connection's runs.
 
 Other flags: `--step`, `--json`, `--plain`, `--grep`, `--limit`, `--watch`.
 

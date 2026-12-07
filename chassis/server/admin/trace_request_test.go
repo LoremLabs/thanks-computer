@@ -792,3 +792,42 @@ func TestHandleTraceRequest_NarrowsToTheTenant(t *testing.T) {
 		t.Errorf("tenant lookups %v, whole-archive lookups %v", rdr.tenantGets, rdr.gets)
 	}
 }
+
+// queryReader records the list query it was asked.
+type queryReader struct {
+	inlineOnlyReader
+	got trace.ListQuery
+}
+
+func (r *queryReader) List(_ context.Context, q trace.ListQuery) (trace.ListResult, error) {
+	r.got = q
+	return trace.ListResult{}, nil
+}
+
+// ?since= and ?until= reach the reader as the window; a time it can't read
+// is the caller's mistake.
+func TestHandleTraceList_Window(t *testing.T) {
+	c := newTestController(t, config.Config{Personalities: "admin"})
+	rdr := &queryReader{}
+	c.traceReader = rdr
+	list := func(query string) int {
+		w := httptest.NewRecorder()
+		c.handleTraceList(w, asSuperAdmin(httptest.NewRequest(http.MethodGet, "/traces/requests.json?"+query, nil)))
+		return w.Code
+	}
+	if code := list("since=2026-12-07T16:00:00Z&until=2026-12-07T16:05:00.5Z"); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	since, until := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC), time.Date(2026, 12, 7, 16, 5, 0, 5e8, time.UTC)
+	if !rdr.got.Since.Equal(since) || !rdr.got.Until.Equal(until) {
+		t.Errorf("window = %v – %v", rdr.got.Since, rdr.got.Until)
+	}
+	if list("limit=5"); rdr.got.Windowed() {
+		t.Errorf("no window asked, got %v – %v", rdr.got.Since, rdr.got.Until)
+	}
+	for _, bad := range []string{"since=yesterday", "until=1765123200"} {
+		if code := list(bad); code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", bad, code)
+		}
+	}
+}

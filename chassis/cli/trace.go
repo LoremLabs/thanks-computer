@@ -45,6 +45,8 @@ func runTrace(args []string, stdout, stderr io.Writer) int {
 	plain := fs.Bool("plain", false, "force plain text output even on a TTY (skips the curses UI)")
 	grep := fs.String("grep", "", "list mode only: only traces that contain this text, case-insensitive (an archive backend searches what a trace's summary holds: its src, stack, route, status, tags and steps)")
 	limit := fs.Int("limit", 0, "list mode only: how many traces to list (default 50; the chassis lists at most 500)")
+	since := fs.String("since", "", "list mode only: traces that started since then: 15m, 3d, 2026-12-07 16:00 (local), an RFC 3339 time, or a request id")
+	before := fs.String("before", "", "list mode only: traces that started before then (same forms as --since); a request id lists the ones before it")
 	watch := fs.Int("watch", 0, "list mode only: auto-reload every N seconds (TUI only; uses ETags for cheap polling)")
 	fs.Usage = func() {
 		banner.PrintLogo(stderr)
@@ -95,7 +97,28 @@ Flags:
 
 	// No-rid mode: list the recent traces and let the user pick one.
 	if fs.NArg() == 0 {
-		return runTraceListMode(c, stdout, stderr, *plain, *asJSON, *grep, *limit, *watch)
+		q := client.TraceListQuery{Limit: *limit, Grep: *grep}
+		now := time.Now()
+		for _, w := range []struct {
+			flag, val string
+			to        *time.Time
+		}{{"since", *since, &q.Since}, {"before", *before, &q.Until}} {
+			t, err := parseTraceTime(w.val, now)
+			if err != nil {
+				fmt.Fprintf(stderr, "trace: --%s: %v\n", w.flag, err)
+				return 2
+			}
+			*w.to = t
+		}
+		if !q.Since.IsZero() && !q.Until.IsZero() && !q.Since.Before(q.Until) {
+			fmt.Fprintln(stderr, "trace: --since must be before --before")
+			return 2
+		}
+		return runTraceListMode(c, stdout, stderr, *plain, *asJSON, q, *watch)
+	}
+	if *since != "" || *before != "" {
+		fmt.Fprintln(stderr, "trace: --since and --before list traces; they don't apply to one <rid>")
+		return 2
 	}
 	rid := fs.Arg(0)
 
@@ -104,7 +127,7 @@ Flags:
 	// uses. Saves copy-pasting RIDs from log lines for the common
 	// "what did that last request do?" question.
 	if rid == "last" {
-		list, lerr := c.ListTraces(context.Background(), 1, "")
+		list, lerr := c.ListTraces(context.Background(), client.TraceListQuery{Limit: 1})
 		if lerr != nil {
 			fmt.Fprintf(stderr, "trace last: list recent: %v\n", lerr)
 			return 1
@@ -479,12 +502,14 @@ func traceModeOrUnset(s string) string {
 
 // runTraceListMode is the no-rid path: fetch a list of recent traces
 // and either launch the interactive browser (TTY) or print a plain
-// table (piped / --plain). grep, when non-empty, is forwarded to the
-// server's substring filter, and limit (0: the server's default) bounds
-// the list. watchSec, when > 0, enables periodic auto-reload in the TUI
-// (ignored in plain/JSON modes).
-func runTraceListMode(c *client.Client, stdout, stderr io.Writer, plain, asJSON bool, grep string, limit, watchSec int) int {
-	list, err := c.ListTraces(context.Background(), limit, grep)
+// table (piped / --plain). q says which traces: its grep is forwarded to
+// the server's substring filter, its limit (0: the server's default)
+// bounds the list, and its window keeps those that started in it.
+// watchSec, when > 0, enables periodic auto-reload in the TUI (ignored in
+// plain/JSON modes).
+func runTraceListMode(c *client.Client, stdout, stderr io.Writer, plain, asJSON bool, q client.TraceListQuery, watchSec int) int {
+	grep := q.Grep
+	list, err := c.ListTraces(context.Background(), q)
 	if err != nil {
 		fmt.Fprintf(stderr, "trace: %v\n", err)
 		return 1
@@ -504,7 +529,7 @@ func runTraceListMode(c *client.Client, stdout, stderr io.Writer, plain, asJSON 
 
 	if !plain && banner.IsTTY(stdout) {
 		watchInterval := time.Duration(watchSec) * time.Second
-		if err := runTraceListTUI(c, list, grep, limit, watchInterval); err != nil {
+		if err := runTraceListTUI(c, list, q, watchInterval); err != nil {
 			fmt.Fprintf(stderr, "trace: %v\n", err)
 			return 1
 		}
@@ -515,18 +540,22 @@ func runTraceListMode(c *client.Client, stdout, stderr io.Writer, plain, asJSON 
 	}
 
 	// Plain text fallback.
+	window := describeWindow(q.Since, q.Until)
+	if window != "" {
+		window = ", " + window
+	}
 	if len(list.Traces) == 0 {
 		if grep != "" {
-			fmt.Fprintf(stdout, "no traces matching %q\n", grep)
+			fmt.Fprintf(stdout, "no traces matching %q%s\n", grep, window)
 		} else {
-			fmt.Fprintln(stdout, "no traces found")
+			fmt.Fprintf(stdout, "no traces found%s\n", window)
 		}
 		return 0
 	}
 	if grep != "" {
-		fmt.Fprintf(stdout, "traces matching %q (%d of %d):\n", grep, len(list.Traces), list.Total)
+		fmt.Fprintf(stdout, "traces matching %q%s (%d of %d):\n", grep, window, len(list.Traces), list.Total)
 	} else {
-		fmt.Fprintf(stdout, "traces (%d of %d):\n", len(list.Traces), list.Total)
+		fmt.Fprintf(stdout, "traces%s (%d of %d):\n", window, len(list.Traces), list.Total)
 	}
 	fmt.Fprintf(stdout, "  %-25s %-15s %-25s %-30s %6s   %s\n",
 		"rid", "src", "stack", "started", "dur", "status")

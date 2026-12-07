@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"time"
 
 	"github.com/gorilla/mux"
 
@@ -363,9 +364,10 @@ func (c *Controller) handleTraceStepBody(w http.ResponseWriter, r *http.Request)
 
 // handleTraceList returns up to ?limit=N (default 50, max 500) recent
 // traces, newest first. ?grep=<pattern> filters (case-insensitive
-// substring across the persisted artifacts). ETag/If-None-Match drives
-// the long-poll 304. All of that is the reader's job; this handler only
-// parses params, echoes the (opaque) ETag, and maps to the wire shape.
+// substring across the persisted artifacts). ?since= and ?until= (RFC
+// 3339) keep the traces that started in [since, until). ETag/If-None-Match
+// drives the long-poll 304. All of that is the reader's job; this handler
+// only parses params, echoes the (opaque) ETag, and maps to the wire shape.
 func (c *Controller) handleTraceList(w http.ResponseWriter, r *http.Request) {
 	tenant, ok := c.traceTenantScope(w, r)
 	if !ok {
@@ -381,6 +383,20 @@ func (c *Controller) handleTraceList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var window [2]time.Time
+	for i, name := range []string{"since", "until"} {
+		v := r.URL.Query().Get(name)
+		if v == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			http.Error(w, name+": want an RFC 3339 time", http.StatusBadRequest)
+			return
+		}
+		window[i] = t
+	}
+
 	rdr, rerr := c.traceRdr()
 	if rerr != nil {
 		http.Error(w, "list error", http.StatusInternalServerError)
@@ -391,6 +407,8 @@ func (c *Controller) handleTraceList(w http.ResponseWriter, r *http.Request) {
 		Grep:        r.URL.Query().Get("grep"),
 		IfNoneMatch: r.Header.Get("If-None-Match"),
 		Tenant:      tenant,
+		Since:       window[0],
+		Until:       window[1],
 	})
 	if err != nil {
 		http.Error(w, "list error", http.StatusInternalServerError)
