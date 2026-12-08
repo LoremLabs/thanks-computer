@@ -3879,6 +3879,8 @@ func (pu *Unit) ResonatingOps(input string, ops []operation.Operation, hashSeed 
 
 	// decorate matching ops
 	for j, op := range ops {
+		// The scope's input, before PRE-SET: what its outputs merge into.
+		scopeIn := op.Input
 
 		// PRE-SET
 		// debug, _ := json.MarshalIndent(best, "", " ")
@@ -3942,7 +3944,11 @@ func (pu *Unit) ResonatingOps(input string, ops []operation.Operation, hashSeed 
 		//      persist into the merged scope response even when the
 		//      rule has no EXEC (or noop'd it). User-authored EMIT
 		//      entries layer ON TOP of SELECT's synthetic ones so an
-		//      explicit EMIT can override a SELECT'd path.
+		//      explicit EMIT can override a SELECT'd path. None for a
+		//      value the scope's input already holds at that path
+		//      (`SELECT .x AS .x`): the merge appends arrays, so
+		//      writing it back doubled every list in it, and the copy
+		//      overwrote the op's own answer under the same key.
 		//   4. Project: swap op.Input for `projected` (plus `_ts`
 		//      carried forward — it is stamped only at inlets), and
 		//      stash the full view on op.FullInput for
@@ -4000,6 +4006,9 @@ func (pu *Unit) ResonatingOps(input string, ops []operation.Operation, hashSeed 
 						projected = altered
 					}
 				}
+				if selectHolds(scopeIn, dstPath, rawVal, goVal) {
+					continue
+				}
 				synthetic = append(synthetic, resonator.BranchValue{
 					Path:  "." + dstPath,
 					Value: ast.Literal{V: goVal},
@@ -4037,6 +4046,22 @@ func (pu *Unit) ResonatingOps(input string, ops []operation.Operation, hashSeed 
 	// TODO: check Execs to make sure all of same type/one Jump, etc.
 
 	return ops, nil
+}
+
+// selectHolds reports whether env already holds, at path, exactly the
+// value a SELECT assignment writes there (raw when read off the
+// envelope, else the marshalled default or ""). A value that differs in
+// any byte is written as before.
+func selectHolds(env, path, raw string, val interface{}) bool {
+	cur := gjson.Get(env, path)
+	if !cur.Exists() {
+		return false
+	}
+	if raw != "" {
+		return cur.Raw == raw
+	}
+	b, err := json.Marshal(val)
+	return err == nil && cur.Raw == string(b)
 }
 
 // DecorateInput overrides input with preset values, but only if

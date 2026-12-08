@@ -325,3 +325,68 @@ func TestExtractMCPArgumentsProjectedEnvelope(t *testing.T) {
 		t.Errorf("q = %q, want hi", got)
 	}
 }
+
+// answerHandler mounts a txco:// handler that answers the given JSON.
+func answerHandler(pu *Unit, scheme, answer string) {
+	pu.Handle([]byte(scheme),
+		event.OpsHandlerFunc(func(_ context.Context, _ string, _, _ []byte) (event.Payload, error) {
+			return event.Payload{Raw: answer, Type: event.JSON}, nil
+		}))
+}
+
+// TestSelectOntoItselfKeepsArraysOnce — `SELECT .x AS .x` writes back
+// nothing the envelope already holds: the scope's merge appends arrays,
+// so writing .x back doubled every list in it (a task's steps reached
+// its harness twice, onepony loop 0395, 2026-12-08).
+func TestSelectOntoItselfKeepsArraysOnce(t *testing.T) {
+	pu, _ := newTestUnit(t)
+	answerHandler(pu, "txco://test-self-none", "{}")
+	seedRule(t, pu, "proj/self", "self", `SELECT .x AS .x EXEC "txco://test-self-none"`)
+
+	p := runOne(t, pu, `{"x":{"list":[1,2,3],"s":"v"}}`, "proj/self/0")
+	if n := len(gjson.Get(p.Raw, "x.list").Array()); n != 3 {
+		t.Errorf("x.list has %d items, want 3; body=%s", n, p.Raw)
+	}
+}
+
+// TestSelectOntoItselfAnswerMerges — an op handed .x as .x that answers
+// under .x has its answer merged, no longer overwritten by the copy.
+func TestSelectOntoItselfAnswerMerges(t *testing.T) {
+	pu, _ := newTestUnit(t)
+	answerHandler(pu, "txco://test-self-answer", `{"x":{"y":1}}`)
+	seedRule(t, pu, "proj/selfans", "self", `SELECT .x AS .x EXEC "txco://test-self-answer"`)
+
+	p := runOne(t, pu, `{"x":{"list":[1]}}`, "proj/selfans/0")
+	if got := gjson.Get(p.Raw, "x.y").Int(); got != 1 {
+		t.Errorf("the op's answer was dropped; body=%s", p.Raw)
+	}
+	if n := len(gjson.Get(p.Raw, "x.list").Array()); n != 1 {
+		t.Errorf("x.list has %d items, want 1; body=%s", n, p.Raw)
+	}
+}
+
+// TestSelectOntoItselfUnchangedCases — what a SELECT writes that the
+// envelope does not already hold is written as before: a missing key as
+// "", a SET value, and a value copied onto a different one.
+func TestSelectOntoItselfUnchangedCases(t *testing.T) {
+	pu, _ := newTestUnit(t)
+	seedRule(t, pu, "proj/selfmiss", "miss", `SELECT .x AS .x`)
+	p := runOne(t, pu, `{"marker":true}`, "proj/selfmiss/0")
+	if v := gjson.Get(p.Raw, "x"); !v.Exists() || v.String() != "" {
+		t.Errorf("a missing key selected onto itself: x = %s, want \"\"; body=%s", v.Raw, p.Raw)
+	}
+
+	pu2, _ := newTestUnit(t)
+	seedRule(t, pu2, "proj/selfset", "set", `SET .x = "v" SELECT .x AS .x`)
+	p = runOne(t, pu2, `{"marker":true}`, "proj/selfset/0")
+	if got := gjson.Get(p.Raw, "x").String(); got != "v" {
+		t.Errorf("a SET value selected onto itself: x = %q, want v; body=%s", got, p.Raw)
+	}
+
+	pu3, _ := newTestUnit(t)
+	seedRule(t, pu3, "proj/selfother", "other", `SELECT .a AS .b`)
+	p = runOne(t, pu3, `{"a":"new","b":"old"}`, "proj/selfother/0")
+	if got := gjson.Get(p.Raw, "b").String(); got != "new" {
+		t.Errorf("a value copied onto another: b = %q, want new; body=%s", got, p.Raw)
+	}
+}

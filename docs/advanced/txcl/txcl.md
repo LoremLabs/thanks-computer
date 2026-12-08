@@ -530,7 +530,7 @@ The pieces compose per branch:
 - `DEFAULT <literal>` substitutes when the source path is **missing or the empty string**. Without a `DEFAULT`, a missing source still writes the destination as `""` — a selected key always has at-least-empty presence.
 - `SELECT *` must stand alone (no mixing with a branch list).
 
-Selected values also **persist**: each assignment is overlaid onto the rule's response (like a synthetic `EMIT`, with your own `EMIT` winning on conflict), so a `SELECT` with no `EXEC` works as a plain envelope write that merges into the scope — the "use the query param if present, else fall back" one-liner. Persistence is additive; the projection narrows only what the op receives, never what the scope keeps.
+Selected values also **persist**: each assignment is overlaid onto the rule's response (like a synthetic `EMIT`, with your own `EMIT` winning on conflict), so a `SELECT` with no `EXEC` works as a plain envelope write that merges into the scope — the "use the query param if present, else fall back" one-liner. Persistence is additive; the projection narrows only what the op receives, never what the scope keeps. A value the envelope already holds at its destination (`SELECT .a`, or `.a AS .a`) is not written back, so its lists are not appended to themselves and the op's own answer under that key merges as usual.
 
 Two interactions worth knowing: `WITH` values resolve against the **full** pre-projection input, so a chassis directive may reference paths the projection drops; and `ai://chat` prompt templates render over the op's input, so a `{{@path}}` of an unselected path renders empty — select what the prompt needs.
 
