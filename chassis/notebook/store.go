@@ -161,21 +161,9 @@ func (s *Store) Append(ctx context.Context, req AppendReq) (AppendResult, error)
 	if !utf8.ValidString(req.ObjectKey) {
 		return AppendResult{}, &InvalidArgError{Reason: "object_key is not valid UTF-8"}
 	}
-	data := req.Data
-	if len(bytes.TrimSpace(data)) == 0 {
-		data = json.RawMessage(`{}`)
-	}
-	// Both checks: json.Valid does not reject invalid UTF-8 inside strings,
-	// and Postgres TEXT does (SQLSTATE 22021) — fail the same way on both
-	// engines.
-	if !utf8.Valid(data) {
-		return AppendResult{}, &InvalidArgError{Reason: "data is not valid UTF-8"}
-	}
-	if !json.Valid(data) {
-		return AppendResult{}, &InvalidArgError{Reason: "data is not valid JSON"}
-	}
-	if s.limits.MaxDataBytes > 0 && len(data) > s.limits.MaxDataBytes {
-		return AppendResult{}, &TooLargeError{Field: "data", Max: s.limits.MaxDataBytes, Got: len(data)}
+	data, err := s.entryData(req.Data)
+	if err != nil {
+		return AppendResult{}, err
 	}
 	ttl := s.clampTTL(req.TTL)
 
@@ -190,7 +178,6 @@ func (s *Store) Append(ctx context.Context, req AppendReq) (AppendResult, error)
 	}
 
 	var res AppendResult
-	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		res, err = s.appendOnce(ctx, req.Ref, req.Type, data, req.ObjectKey, ttl, req.IfGeneration)
 		if err == nil || !s.dialect.IsUniqueViolationGeneric(err) {
@@ -205,6 +192,73 @@ func (s *Store) Append(ctx context.Context, req AppendReq) (AppendResult, error)
 		return AppendResult{}, &StoreError{Op: "append", Err: err}
 	}
 	return res, nil
+}
+
+// entryData is an entry's data as it is stored: "{}" when there is none,
+// and otherwise checked to be UTF-8, JSON and within the cap.
+func (s *Store) entryData(data json.RawMessage) (json.RawMessage, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return json.RawMessage(`{}`), nil
+	}
+	// Both checks: json.Valid does not reject invalid UTF-8 inside strings,
+	// and Postgres TEXT does (SQLSTATE 22021) — fail the same way on both
+	// engines.
+	if !utf8.Valid(data) {
+		return nil, &InvalidArgError{Reason: "data is not valid UTF-8"}
+	}
+	if !json.Valid(data) {
+		return nil, &InvalidArgError{Reason: "data is not valid JSON"}
+	}
+	if s.limits.MaxDataBytes > 0 && len(data) > s.limits.MaxDataBytes {
+		return nil, &TooLargeError{Field: "data", Max: s.limits.MaxDataBytes, Got: len(data)}
+	}
+	return data, nil
+}
+
+// Rewrite replaces one entry's type and data where it stands, and reports
+// whether it did: not if the notebook is no longer at the generation named
+// (deleted, or deleted and made again), or the entry is gone, has expired,
+// or is no longer of the type named, as when another Rewrite got there
+// first. Nothing else about the entry changes, and nothing about the head:
+// no sequence number is allocated, so it is one statement and takes no head
+// lock. A delete and recreate racing it cannot be hit: the old entry is
+// gone, and the new notebook fails the generation guard.
+//
+// It is the chassis's own, not on the op surface: to a stack a notebook is
+// append-only. Readers that have passed the entry never see the change, so
+// a caller with such readers appends an entry that says so.
+func (s *Store) Rewrite(ctx context.Context, req RewriteReq) (bool, error) {
+	if err := req.Ref.Validate(); err != nil {
+		return false, err
+	}
+	if err := ValidType(req.Type); err != nil {
+		return false, err
+	}
+	if err := ValidType(req.IfType); err != nil {
+		return false, err
+	}
+	if req.Seq <= 0 || req.IfGeneration <= 0 {
+		return false, &InvalidArgError{Reason: "a rewrite names the entry's seq and the notebook's generation"}
+	}
+	data, err := s.entryData(req.Data)
+	if err != nil {
+		return false, err
+	}
+	id := req.Ref.ID()
+	res, err := s.db.ExecContext(ctx, s.rb(`
+		UPDATE notebook_entries SET type = ?, data = ?
+		 WHERE notebook_id = ? AND seq = ? AND type = ?
+		   AND (expires_at IS NULL OR expires_at > ?)
+		   AND EXISTS (SELECT 1 FROM notebooks WHERE notebook_id = ? AND generation = ?)`),
+		req.Type, string(data), id, req.Seq, req.IfType, FormatAt(s.now()), id, req.IfGeneration)
+	if err != nil {
+		return false, &StoreError{Op: "rewrite", Err: err}
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, &StoreError{Op: "rewrite", Err: err}
+	}
+	return n == 1, nil
 }
 
 // appendOnce is one attempt of Append: the whole thing in one transaction.

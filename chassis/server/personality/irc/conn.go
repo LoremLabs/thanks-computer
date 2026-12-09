@@ -54,15 +54,17 @@ const (
 	capAccountTag
 	capMultiPrefix
 	capReadMarker
+	capRedact
 )
 
 var capNames = map[string]capBit{
 	"sasl": capSASL, "server-time": capServerTime, "message-tags": capMessageTags,
 	"echo-message": capEchoMessage, "batch": capBatch, "draft/chathistory": capChathistory,
 	"account-tag": capAccountTag, "multi-prefix": capMultiPrefix, "draft/read-marker": capReadMarker,
+	"draft/message-redaction": capRedact,
 }
 
-const capList = "account-tag batch draft/chathistory draft/read-marker echo-message message-tags multi-prefix sasl server-time"
+const capList = "account-tag batch draft/chathistory draft/message-redaction draft/read-marker echo-message message-tags multi-prefix sasl server-time"
 
 // errQuit ends the connection in good order.
 var errQuit = errors.New("quit")
@@ -265,6 +267,8 @@ func (c *client) handle(m ircmsg.Message) error {
 		c.partCmd(m)
 	case "PRIVMSG", "NOTICE":
 		return c.sayCmd(cmd, m)
+	case "REDACT":
+		return c.redactCmd(m)
 	case "NAMES":
 		c.namesCmd(m)
 	case "CHATHISTORY":
@@ -1023,7 +1027,8 @@ func (c *client) historyCmd(m ircmsg.Message) {
 	var log notebook.Ref
 	var id, name string
 	var since int64 // the first seq the caller may read
-	if strings.HasPrefix(target, "#") {
+	direct := !strings.HasPrefix(target, "#")
+	if !direct {
 		ch, from := c.joined(target)
 		if ch == nil {
 			c.fail("CHATHISTORY", "INVALID_TARGET", sub, target, "You're not in that channel")
@@ -1077,6 +1082,20 @@ func (c *client) historyCmd(m ircmsg.Message) {
 		c.send(nil, c.host, "BATCH", "+"+batch, "chathistory", name)
 	}
 	for _, e := range entries {
+		if e.Type == typeRedact {
+			// A message deleted: said after it, for a client that still
+			// has it, and only of one this caller was sent.
+			var d redactDoc
+			if jsonUnmarshal(e.Data, &d) != nil || d.Seq < since {
+				continue
+			}
+			to := name
+			if direct {
+				to = d.sentTo(c.account, name)
+			}
+			c.sendRedact(d.By, to, msgid(id, head.Generation, d.Seq), e.At, batch)
+			continue
+		}
 		var s said
 		if jsonUnmarshal(e.Data, &s) != nil {
 			continue
@@ -1094,13 +1113,16 @@ func (c *client) historyCmd(m ircmsg.Message) {
 
 // latest reads up to limit of the newest messages in a log, oldest first:
 // from seq floor on, and after afterTime if set. Other entries (topic
-// changes, kicks) are passed over, and the log read further back to make
-// up the number, a few pages at most.
+// changes, kicks, what is left of a deleted message) are passed over, and
+// the log read further back to make up the number, a few pages at most.
+// The deletions met on the way (typeRedact) come back too, in their
+// places, and don't count toward limit.
 func (c *client) latest(log notebook.Ref, gen int64, limit int, floor int64, afterTime time.Time) ([]notebook.Entry, error) {
 	var got []notebook.Entry // newest first
 	var upTo int64
+	n := 0 // the messages in got
 	for range 4 {
-		req := notebook.ReadReq{Ref: log, Tail: limit - len(got), UpTo: upTo}
+		req := notebook.ReadReq{Ref: log, Tail: limit - n, UpTo: upTo}
 		if floor > 1 {
 			req.After = notebook.Cursor{Generation: gen, Seq: floor - 1}
 		}
@@ -1112,11 +1134,15 @@ func (c *client) latest(log notebook.Ref, gen int64, limit int, floor int64, aft
 			return nil, err
 		}
 		for i := len(res.Entries) - 1; i >= 0; i-- {
-			if e := res.Entries[i]; e.Type == typePrivmsg || e.Type == typeNotice {
+			switch e := res.Entries[i]; e.Type {
+			case typePrivmsg, typeNotice:
+				got = append(got, e)
+				n++
+			case typeRedact:
 				got = append(got, e)
 			}
 		}
-		if len(res.Entries) < req.Tail || len(got) >= limit {
+		if len(res.Entries) < req.Tail || n >= limit {
 			break
 		}
 		if upTo = res.Entries[0].Seq - 1; upTo < max(floor, 1) {

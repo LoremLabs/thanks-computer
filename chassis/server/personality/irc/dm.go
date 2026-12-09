@@ -87,8 +87,17 @@ func (n *network) convoLocked(x, y string) *convo {
 }
 
 // deliverLocked sends one logged message to both accounts' connections
-// here. The connection that sent it hears it only with echo-message.
+// here. The connection that sent it hears it only with echo-message. A
+// message's deletion is said to them too; anything else is passed over.
 func (cv *convo) deliverLocked(e notebook.Entry) {
+	switch e.Type {
+	case typePrivmsg, typeNotice:
+	case typeRedact:
+		cv.redactLocked(e)
+		return
+	default:
+		return
+	}
 	var s said
 	if json.Unmarshal(e.Data, &s) != nil || s.To == "" {
 		return

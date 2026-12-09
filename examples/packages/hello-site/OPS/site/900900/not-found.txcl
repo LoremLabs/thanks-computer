@@ -1,0 +1,6 @@
+# Anything that is not a file in FILES/ is a plain 404.
+WHEN @src == "http"
+  EMIT @web.res.status = 404,
+       @web.res.headers.content-type.0 = "text/plain",
+       @web.res.body = &b64encode("not found"),
+       @halt = true

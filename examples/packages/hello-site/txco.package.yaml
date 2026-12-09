@@ -1,0 +1,24 @@
+apiVersion: thanks.computer/v1alpha1
+kind: Package
+
+name: hello-site
+version: 0.1.0
+summary: A one-page static website. Edit the page, apply, and it is live.
+
+package:
+  kind: stack-template
+  install:
+    defaultMode: as-stack
+    suggestedStack: site
+
+compatibility:
+  txco: ">=0.2.8"
+
+# Static files and one rule. The files in OPS/site/FILES/ are served as they
+# are; the rule answers 404 for every path that is not a file. No computes and
+# no external endpoints.
+
+metadata:
+  homepage: https://thanks.computer/packages/hello-site
+  source: https://github.com/loremlabs/thanks-computer
+  license: MIT

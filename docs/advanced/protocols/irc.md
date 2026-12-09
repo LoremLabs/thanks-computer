@@ -102,6 +102,7 @@ under `@irc.res.*`.
 | `INVITE` (to a room, by a member) | `channel`, `target` (the invitee's account), `room` (true), `private`, `owner`, `members`, `invited` (already invited), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `KICK` (from a room, by a member) | `channel`, `target`, `reason`, `room` (true), `private`, `owner`, `invited` (the target is only invited: the invitation is withdrawn), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `MODE` (a change to a room, by a member) | `channel`, `mode` (`+i`, `-i`, `+b` or `-b`), `target` (for a ban), `room` (true), `private`, `owner`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
+| `REDACT` ([deleting a message](#deleting-a-message)) | `channel`, `room`, `private`, `owner` (whether the account owns the room); or, of a direct message, `target` (the other account) and `direct` (true); and `author` (who wrote the message), `own` (whether that is the account asking), `age` (seconds since it was said), `account`, `nick`. Never the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL REDACT REDACT_FORBIDDEN`) | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
 
 A JOIN of several channels is one run per channel. **A JOIN fails closed**,
@@ -132,6 +133,7 @@ sender's next event.
 - Commands: `CAP` (302), `AUTHENTICATE`, `NICK`, `USER`, `PING`/`PONG`,
   `JOIN`, `PART`, `PRIVMSG`, `NOTICE` (to a channel, or to a nick),
   `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`,
+  `REDACT` ([deleting a message](#deleting-a-message)),
   `ROOM`, `INVITE`, `KICK`, `MODE` and `LIST` ([rooms](#rooms)), `QUIT`,
   and minimal `WHO`, `WHOIS` and `AWAY` replies. `ISUPPORT` says
   `ROOMS=public,private`, so a client can tell rooms are there before
@@ -157,8 +159,8 @@ sender's next event.
   and kept until the next one (not subject to `--irc-history-ttl`); up to 390
   bytes (`TOPICLEN`).
 - Capabilities: `sasl` (PLAIN), `server-time`, `message-tags`, `echo-message`,
-  `batch`, `draft/chathistory`, `draft/read-marker`, `account-tag`,
-  `multi-prefix`.
+  `batch`, `draft/chathistory`, `draft/read-marker`,
+  `draft/message-redaction`, `account-tag`, `multi-prefix`.
 - Every message carries a `msgid`, and `account` and `time` tags for clients
   that asked for them.
 - **Presence follows the account, not the connection.** One account may be
@@ -195,6 +197,47 @@ the one that stands. When it moves, every connection of the account that
 asked for read markers is told, on every node. A JOIN brings the channel's
 marker before the end of its names. Markers are the tenant's, in KV
 (`irc.read`), one write per move.
+
+## Deleting a message
+
+`REDACT <target> <msgid>` (IRCv3 `draft/message-redaction`) deletes a
+message from a channel or room the connection is in, or from its
+conversation with a nick. **It needs the stack's allow**, so a network whose
+stack says nothing about it has no deleting, and the stack decides who may:
+
+```txcl
+# Anyone their own messages; a room's owner anyone's in it.
+WHEN @irc.cmd == "REDACT" && @irc.own == true
+  EMIT @irc.res.action = "allow"
+WHEN @irc.cmd == "REDACT" && @irc.room == true && @irc.owner == true
+  EMIT @irc.res.action = "allow"
+```
+
+- **The text leaves the log.** The message's entry is rewritten where it
+  stands as a tombstone: who wrote it and who deleted it, and nothing of
+  what was said. From then on `CHATHISTORY` returns the message to nobody.
+  The tombstone expires when the message would have. (Database backups and
+  write-ahead logs keep the old row for as long as they keep anything.)
+- **Everyone who was sent it is told**, on every node, in the log's order:
+  `:<who deleted it> REDACT <target> <msgid>`, with the target the message
+  had. The asker hears it too, and that is the answer to a `REDACT` that
+  worked. A lost relay frame is read back from the log, as a message's is.
+- **Only clients that asked for `draft/message-redaction` are told**, and
+  only they may send `REDACT` (`421` otherwise). An older client keeps
+  showing what it was sent until it reads history again.
+- **History says so to a client that still has the line.** A deletion made
+  within the entries a `CHATHISTORY LATEST` reads is sent in the batch as a
+  `REDACT`, after where the message was, and doesn't count toward the limit.
+  The message itself is not sent.
+- **A msgid that names nothing the connection may read** gets one answer,
+  `FAIL REDACT UNKNOWN_MSGID`, and no run: a msgid of another channel, of an
+  earlier generation of the log, of something that isn't a message, or of a
+  message said in a room before the account joined (whose deletion it isn't
+  told of either). A channel the connection isn't in, a private room among
+  them, is `FAIL REDACT INVALID_TARGET`.
+- **Asking again is safe.** A `REDACT` of a message already deleted runs the
+  stack again and is answered to the asker alone. A reason given with a
+  `REDACT` is not kept or sent on.
 
 ## Direct messages
 

@@ -1,7 +1,9 @@
 // Package notebook is the append-only record a stack writes and reads
 // through txco://notebook/*: per (tenant, namespace, name) a head row that
 // allocates sequence numbers, and entries {seq, at, type, data, object_key}
-// in that order. Task is state; a notebook is history — "how did we get
+// in that order. Append-only to a stack: the chassis itself can replace one
+// entry's type and data where it stands (Store.Rewrite, never an op), which
+// is how a chat message someone deletes stops being kept. Task is state; a notebook is history — "how did we get
 // here?" for a task, a conversation, a workspace session, an import.
 //
 // Storage is dialect-aware (registry.Dialect, the same seam imap, auth and
@@ -122,6 +124,20 @@ type AppendReq struct {
 	ObjectKey    string
 	TTL          time.Duration
 	IfGeneration int64
+}
+
+// RewriteReq replaces one entry's type and data where it stands: the entry
+// at Seq of the notebook as it is at IfGeneration, if its type is still
+// IfType and it has not expired. All three are required, so a rewrite can
+// only land on the entry its caller read. The entry's seq, at, object_key
+// and expiry stay as they are.
+type RewriteReq struct {
+	Ref          Ref
+	Seq          int64
+	IfGeneration int64
+	IfType       string
+	Type         string
+	Data         json.RawMessage
 }
 
 // AppendResult reports the entry's position. Existed means the object_key

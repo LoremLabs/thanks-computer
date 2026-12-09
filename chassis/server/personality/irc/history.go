@@ -25,6 +25,10 @@ const (
 	typeKick    = "kick"  // a room's kickDoc: someone removed, or leaving
 	typeEnd     = "end"   // a room's endDoc: it was deleted
 	typeMode    = "mode"  // a room's modeDoc: made public or private, or a ban
+	// A deleted message (redact.go): what is left of it, where it stood,
+	// and the entry that says so to those who were sent it.
+	typeRedacted = "redacted" // a tombDoc
+	typeRedact   = "redact"   // a redactDoc
 )
 
 // chanRef is the notebook of channel id in tenant.

@@ -459,8 +459,9 @@ func (ch *channel) topicLocked(e notebook.Entry) {
 
 // deliverLocked takes one entry from the log, in seq order: a message,
 // sent to every member here who may read it (the connection that sent it
-// hears it only with echo-message), or a topic change. Any other kind is
-// for something this node doesn't know of, and is passed over.
+// hears it only with echo-message), or a topic change, or the like. Any
+// other kind is for something this node doesn't know of, or nothing to
+// deliver (what is left of a deleted message), and is passed over.
 func (ch *channel) deliverLocked(e notebook.Entry) {
 	switch e.Type {
 	case typePrivmsg, typeNotice:
@@ -481,6 +482,9 @@ func (ch *channel) deliverLocked(e notebook.Entry) {
 		if ch.room {
 			ch.endLocked()
 		}
+		return
+	case typeRedact:
+		ch.redactLocked(e)
 		return
 	default:
 		return
