@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -47,8 +48,26 @@ func checkGenerations(t *testing.T, s *Store, ref Ref) {
 		t.Errorf("retried append = %+v, want the original seq 2 in generation %d", again, h.Generation)
 	}
 
+	// An append that names the generation: only into that one.
+	if r, err := s.Append(ctx, AppendReq{Ref: ref, Type: "irc.msg", ObjectKey: "d", IfGeneration: h.Generation}); err != nil || r.Seq != 5 {
+		t.Errorf("append at the generation = %+v, %v; want seq 5", r, err)
+	}
+	var gerr *GenerationError
+	if _, err := s.Append(ctx, AppendReq{Ref: ref, Type: "irc.msg", TTL: time.Hour, IfGeneration: h.Generation + 1}); !errors.As(err, &gerr) {
+		t.Errorf("append at another generation: err = %v, want a GenerationError", err)
+	}
+	if now, _, _ := s.Stat(ctx, ref); now.HighSeq != 5 {
+		t.Errorf("after a refused append the head is at %d, want 5", now.HighSeq)
+	}
+
 	if _, err := s.Delete(ctx, ref.Tenant, ref.Namespace, ref.Name); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := s.Append(ctx, AppendReq{Ref: ref, Type: "irc.msg", IfGeneration: h.Generation}); !errors.As(err, &gerr) {
+		t.Errorf("append to a deleted notebook's generation: err = %v, want a GenerationError", err)
+	}
+	if _, ok, _ := s.Stat(ctx, ref); ok {
+		t.Error("an append at a deleted generation made the notebook again")
 	}
 	reborn := appendT("a", 0)
 	if reborn.Seq != 1 || reborn.Generation == h.Generation || reborn.Generation == 0 {
@@ -92,7 +111,7 @@ func TestAppendReportsGenerationPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, ok, err := s.appendFast(context.Background(), ref, "irc.msg", []byte(`{}`), "fast", time.Hour)
+	r, ok, err := s.appendFast(context.Background(), ref, "irc.msg", []byte(`{}`), "fast", time.Hour, h.Generation)
 	if err != nil || !ok {
 		t.Fatalf("appendFast: ok=%v err=%v", ok, err)
 	}

@@ -1,0 +1,933 @@
+package irc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"sort"
+	"time"
+
+	"go.uber.org/zap"
+
+	kvstore "github.com/loremlabs/thanks-computer/chassis/kv"
+	"github.com/loremlabs/thanks-computer/chassis/notebook"
+)
+
+// Rooms (pause docs/0005): channels people make, whose members the
+// server keeps. There is one namespace: a room's name is the one its
+// owner claimed (#book-club), first come, first served. A room is public,
+// which anyone may join and LIST shows, or private, which only the people
+// invited may join; its owner can switch it (MODE +i, -i). Anyone can
+// tell a name is taken. Only a room's members see who is in it, its topic
+// or what is said in it, and a member sees what was said from when they
+// joined, so a room made public doesn't show its private past.
+//
+// The records are in the tenant's KV, in the chassis's own namespace,
+// which no rule can write (clusterNS):
+//
+//	room.<chanID>  the room: its owner and mode, its topic, its members
+//	               (each with the first seq of the log they may read),
+//	               its invitations and bans, and its log's generation
+//	rooms.<acct>   an account's rooms and invitations, for ROOM LIST
+//	directory      the public rooms, for LIST
+//
+// The room's record is the truth. An account's index is kept a superset
+// of it — an entry goes in before the record changes, and comes out
+// after — and is mended against the records when read; so is the
+// directory.
+//
+// A room's log is a channel's (chan/<chanID>), made with the room and
+// empty, its generation in the record. Every write to it names that
+// generation (notebook.AppendReq.IfGeneration), so a node that missed the
+// room's deletion can't write into it, or into a room made since with the
+// same name: its write fails, and it ends the room there (lostRoom). Its
+// sequencer ends it too, on seeing another generation (seqr.gone).
+//
+// The stack decides policy: who may make a room, invite, remove or ban
+// people, set a topic, switch a room's mode or delete it, and how many
+// may be in one. Each of those runs must return allow. Membership the
+// server enforces itself, within caps of its own.
+
+const (
+	modePublic  = "public"
+	modePrivate = "private"
+
+	maxRoomPeople = 100             // a room's members and invitations
+	maxRooms      = maxChannels - 1 // the rooms an account owns or is in: #lobby is the other channel
+	maxInvited    = 50              // the pending invitations an account's index keeps
+	maxDirectory  = 1000            // the public rooms LIST can show
+	kickLen       = 255             // KICKLEN
+
+	// mendAfter is how old an index entry must be before a read may drop
+	// it for want of a record: it is written first, and its record may
+	// be a moment behind.
+	mendAfter = time.Minute
+
+	directoryKey = "directory" // no dot: no account's key can be it
+)
+
+var (
+	errRoomGone   = errors.New("irc: the room is gone")
+	errNameTaken  = errors.New("irc: the name is taken")
+	errNotMember  = errors.New("irc: not a member of the room")
+	errNotInvited = errors.New("irc: not invited to the room")
+	errBanned     = errors.New("irc: banned from the room")
+	errRoomFull   = errors.New("irc: the room is full")
+	errUnchanged  = errors.New("irc: nothing to change")
+	errContention = errors.New("irc: a record kept changing")
+)
+
+// Room roles, as an index and ROOM LIST name them.
+const (
+	roleOwner   = "owner"
+	roleMember  = "member"
+	roleInvited = "invited"
+)
+
+type roomMember struct {
+	Since int64     `json:"since"` // the first seq of the log they may read
+	At    time.Time `json:"at"`
+	By    string    `json:"by,omitempty"` // who invited them
+}
+
+type roomInvite struct {
+	By string    `json:"by"`
+	At time.Time `json:"at"`
+}
+
+type roomBan struct {
+	By string    `json:"by"`
+	At time.Time `json:"at"`
+}
+
+type roomDoc struct {
+	V       int                   `json:"v"`
+	Name    string                `json:"name"` // folded, as claimed
+	Owner   string                `json:"owner"`
+	Created time.Time             `json:"created"`
+	Gen     int64                 `json:"gen"`  // the log's generation
+	Mode    string                `json:"mode"` // public or private
+	Topic   *topicDoc             `json:"topic,omitempty"`
+	Members map[string]roomMember `json:"members"`
+	Invited map[string]roomInvite `json:"invited,omitempty"`
+	Banned  map[string]roomBan    `json:"banned,omitempty"`
+	Deleted *time.Time            `json:"deleted,omitempty"` // a tombstone, while it is purged
+}
+
+func (d *roomDoc) live() bool { return d.Name != "" && d.Deleted == nil }
+
+// private reports whether only the people invited may join: anything but
+// public is.
+func (d *roomDoc) private() bool { return d.Mode != modePublic }
+
+func (d *roomDoc) mode() string {
+	if d.private() {
+		return modePrivate
+	}
+	return modePublic
+}
+
+func (d *roomDoc) member(account string) bool {
+	_, ok := d.Members[account]
+	return d.live() && ok
+}
+
+func (d *roomDoc) invited(account string) bool {
+	_, ok := d.Invited[account]
+	return d.live() && ok
+}
+
+func (d *roomDoc) banned(account string) bool {
+	_, ok := d.Banned[account]
+	return ok
+}
+
+func (d *roomDoc) topic() topicDoc {
+	if d.Topic == nil {
+		return topicDoc{}
+	}
+	return *d.Topic
+}
+
+func (d *roomDoc) people() int { return len(d.Members) + len(d.Invited) }
+
+type roomEntry struct {
+	R  string    `json:"r"` // owner, member or invited
+	At time.Time `json:"at"`
+}
+
+type roomsDoc struct {
+	Rooms map[string]roomEntry `json:"rooms"` // by folded name
+}
+
+type directoryDoc struct {
+	Rooms map[string]time.Time `json:"rooms"` // folded name → when listed
+}
+
+// kickDoc is a kick entry in a room's log: Account removed by By. By the
+// account itself, it left.
+type kickDoc struct {
+	Account string `json:"account"`
+	By      string `json:"by"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// endDoc is the last entry of a deleted room's log.
+type endDoc struct {
+	By string `json:"by"`
+}
+
+// modeDoc is a mode entry in a room's log: By made it private (+i) or
+// public (-i), or banned (+b) or unbanned (-b) Target.
+type modeDoc struct {
+	By     string `json:"by"`
+	Mode   string `json:"mode"`
+	Target string `json:"target,omitempty"`
+}
+
+func roomKey(folded string) string   { return "room." + chanID(folded) }
+func roomsKey(account string) string { return "rooms." + account }
+
+// roomName is what a room's name must be: # and a letter or digit, then
+// lowercase letters, digits, - _ and ., without spaces, 40 characters in
+// all (#book-club). Names are shown to strangers, so nothing else: no
+// lookalikes, nothing invisible.
+var roomName = regexp.MustCompile(`^#[a-z0-9][a-z0-9_.-]{0,38}$`)
+
+func validRoomName(folded string) bool { return roomName.MatchString(folded) }
+
+// ---- records
+
+// editJSON changes the JSON document at key in clusterNS with fn, by
+// check-and-set, and returns it as written. fn returning errUnchanged
+// writes nothing; any other error is returned as is.
+func editJSON[T any](ctx context.Context, n *network, key string, ttl time.Duration, fn func(d *T, found bool) error) (T, error) {
+	var zero T
+	for range 5 {
+		raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, key)
+		if err != nil {
+			return zero, err
+		}
+		var d T
+		if found && json.Unmarshal(raw, &d) != nil {
+			return zero, errors.New("irc: a record is unreadable: " + key)
+		}
+		if err := fn(&d, found); err != nil {
+			if errors.Is(err, errUnchanged) {
+				return d, nil
+			}
+			return d, err
+		}
+		next, _ := json.Marshal(d)
+		swapped, _, err := n.srv.kv.CAS(ctx, n.tenant, clusterNS, key, !found, raw, next, ttl)
+		if err != nil {
+			return zero, err
+		}
+		if swapped {
+			return d, nil
+		}
+	}
+	return zero, errContention
+}
+
+// room reads a room's record.
+func (n *network) room(ctx context.Context, folded string) (roomDoc, bool, error) {
+	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, roomKey(folded))
+	if err != nil || !found {
+		return roomDoc{}, false, err
+	}
+	var d roomDoc
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return roomDoc{}, false, errors.New("irc: a room's record is unreadable")
+	}
+	return d, true, nil
+}
+
+// editRoom changes a live room's record with fn and returns it as
+// written. A room deleted, never made, or (gen, when not 0) at another
+// generation is errRoomGone.
+func (n *network) editRoom(ctx context.Context, folded string, gen int64, ttl time.Duration, fn func(d *roomDoc) error) (roomDoc, error) {
+	return editJSON(ctx, n, roomKey(folded), ttl, func(d *roomDoc, found bool) error {
+		if !found || !d.live() || (gen != 0 && d.Gen != gen) {
+			return errRoomGone
+		}
+		if d.Members == nil {
+			d.Members = map[string]roomMember{}
+		}
+		if d.Invited == nil {
+			d.Invited = map[string]roomInvite{}
+		}
+		if d.Banned == nil {
+			d.Banned = map[string]roomBan{}
+		}
+		return fn(d)
+	})
+}
+
+// editRooms changes an account's index of rooms with fn.
+func (n *network) editRooms(ctx context.Context, account string, fn func(d *roomsDoc) error) error {
+	_, err := editJSON(ctx, n, roomsKey(account), 0, func(d *roomsDoc, _ bool) error {
+		if d.Rooms == nil {
+			d.Rooms = map[string]roomEntry{}
+		}
+		return fn(d)
+	})
+	return err
+}
+
+// setRoomEntry puts a room in an account's index with a role; for an
+// invitation, past maxInvited, the oldest invitation goes from the index
+// (not from its room).
+func (n *network) setRoomEntry(ctx context.Context, account, folded, role string) error {
+	now := n.srv.now().UTC()
+	return n.editRooms(ctx, account, func(d *roomsDoc) error {
+		if e, ok := d.Rooms[folded]; ok && e.R == role {
+			return errUnchanged
+		}
+		d.Rooms[folded] = roomEntry{R: role, At: now}
+		if role != roleInvited {
+			return nil
+		}
+		var inv []string
+		for f, e := range d.Rooms {
+			if e.R == roleInvited {
+				inv = append(inv, f)
+			}
+		}
+		if len(inv) > maxInvited {
+			sort.Slice(inv, func(i, j int) bool { return d.Rooms[inv[i]].At.Before(d.Rooms[inv[j]].At) })
+			for _, f := range inv[:len(inv)-maxInvited] {
+				delete(d.Rooms, f)
+			}
+		}
+		return nil
+	})
+}
+
+// dropRoomEntry takes a room out of an account's index.
+func (n *network) dropRoomEntry(ctx context.Context, account, folded string) error {
+	return n.editRooms(ctx, account, func(d *roomsDoc) error {
+		if _, ok := d.Rooms[folded]; !ok {
+			return errUnchanged
+		}
+		delete(d.Rooms, folded)
+		return nil
+	})
+}
+
+// list puts a room in the directory of public rooms, or takes it out.
+func (n *network) list(ctx context.Context, folded string, public bool) {
+	now := n.srv.now().UTC()
+	_, err := editJSON(ctx, n, directoryKey, 0, func(d *directoryDoc, _ bool) error {
+		if d.Rooms == nil {
+			d.Rooms = map[string]time.Time{}
+		}
+		_, ok := d.Rooms[folded]
+		switch {
+		case public == ok:
+			return errUnchanged
+		case !public:
+			delete(d.Rooms, folded)
+		case len(d.Rooms) >= maxDirectory:
+			return errRoomFull
+		default:
+			d.Rooms[folded] = now
+		}
+		return nil
+	})
+	if err != nil {
+		n.srv.log.Warn("irc: updating the directory of rooms", zap.String("err", err.Error()))
+	}
+}
+
+// publicRooms reads the directory: the public rooms, by name, as their
+// records have them. What the records don't confirm is passed over.
+func (n *network) publicRooms(ctx context.Context) ([]roomDoc, error) {
+	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, directoryKey)
+	if err != nil || !found {
+		return nil, err
+	}
+	var dir directoryDoc
+	if json.Unmarshal(raw, &dir) != nil {
+		return nil, errors.New("irc: the directory of rooms is unreadable")
+	}
+	docs, err := n.rooms(ctx, dir.Rooms)
+	if err != nil {
+		return nil, err
+	}
+	var out []roomDoc
+	for _, d := range docs {
+		if d.live() && !d.private() {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+// rooms reads the records of the rooms named (by folded name), in name
+// order; a record missing or unreadable is a zero roomDoc.
+func (n *network) rooms(ctx context.Context, names map[string]time.Time) ([]roomDoc, error) {
+	sorted := make([]string, 0, len(names))
+	for f := range names {
+		sorted = append(sorted, f)
+	}
+	sort.Strings(sorted)
+	if len(sorted) == 0 {
+		return nil, nil
+	}
+	refs := make([]kvstore.Ref, len(sorted))
+	for i, f := range sorted {
+		refs[i] = kvstore.Ref{Namespace: clusterNS, Key: roomKey(f)}
+	}
+	hits, err := n.srv.kv.GetMany(ctx, n.tenant, refs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]roomDoc, len(sorted))
+	for i, f := range sorted {
+		var d roomDoc
+		if hits[i].Found && json.Unmarshal(hits[i].Value, &d) == nil && d.Name == f {
+			out[i] = d
+		}
+	}
+	return out, nil
+}
+
+// roomView is one of an account's rooms as its record has it.
+type roomView struct {
+	role string // owner, member or invited
+	by   string // the owner; for an invitation, who invited
+	doc  roomDoc
+}
+
+// myRooms lists an account's rooms and invitations, owned first, then
+// joined, then invitations, each by name. Its index is mended on the way:
+// what the records don't confirm is dropped.
+func (n *network) myRooms(ctx context.Context, account string) ([]roomView, error) {
+	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, roomsKey(account))
+	if err != nil || !found {
+		return nil, err
+	}
+	var idx roomsDoc
+	if json.Unmarshal(raw, &idx) != nil {
+		return nil, errors.New("irc: an index of rooms is unreadable")
+	}
+	at := make(map[string]time.Time, len(idx.Rooms))
+	for f, e := range idx.Rooms {
+		at[f] = e.At
+	}
+	docs, err := n.rooms(ctx, at)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(at))
+	for f := range at {
+		names = append(names, f)
+	}
+	sort.Strings(names)
+	now := n.srv.now()
+	var out []roomView
+	drop, fix := map[string]bool{}, map[string]string{}
+	for i, f := range names {
+		doc := docs[i]
+		v := roomView{doc: doc}
+		switch {
+		case doc.member(account) && doc.Owner == account:
+			v.role, v.by = roleOwner, account
+		case doc.member(account):
+			v.role, v.by = roleMember, doc.Owner
+		case doc.invited(account):
+			v.role, v.by = roleInvited, doc.Invited[account].By
+		}
+		if v.role == "" {
+			if now.Sub(idx.Rooms[f].At) > mendAfter {
+				drop[f] = true
+			}
+			continue
+		}
+		if idx.Rooms[f].R != v.role {
+			fix[f] = v.role
+		}
+		out = append(out, v)
+	}
+	if len(drop)+len(fix) > 0 {
+		err := n.editRooms(ctx, account, func(d *roomsDoc) error {
+			for f := range drop {
+				delete(d.Rooms, f)
+			}
+			for f, r := range fix {
+				if e, ok := d.Rooms[f]; ok {
+					e.R = r
+					d.Rooms[f] = e
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			n.srv.log.Warn("irc: mending an index of rooms", zap.String("err", err.Error()))
+		}
+	}
+	rank := map[string]int{roleOwner: 0, roleMember: 1, roleInvited: 2}
+	sort.SliceStable(out, func(i, j int) bool { return rank[out[i].role] < rank[out[j].role] })
+	return out, nil
+}
+
+// counts are how many rooms an account owns, and owns or is in.
+func roomCounts(views []roomView) (owned, rooms int) {
+	for _, v := range views {
+		switch v.role {
+		case roleOwner:
+			owned++
+			rooms++
+		case roleMember:
+			rooms++
+		}
+	}
+	return owned, rooms
+}
+
+// nameTaken reports whether a name can't be claimed: a room has it, or
+// a channel's log with something in it does (#lobby).
+func (n *network) nameTaken(ctx context.Context, folded string) (bool, error) {
+	if _, found, err := n.room(ctx, folded); err != nil || found {
+		return found, err
+	}
+	head, ok, err := n.srv.logs.Stat(ctx, chanRef(n.tenant, chanID(folded)))
+	return ok && head.HighSeq > 0, err
+}
+
+// ---- changes
+
+// createRoom claims a name for a room owned by owner: its index entry,
+// its log (empty, at a new generation), then its record, which only the
+// first to write it gets.
+func (n *network) createRoom(ctx context.Context, owner, folded, mode string) (roomDoc, error) {
+	if taken, err := n.nameTaken(ctx, folded); err != nil || taken {
+		if err == nil {
+			err = errNameTaken
+		}
+		return roomDoc{}, err
+	}
+	if err := n.setRoomEntry(ctx, owner, folded, roleOwner); err != nil {
+		return roomDoc{}, err
+	}
+	ref := chanRef(n.tenant, chanID(folded))
+	if err := n.srv.logs.SetTTL(ctx, ref, n.srv.cfg.historyTTL); err != nil {
+		return roomDoc{}, err
+	}
+	head, ok, err := n.srv.logs.Stat(ctx, ref)
+	if err != nil {
+		return roomDoc{}, err
+	}
+	if !ok {
+		return roomDoc{}, errors.New("irc: a room's log wasn't made")
+	}
+	if head.HighSeq > 0 {
+		return roomDoc{}, errNameTaken // a channel spoke there first
+	}
+	now := n.srv.now().UTC()
+	doc := roomDoc{
+		V: 2, Name: folded, Owner: owner, Created: now, Gen: head.Generation, Mode: mode,
+		Members: map[string]roomMember{owner: {Since: 1, At: now}},
+	}
+	b, _ := json.Marshal(doc)
+	swapped, _, err := n.srv.kv.CAS(ctx, n.tenant, clusterNS, roomKey(folded), true, nil, b, 0)
+	if err != nil {
+		return roomDoc{}, err
+	}
+	if !swapped {
+		return roomDoc{}, errNameTaken // the owner's entry, if not theirs, is mended away
+	}
+	if mode == modePublic {
+		n.list(ctx, folded, true)
+	}
+	return doc, nil
+}
+
+// enter makes account a member of the room at generation gen, which
+// they may read from what comes next: in a public room, unless banned;
+// in a private one, only if invited.
+func (n *network) enter(ctx context.Context, folded, account string, gen int64) error {
+	head, ok, err := n.srv.logs.Stat(ctx, chanRef(n.tenant, chanID(folded)))
+	if err != nil {
+		return err
+	}
+	if !ok || head.Generation != gen {
+		return errRoomGone
+	}
+	if err := n.setRoomEntry(ctx, account, folded, roleMember); err != nil {
+		return err
+	}
+	now := n.srv.now().UTC()
+	_, err = n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		if _, ok := d.Members[account]; ok {
+			return errUnchanged
+		}
+		inv, invited := d.Invited[account]
+		switch {
+		case d.banned(account):
+			return errBanned
+		case d.private() && !invited:
+			return errNotInvited
+		case !invited && d.people() >= maxRoomPeople:
+			return errRoomFull
+		}
+		delete(d.Invited, account)
+		d.Members[account] = roomMember{Since: head.HighSeq + 1, At: now, By: inv.By}
+		return nil
+	})
+	return err
+}
+
+// invite records an invitation: the invitee's index, then the record.
+func (n *network) invite(ctx context.Context, folded, account, by string, gen int64) error {
+	if err := n.setRoomEntry(ctx, account, folded, roleInvited); err != nil {
+		return err
+	}
+	now := n.srv.now().UTC()
+	_, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		switch {
+		case d.member(account), d.invited(account):
+			return errUnchanged
+		case d.banned(account):
+			return errBanned
+		case d.people() >= maxRoomPeople:
+			return errRoomFull
+		}
+		d.Invited[account] = roomInvite{By: by, At: now}
+		return nil
+	})
+	return err
+}
+
+// withdraw drops an invitation: the record, then the index.
+func (n *network) withdraw(ctx context.Context, folded, account string) error {
+	_, err := n.editRoom(ctx, folded, 0, 0, func(d *roomDoc) error {
+		if _, ok := d.Invited[account]; !ok {
+			return errNotInvited
+		}
+		delete(d.Invited, account)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	n.forget(ctx, account, folded, false)
+	return nil
+}
+
+// forget takes a room out of an account's index, and for a member its
+// read marker; failures are only logged, as a read mends the index.
+func (n *network) forget(ctx context.Context, account, folded string, member bool) {
+	if err := n.dropRoomEntry(ctx, account, folded); err != nil {
+		n.srv.log.Warn("irc: updating an index of rooms", zap.String("err", err.Error()))
+	}
+	if !member {
+		return
+	}
+	if err := n.srv.kv.Delete(ctx, n.tenant, nsRead, readKey(account, chanID(folded))); err != nil {
+		n.srv.log.Warn("irc: deleting a read marker", zap.String("err", err.Error()))
+	}
+}
+
+// removeMember takes account out of a room — by itself, it left — then
+// out of its index. Then a kick in the room's log tells every node, in
+// order, to take its connections out.
+func (n *network) removeMember(ctx context.Context, folded, account, by, reason string) error {
+	doc, err := n.editRoom(ctx, folded, 0, 0, func(d *roomDoc) error {
+		if _, ok := d.Members[account]; !ok {
+			return errNotMember
+		}
+		delete(d.Members, account)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	n.forget(ctx, account, folded, true)
+	return n.appendRoom(ctx, doc, typeKick, kickDoc{Account: account, By: by, Reason: reason})
+}
+
+// setMode makes the room at generation gen public or private, and tells
+// its members; already so, nothing happens.
+func (n *network) setMode(ctx context.Context, folded, by, mode string, gen int64) error {
+	changed := false
+	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		if d.mode() == mode {
+			return errUnchanged
+		}
+		d.Mode, changed = mode, true
+		return nil
+	})
+	if err != nil || !changed {
+		return err
+	}
+	n.list(ctx, folded, mode == modePublic)
+	m := "+i"
+	if mode == modePublic {
+		m = "-i"
+	}
+	return n.appendRoom(ctx, doc, typeMode, modeDoc{By: by, Mode: m})
+}
+
+// ban keeps target out of the room at generation gen: a member is
+// removed, an invitation withdrawn, and neither can come back until
+// unbanned. Already banned, nothing happens.
+func (n *network) ban(ctx context.Context, folded, target, by string, gen int64) error {
+	var changed, member, invited bool
+	now := n.srv.now().UTC()
+	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		if d.banned(target) {
+			return errUnchanged
+		}
+		_, member = d.Members[target]
+		_, invited = d.Invited[target]
+		delete(d.Members, target)
+		delete(d.Invited, target)
+		d.Banned[target] = roomBan{By: by, At: now}
+		changed = true
+		return nil
+	})
+	if err != nil || !changed {
+		return err
+	}
+	if member || invited {
+		n.forget(ctx, target, folded, member)
+	}
+	if err := n.appendRoom(ctx, doc, typeMode, modeDoc{By: by, Mode: "+b", Target: target}); err != nil || !member {
+		return err
+	}
+	return n.appendRoom(ctx, doc, typeKick, kickDoc{Account: target, By: by, Reason: "Banned"})
+}
+
+// unban lets target join the room again; not banned, nothing happens.
+func (n *network) unban(ctx context.Context, folded, target, by string, gen int64) error {
+	changed := false
+	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		if !d.banned(target) {
+			return errUnchanged
+		}
+		delete(d.Banned, target)
+		changed = true
+		return nil
+	})
+	if err != nil || !changed {
+		return err
+	}
+	return n.appendRoom(ctx, doc, typeMode, modeDoc{By: by, Mode: "-b", Target: target})
+}
+
+// setTopic changes the topic of the room at generation gen: its record,
+// then its log, which tells its members.
+func (n *network) setTopic(ctx context.Context, folded string, gen int64, t topicDoc) error {
+	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		d.Topic = &t
+		return nil
+	})
+	if errors.Is(err, errRoomGone) {
+		n.lostRoom(folded, gen)
+	}
+	if err != nil {
+		return err
+	}
+	return n.appendRoom(ctx, doc, typeTopic, t)
+}
+
+// deleteRoom ends a room: a tombstone for its record (so it can't be
+// joined or claimed meanwhile), an end in its log for every node to act
+// on, then everything it leaves purged, and the record last, which frees
+// its name.
+func (n *network) deleteRoom(ctx context.Context, folded, by string) (roomDoc, error) {
+	now := n.srv.now().UTC()
+	doc, err := n.editRoom(ctx, folded, 0, n.srv.cfg.historyTTL, func(d *roomDoc) error {
+		d.Deleted = &now
+		return nil
+	})
+	if err != nil {
+		return roomDoc{}, err
+	}
+	if err := n.appendRoom(ctx, doc, typeEnd, endDoc{By: by}); err != nil && !errors.Is(err, errRoomGone) {
+		n.srv.log.Warn("irc: ending a room", zap.String("err", err.Error()))
+	}
+	n.purgeRoom(ctx, doc)
+	return doc, nil
+}
+
+// purgeRoom removes what a deleted room leaves: its log first, then its
+// people's read markers and index entries, its directory entry, and its
+// record, as far as it can. A record it can't remove stays a tombstone
+// until it expires.
+func (n *network) purgeRoom(ctx context.Context, doc roomDoc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	f := doc.Name
+	id := chanID(f)
+	warn := func(what string, err error) {
+		if err != nil {
+			n.srv.log.Warn("irc: purging a room: "+what, zap.String("err", err.Error()))
+		}
+	}
+	ref := chanRef(n.tenant, id)
+	_, err := n.srv.logs.Delete(ctx, ref.Tenant, ref.Namespace, ref.Name)
+	warn("its log", err)
+	people := make([]string, 0, doc.people())
+	for a := range doc.Members {
+		people = append(people, a)
+	}
+	for a := range doc.Invited {
+		people = append(people, a)
+	}
+	for _, a := range people {
+		warn("a read marker", n.srv.kv.Delete(ctx, n.tenant, nsRead, readKey(a, id)))
+		warn("an index", n.dropRoomEntry(ctx, a, f))
+	}
+	n.list(ctx, f, false)
+	if err == nil {
+		warn("its record", n.srv.kv.Delete(ctx, n.tenant, clusterNS, roomKey(f)))
+	}
+}
+
+// appendRoom appends an entry to a room's log, at its generation,
+// delivers it here and tells the other nodes. The log at another
+// generation, or gone, means the room was deleted: errRoomGone, once it
+// is ended here.
+func (n *network) appendRoom(ctx context.Context, doc roomDoc, typ string, v any) error {
+	f := doc.Name
+	data, _ := jsonMarshal(v)
+	res, err := n.srv.logs.Append(ctx, notebook.AppendReq{
+		Ref: chanRef(n.tenant, chanID(f)), Type: typ, Data: data, ObjectKey: objectKey(),
+		TTL: n.srv.cfg.historyTTL, IfGeneration: doc.Gen,
+	})
+	var gerr *notebook.GenerationError
+	if errors.As(err, &gerr) {
+		n.lostRoom(f, doc.Gen)
+		return errRoomGone
+	}
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	ch := n.channels[f]
+	n.mu.Unlock()
+	if ch != nil {
+		ch.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typ, Data: data})
+	}
+	n.publishSaid(f, res, typ, data)
+	return nil
+}
+
+// lostRoom acts on finding the room at generation gen gone, from this
+// node's side: everyone here in it is taken out. A channel here at
+// another generation is another room, and is left alone.
+func (n *network) lostRoom(folded string, gen int64) {
+	n.mu.Lock()
+	ch := n.channels[folded]
+	n.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	ch.mu.Lock()
+	if ch.room && ch.gen == gen && ch.next != 0 {
+		ch.endLocked()
+	}
+	ch.mu.Unlock()
+}
+
+// ---- on this node
+
+// roomJoin is what a JOIN of a room brings to the channel here: the
+// generation of the room its record names.
+type roomJoin struct {
+	gen int64
+}
+
+// kickLocked takes a kick from a room's log, in order: everyone here
+// hears it, and the account's connections here are taken out. A leave
+// (the account kicking itself) is a PART, heard by those who knew it was
+// here.
+func (ch *channel) kickLocked(e notebook.Entry) {
+	var k kickDoc
+	if json.Unmarshal(e.Data, &k) != nil || k.Account == "" {
+		return
+	}
+	leaving := k.By == k.Account
+	var out []*client
+	for m := range ch.members {
+		switch {
+		case m.account == k.Account:
+			out = append(out, m)
+			if leaving {
+				m.sendFrom(k.Account, "PART", ch.name, k.Reason)
+			} else {
+				m.sendFrom(k.By, "KICK", ch.name, k.Account, k.Reason)
+			}
+		case !leaving:
+			m.sendFrom(k.By, "KICK", ch.name, k.Account, k.Reason)
+		case ch.shown[k.Account]:
+			m.sendFrom(k.Account, "PART", ch.name, k.Reason)
+		}
+	}
+	delete(ch.shown, k.Account)
+	for _, m := range out {
+		ch.dropLocked(m, k.Reason)
+	}
+}
+
+// modeLocked takes a mode change from a room's log, in order: the room
+// here is public or private from now, and everyone here hears it, as
+// MODE.
+func (ch *channel) modeLocked(e notebook.Entry) {
+	var md modeDoc
+	if json.Unmarshal(e.Data, &md) != nil {
+		return
+	}
+	params := []string{ch.name, md.Mode}
+	switch md.Mode {
+	case "+i":
+		ch.private = true
+	case "-i":
+		ch.private = false
+	case "+b", "-b":
+		if md.Target == "" {
+			return
+		}
+		params = append(params, banMask(md.Target))
+	default:
+		return
+	}
+	for m := range ch.members {
+		m.sendFrom(md.By, "MODE", params...)
+	}
+}
+
+// banMask is how a ban on an account is written: its nick, from
+// anywhere.
+func banMask(account string) string { return account + "!*@*" }
+
+// endLocked ends the room here: it was deleted, or found gone. Everyone
+// here hears they were removed, and the sequencer stops.
+func (ch *channel) endLocked() {
+	const why = "This room was deleted"
+	out := make([]*client, 0, len(ch.members))
+	for m := range ch.members {
+		out = append(out, m)
+	}
+	for _, m := range out {
+		m.send(nil, m.host, "KICK", ch.name, m.account, why)
+		ch.dropLocked(m, why)
+	}
+	ch.stopLocked()
+}
+
+// dropLocked takes c out of the channel for the room's sake, not at its
+// own request: the other nodes hear its connection changed without a PART
+// (the kick says it), and its reader finds out at its next command
+// (client.joined).
+func (ch *channel) dropLocked(c *client, why string) {
+	if !ch.removeLocked(c) {
+		return
+	}
+	ch.net.parted(c, ch.folded, why, true)
+	ch.net.release(ch)
+}

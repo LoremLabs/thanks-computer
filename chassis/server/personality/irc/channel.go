@@ -83,7 +83,7 @@ func (n *network) connect(ctx context.Context, c *client) {
 	n.local[d.ID] = d
 	activating := !n.active
 	n.active = true
-	n.changedLocked(d, false, "")
+	n.changedLocked(d, false, "", false)
 	p := n.people[c.account]
 	arriving := p == nil
 	if arriving {
@@ -108,7 +108,7 @@ func (n *network) disconnect(c *client, why string) bool {
 	n.mu.Lock()
 	if d := n.local[c.rc.RID]; d != nil {
 		delete(n.local, d.ID)
-		n.changedLocked(d, true, why)
+		n.changedLocked(d, true, why, false)
 	}
 	if n.conns[c.account]--; n.conns[c.account] <= 0 {
 		delete(n.conns, c.account)
@@ -133,11 +133,13 @@ func (n *network) joined(c *client, folded string) {
 	defer n.mu.Unlock()
 	if d := n.local[c.rc.RID]; d != nil {
 		d.Channels = append(d.Channels, folded)
-		n.changedLocked(d, false, "")
+		n.changedLocked(d, false, "", false)
 	}
 }
 
-func (n *network) parted(c *client, folded, why string) {
+// A kick (or a leave, or a room's end) is said by the room's log, so the
+// other nodes take the change without a PART of their own.
+func (n *network) parted(c *client, folded, why string, kick bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	d := n.local[c.rc.RID]
@@ -147,7 +149,7 @@ func (n *network) parted(c *client, folded, why string) {
 	for i, f := range d.Channels {
 		if f == folded {
 			d.Channels = append(d.Channels[:i:i], d.Channels[i+1:]...)
-			n.changedLocked(d, false, why)
+			n.changedLocked(d, false, why, kick)
 			return
 		}
 	}
@@ -179,11 +181,16 @@ type channel struct {
 	name, folded, chanID string
 	refs                 int // under net.mu: members plus joins in flight
 
+	// A room (rooms.go): fixed when the channel is set up here.
+	room bool
+
 	mu       sync.Mutex
-	members  map[*client]struct{}
-	accounts map[string]int  // account → its connections in the channel, here
-	shown    map[string]bool // the accounts the members here know are present
-	topic    topicDoc        // read when the channel is set up here, then kept by its log
+	private  bool              // a room's mode: kept by its log once it starts here
+	owner    string            // a room's owner
+	members  map[*client]int64 // → the first seq the member may read (0: all)
+	accounts map[string]int    // account → its connections in the channel, here
+	shown    map[string]bool   // the accounts the members here know are present
+	topic    topicDoc          // read when the channel is set up here, then kept by its log
 
 	// The sequencer, over the channel's log (ref). It runs while the
 	// channel has a local member.
@@ -194,7 +201,12 @@ type channel struct {
 // others hear the JOIN if c's account wasn't already present; the joiner
 // hears its own JOIN and the names (with its read marker, mark, if it
 // asked for them) before anything said in the channel.
-func (n *network) join(ctx context.Context, c *client, name, mark string) (*channel, error) {
+//
+// A room's (rj) record is read again once delivery here has a starting
+// point: a kick recorded before that read means no JOIN (errRoomGone), and
+// one recorded after it is in the log past that point, so it reaches c.
+// Its mode, owner and topic are the record's when delivery starts here.
+func (n *network) join(ctx context.Context, c *client, name, mark string, rj *roomJoin) (*channel, error) {
 	f := fold(name)
 	n.mu.Lock()
 	ch := n.channels[f]
@@ -202,9 +214,13 @@ func (n *network) join(ctx context.Context, c *client, name, mark string) (*chan
 		id := chanID(f)
 		ch = &channel{
 			net: n, name: name, folded: f, chanID: id,
-			members: map[*client]struct{}{}, accounts: map[string]int{}, shown: map[string]bool{},
+			members: map[*client]int64{}, accounts: map[string]int{}, shown: map[string]bool{},
 		}
 		ch.seqr = newSeqr(n.srv, &ch.mu, chanRef(n.tenant, id), "a channel's", ch.deliverLocked)
+		if rj != nil {
+			ch.room = true
+			ch.seqr.gone = ch.endLocked
+		}
 		n.channels[f] = ch
 	}
 	ch.refs++
@@ -212,10 +228,26 @@ func (n *network) join(ctx context.Context, c *client, name, mark string) (*chan
 
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	if ch.next == 0 {
+	fail := func(err error) (*channel, error) {
+		if len(ch.members) == 0 {
+			ch.stopLocked()
+		}
+		n.release(ch)
+		return nil, err
+	}
+	if ch.room != (rj != nil) {
+		return fail(errRoomGone) // not something a JOIN can ask
+	}
+	started := false
+	start := func() error {
 		if err := ch.startLocked(ctx); err != nil {
-			n.release(ch)
-			return nil, err
+			return err
+		}
+		started = true
+		// Whoever is here through other nodes: the joiner's NAMES says so.
+		ch.shown = n.elsewhere(f)
+		if ch.room {
+			return nil // its topic is its record's, read below
 		}
 		// The topic after the head (see topic.go): a change since is
 		// either in KV already or delivered from the log.
@@ -224,10 +256,40 @@ func (n *network) join(ctx context.Context, c *client, name, mark string) (*chan
 			n.srv.log.Warn("irc: reading a channel's topic", zap.String("err", err.Error()))
 		}
 		ch.topic = t
-		// Whoever is here through other nodes: the joiner's NAMES says so.
-		ch.shown = n.elsewhere(f)
+		return nil
 	}
-	ch.members[c] = struct{}{}
+	if ch.next == 0 {
+		if err := start(); err != nil {
+			n.release(ch)
+			return nil, err
+		}
+	}
+	var since int64
+	if ch.room {
+		doc, found, err := n.room(ctx, f)
+		if err != nil {
+			return fail(err)
+		}
+		if !found || !doc.live() || doc.Gen != rj.gen {
+			return fail(errRoomGone)
+		}
+		if ch.gen != doc.Gen && !started {
+			// What is here is an earlier room of this name's, deleted
+			// while this node missed it: it ends, and this one starts.
+			ch.endLocked()
+			if err := start(); err != nil {
+				return fail(err)
+			}
+		}
+		if ch.gen != doc.Gen || !doc.member(c.account) {
+			return fail(errRoomGone)
+		}
+		if started {
+			ch.private, ch.owner, ch.topic = doc.private(), doc.Owner, doc.topic()
+		}
+		since = doc.Members[c.account].Since
+	}
+	ch.members[c] = since
 	ch.accounts[c.account]++
 	n.joined(c, f)
 	ch.reconcileLocked(c.account)
@@ -253,12 +315,18 @@ func (n *network) elsewhere(folded string) map[string]bool {
 }
 
 // part takes c out of the channel at its own request: it hears its PART,
-// and the others do if its account is no longer present.
+// and the others do if its account is no longer present. A connection
+// already taken out (a kick, delivered from another goroutine) has
+// nothing left to do.
 func (n *network) part(c *client, ch *channel, reason string) {
 	ch.mu.Lock()
+	if _, ok := ch.members[c]; !ok {
+		ch.mu.Unlock()
+		return
+	}
 	c.sendFrom(c.account, "PART", ch.name, reason)
 	ch.removeLocked(c)
-	n.parted(c, ch.folded, reason)
+	n.parted(c, ch.folded, reason, false)
 	for _, m := range ch.reconcileLocked(c.account) {
 		m.sendFrom(c.account, "PART", ch.name, reason)
 	}
@@ -270,16 +338,21 @@ func (n *network) part(c *client, ch *channel, reason string) {
 // its account left: everyone still here, if it is no longer present.
 func (n *network) leave(c *client, ch *channel) []*client {
 	ch.mu.Lock()
-	ch.removeLocked(c)
+	if !ch.removeLocked(c) {
+		ch.mu.Unlock()
+		return nil // taken out already, and released then
+	}
 	left := ch.reconcileLocked(c.account)
 	ch.mu.Unlock()
 	n.release(ch)
 	return left
 }
 
-func (ch *channel) removeLocked(c *client) {
+// removeLocked takes c out of the members, reporting whether it was one.
+// The caller then releases the reference c's join took.
+func (ch *channel) removeLocked(c *client) bool {
 	if _, ok := ch.members[c]; !ok {
-		return
+		return false
 	}
 	delete(ch.members, c)
 	if ch.accounts[c.account]--; ch.accounts[c.account] <= 0 {
@@ -289,6 +362,7 @@ func (ch *channel) removeLocked(c *client) {
 		ch.stopLocked()
 		ch.shown, ch.topic = map[string]bool{}, topicDoc{}
 	}
+	return true
 }
 
 // reconcileLocked brings what the members here know of account into line
@@ -342,11 +416,32 @@ func (ch *channel) nicksLocked() []string {
 	return out
 }
 
-func (ch *channel) isMember(c *client) bool {
+// generation is the channel's log's generation, as delivery here follows
+// it.
+// roomFacts are a room's mode and owner, as delivery here has them; for
+// any other channel, false and "".
+func (ch *channel) roomFacts() (private bool, owner string) {
+	if !ch.room {
+		return false, ""
+	}
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	_, ok := ch.members[c]
-	return ok
+	return ch.private, ch.owner
+}
+
+func (ch *channel) generation() int64 {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	return ch.gen
+}
+
+// since reports whether c is a member here, and the first seq it may
+// read.
+func (ch *channel) since(c *client) (int64, bool) {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	s, ok := ch.members[c]
+	return s, ok
 }
 
 // topicLocked takes a topic change from the log: everyone here hears it,
@@ -362,11 +457,32 @@ func (ch *channel) topicLocked(e notebook.Entry) {
 	}
 }
 
-// deliverLocked sends one logged message to every member here. The
-// connection that sent it hears it only with echo-message.
+// deliverLocked takes one entry from the log, in seq order: a message,
+// sent to every member here who may read it (the connection that sent it
+// hears it only with echo-message), or a topic change. Any other kind is
+// for something this node doesn't know of, and is passed over.
 func (ch *channel) deliverLocked(e notebook.Entry) {
-	if e.Type == typeTopic {
+	switch e.Type {
+	case typePrivmsg, typeNotice:
+	case typeTopic:
 		ch.topicLocked(e)
+		return
+	case typeKick:
+		if ch.room {
+			ch.kickLocked(e)
+		}
+		return
+	case typeMode:
+		if ch.room {
+			ch.modeLocked(e)
+		}
+		return
+	case typeEnd:
+		if ch.room {
+			ch.endLocked()
+		}
+		return
+	default:
 		return
 	}
 	var s said
@@ -374,8 +490,8 @@ func (ch *channel) deliverLocked(e notebook.Entry) {
 		return
 	}
 	id := msgid(ch.chanID, ch.gen, e.Seq)
-	for m := range ch.members {
-		if s.Conn == m.rc.RID && !m.has(capEchoMessage) {
+	for m, since := range ch.members {
+		if e.Seq < since || (s.Conn == m.rc.RID && !m.has(capEchoMessage)) {
 			continue
 		}
 		m.sendSaid(ch.name, e, s, id, "")

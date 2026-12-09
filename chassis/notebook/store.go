@@ -180,7 +180,7 @@ func (s *Store) Append(ctx context.Context, req AppendReq) (AppendResult, error)
 	ttl := s.clampTTL(req.TTL)
 
 	if s.dialect == registry.Postgres {
-		res, ok, err := s.appendFast(ctx, req.Ref, req.Type, data, req.ObjectKey, ttl)
+		res, ok, err := s.appendFast(ctx, req.Ref, req.Type, data, req.ObjectKey, ttl, req.IfGeneration)
 		if err != nil {
 			return AppendResult{}, &StoreError{Op: "append", Err: err}
 		}
@@ -192,10 +192,14 @@ func (s *Store) Append(ctx context.Context, req AppendReq) (AppendResult, error)
 	var res AppendResult
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
-		res, err = s.appendOnce(ctx, req.Ref, req.Type, data, req.ObjectKey, ttl)
+		res, err = s.appendOnce(ctx, req.Ref, req.Type, data, req.ObjectKey, ttl, req.IfGeneration)
 		if err == nil || !s.dialect.IsUniqueViolationGeneric(err) {
 			break
 		}
+	}
+	var gerr *GenerationError
+	if errors.As(err, &gerr) {
+		return AppendResult{}, gerr
 	}
 	if err != nil {
 		return AppendResult{}, &StoreError{Op: "append", Err: err}
@@ -204,7 +208,7 @@ func (s *Store) Append(ctx context.Context, req AppendReq) (AppendResult, error)
 }
 
 // appendOnce is one attempt of Append: the whole thing in one transaction.
-func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.RawMessage, key string, ttl time.Duration) (AppendResult, error) {
+func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.RawMessage, key string, ttl time.Duration, ifGen int64) (AppendResult, error) {
 	now := s.now().UTC()
 	at := FormatAt(now)
 	id := ref.ID()
@@ -220,6 +224,9 @@ func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.R
 	var headTTL sql.NullInt64
 	var gen int64
 	err = tx.QueryRowContext(ctx, lockQ, id).Scan(&headTTL, &gen)
+	if errors.Is(err, sql.ErrNoRows) && ifGen != 0 {
+		return AppendResult{}, &GenerationError{} // deleted: not to be made again
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		// 2. First append: create the head. DO NOTHING absorbs a concurrent
 		// creator without an error (a plain INSERT would abort the Postgres
@@ -242,6 +249,9 @@ func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.R
 	}
 	if err != nil {
 		return AppendResult{}, fmt.Errorf("lock head: %w", err)
+	}
+	if ifGen != 0 && gen != ifGen {
+		return AppendResult{}, &GenerationError{}
 	}
 
 	// 3. object_key check, under the lock. A live original is returned as
@@ -324,7 +334,7 @@ func (s *Store) appendOnce(ctx context.Context, ref Ref, typ string, data json.R
 // autocommit statement cannot), and a deadlock. Any other error is returned
 // as-is, as appendOnce would, and is never retried: after an error of
 // unknown outcome a keyless append run twice would record two entries.
-func (s *Store) appendFast(ctx context.Context, ref Ref, typ string, data json.RawMessage, key string, ttl time.Duration) (AppendResult, bool, error) {
+func (s *Store) appendFast(ctx context.Context, ref Ref, typ string, data json.RawMessage, key string, ttl time.Duration, ifGen int64) (AppendResult, bool, error) {
 	now := s.now().UTC()
 	at := FormatAt(now)
 	id := ref.ID()
@@ -345,6 +355,11 @@ func (s *Store) appendFast(ctx context.Context, ref Ref, typ string, data json.R
 	if key != "" {
 		q.WriteString(` AND NOT EXISTS (SELECT 1 FROM notebook_entries WHERE notebook_id = ? AND object_key = ?)`)
 		args = append(args, id, key)
+	}
+	if ifGen != 0 {
+		// Another generation: the transaction says which error.
+		q.WriteString(` AND generation = ?`)
+		args = append(args, ifGen)
 	}
 	q.WriteString(`
 		RETURNING next_seq - 1 AS seq, generation

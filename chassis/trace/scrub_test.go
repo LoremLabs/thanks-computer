@@ -36,6 +36,23 @@ func assertNoSecrets(t *testing.T, b []byte) {
 	}
 }
 
+// TestScrubRoomWords — a room's topic, and why someone was removed from
+// it, are what people wrote, and go too; the stack's reason (res.reason)
+// stays.
+func TestScrubRoomWords(t *testing.T) {
+	in := []byte(`{"_txc":{"irc":{"cmd":"KICK","channel":"#abc","topic":"TOPICWORDS",` +
+		`"reason":"REASONWORDS","res":{"action":"allow","reason":"stack said"}}}}`)
+	out := string(Scrub(in))
+	for _, s := range []string{"TOPICWORDS", "REASONWORDS"} {
+		if strings.Contains(out, s) {
+			t.Errorf("%q reached the record: %s", s, out)
+		}
+	}
+	if got := gjson.Get(out, "_txc.irc.res.reason").String(); got != "stack said" {
+		t.Errorf("the verdict's reason: %q", got)
+	}
+}
+
 func TestScrub(t *testing.T) {
 	in := []byte(secretEnvelope)
 	out := Scrub(in)

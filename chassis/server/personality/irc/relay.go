@@ -85,22 +85,25 @@ type frame struct {
 	Conv  string   `json:"cv,omitempty"` // the conversation's id
 	Peers []string `json:"p,omitempty"`  // its two accounts
 
-	// mark
+	// mark and invite
 	Acct   string `json:"ac,omitempty"`
 	Target string `json:"tg,omitempty"` // a channel's name, or the other account
+	By     string `json:"by,omitempty"` // invite: who invited Acct to Target
 
 	// conn
 	Ver  int64    `json:"v,omitempty"` // the instance's presence version for this tenant
 	Conn *connDoc `json:"cn,omitempty"`
 	Gone bool     `json:"gone,omitempty"` // the connection ended
 	Why  string   `json:"why,omitempty"`  // a PART or QUIT reason
+	Kick bool     `json:"kk,omitempty"`   // taken out of a room, which its log says
 }
 
 const (
-	frameMsg  = "msg"
-	frameDM   = "dm"
-	frameMark = "mark"
-	frameConn = "conn"
+	frameMsg    = "msg"
+	frameDM     = "dm"
+	frameMark   = "mark"
+	frameInvite = "invite" // an invitation to a private room, for the invitee's connections
+	frameConn   = "conn"
 	// frameSync asks the other nodes to read the sender's snapshot again:
 	// it is back after its lease ran out, and they may have dropped it.
 	frameSync = "sync"

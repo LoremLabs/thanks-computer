@@ -2,6 +2,7 @@ package irc
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -16,13 +17,20 @@ import (
 // it to arrive, or to be read from the log (gapFill).
 //
 // The owner's lock (lk) guards it, and deliver is called with that lock
-// held.
+// held. deliver may stop the sequencer (the last member here removed), and
+// then nothing more is delivered.
+//
+// gone, if set, is for a log that must never be recreated (a private
+// room's, rooms.go): it is called, with the lock held, instead of following
+// the log to a new generation, or when the log is found missing. It is
+// expected to stop the sequencer.
 type seqr struct {
 	srv     *server
 	lk      *sync.Mutex
 	ref     notebook.Ref
 	what    string // whose log, for the server's log: "a channel's"
 	deliver func(e notebook.Entry)
+	gone    func()
 
 	// next is the seq to deliver next. It is 0 while nobody here is
 	// listening: nothing to deliver to, and the head to start from is read
@@ -80,6 +88,10 @@ func (s *seqr) offerLocked(gen int64, e notebook.Entry) {
 		return
 	}
 	if gen != s.gen {
+		if s.gone != nil {
+			s.gone()
+			return
+		}
 		s.newGenerationLocked(gen)
 	}
 	s.acceptLocked(e)
@@ -106,6 +118,9 @@ func (s *seqr) acceptLocked(e notebook.Entry) {
 		return
 	}
 	s.deliver(e)
+	if s.next == 0 {
+		return // stopped by what it delivered
+	}
 	s.next++
 	s.flushLocked()
 }
@@ -118,6 +133,9 @@ func (s *seqr) flushLocked() {
 		}
 		delete(s.pending, s.next)
 		s.deliver(p)
+		if s.next == 0 {
+			return
+		}
 		s.next++
 	}
 	if len(s.pending) == 0 && s.fillTo < s.next && s.fill != nil {
@@ -142,12 +160,19 @@ func (s *seqr) catchUp(ctx context.Context) {
 		return
 	}
 	head, ok, err := s.srv.logs.Stat(ctx, s.ref)
-	if err != nil || !ok {
+	if err != nil || (!ok && s.gone == nil) {
 		return
 	}
 	s.lk.Lock()
 	defer s.lk.Unlock()
-	if s.next == 0 || head.Generation == s.retired {
+	if s.next == 0 {
+		return
+	}
+	if s.gone != nil && (!ok || head.Generation != s.gen) {
+		s.gone()
+		return
+	}
+	if head.Generation == s.retired {
 		return
 	}
 	if head.Generation != s.gen {
@@ -201,6 +226,11 @@ func (s *seqr) gapFill() {
 		return
 	}
 	if err != nil {
+		var stale *notebook.StaleCursorError
+		if s.gone != nil && errors.As(err, &stale) {
+			s.gone() // the log was deleted and made again since
+			return
+		}
 		s.srv.log.Warn("irc: reading "+s.what+" log to fill a gap", zap.String("err", err.Error()))
 		s.armFillLocked()
 		return
@@ -209,6 +239,9 @@ func (s *seqr) gapFill() {
 		if e.Seq >= s.next && e.Seq <= upTo {
 			s.next = e.Seq // a seq the log no longer has is skipped
 			s.deliver(e)
+			if s.next == 0 {
+				return
+			}
 			s.next++
 		}
 	}

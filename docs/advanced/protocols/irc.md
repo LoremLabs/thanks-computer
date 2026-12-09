@@ -91,23 +91,32 @@ under `@irc.res.*`.
 | `@irc.cmd` | Facts | Verdict | Without a verdict |
 |---|---|---|---|
 | `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in) | `action = "allow"`; `reason` is shown on a refusal | refused |
-| `JOIN` | `channel`, `account`, `nick` | `action = "deny"`, `reason` → `474` | joins |
-| `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
+| `JOIN` | `channel`, `room` (whether a [room](#rooms) has the name), `account`, `nick`; of a room, also `private`, `member`, `invited`, `owner` (each true or false), `members` (its members and invitations), and for someone not yet a member `rooms` (how many rooms they are in) | `action = "allow"`; `reason` is shown on a refusal (`474`) | refused (`474`) |
+| `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `room`, `private` (true in a private room), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
 | `PRIVMSG`, `NOTICE` to a nick (a [direct message](#direct-messages)) | `target` (the recipient's account), `direct` (true), `first` (true on the pair's first message), `text`, `action`, `account`, `nick` | `action = "allow"`; `action = "deny"`, `reason` → `FAIL PRIVMSG MESSAGE_REFUSED` | refused: `401 … :Direct messages are off` |
-| `TOPIC` (a change) | `channel`, `topic` (empty to clear it), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
-| `ROOM` (`ROOM INTEREST <kind>`: a client says its user would want a kind of room, such as `private`, before a network has any) | `verb` (`INTEREST`), `kind` (lowercase), `account`, `nick` | `action = "allow"` → `NOTE ROOM INTEREST <kind> :<reason, or Noted>`; anything else → `FAIL ROOM NOT_COUNTED` | `FAIL ROOM NOT_COUNTED` |
+| `TOPIC` (a change) | `channel`, `topic` (empty to clear it), `room`, `private`, `owner` (whether the account owns the room), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
+| `ROOM` with `verb = "CREATE"` (`ROOM CREATE <#name> <public\|private>`) | `channel` (the name), `kind` (`public` or `private`), `owned` (rooms the account owns), `rooms` (rooms it owns or is in), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`FAIL ROOM NOT_ALLOWED`) | refused |
+| `ROOM` with `verb = "DELETE"` | `channel`, `owner`, `member` (whether the account owns or is in the room), `private`, `members`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
+| `ROOM` with `verb = "INTEREST"` (`ROOM INTEREST <kind>`: a client says its user would want a kind of room) | `kind` (lowercase), `account`, `nick` | `action = "allow"` → `NOTE ROOM INTEREST <kind> :<reason, or Noted>`; anything else → `FAIL ROOM NOT_COUNTED` | `FAIL ROOM NOT_COUNTED` |
+| `INVITE` (to a room, by a member) | `channel`, `target` (the invitee's account), `room` (true), `private`, `owner`, `members`, `invited` (already invited), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
+| `KICK` (from a room, by a member) | `channel`, `target`, `reason`, `room` (true), `private`, `owner`, `invited` (the target is only invited: the invitation is withdrawn), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
+| `MODE` (a change to a room, by a member) | `channel`, `mode` (`+i`, `-i`, `+b` or `-b`), `target` (for a ban), `room` (true), `private`, `owner`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
 
-A JOIN of several channels is one run per channel. A failed or timed-out run
-other than a sign-in refuses that one command and keeps the connection: a JOIN
-or PRIVMSG is answered `FAIL <cmd> TEMPORARILY_UNAVAILABLE`, and a NOTICE,
-which by IRC convention gets no reply, is dropped.
+A JOIN of several channels is one run per channel. **A JOIN fails closed**,
+like a sign-in: without `allow` it is refused, so a network has exactly the
+channels its stack lets people into. A failed or timed-out run other than a
+sign-in refuses that one command and keeps the connection: a JOIN or PRIVMSG
+is answered `FAIL <cmd> TEMPORARILY_UNAVAILABLE`, and a NOTICE, which by IRC
+convention gets no reply, is dropped.
 
 ```txcl
-# One channel only.
-WHEN @irc.cmd == "JOIN" && @irc.channel != "#lobby"
+# One channel of the network's own (a refusal with a reason, then the allow).
+WHEN @irc.cmd == "JOIN" && @irc.channel != "#lobby" && @irc.room != true
   EMIT @irc.res.action = "deny",
        @irc.res.reason = "this network has one channel, #lobby"
+WHEN @irc.cmd == "JOIN" && @irc.channel == "#lobby"
+  EMIT @irc.res.action = "allow"
 
 # Direct messages between anyone signed in.
 WHEN @irc.direct == true
@@ -122,12 +131,14 @@ sender's next event.
 - Commands: `CAP` (302), `AUTHENTICATE`, `NICK`, `USER`, `PING`/`PONG`,
   `JOIN`, `PART`, `PRIVMSG`, `NOTICE` (to a channel, or to a nick),
   `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`,
-  `ROOM INTEREST`, `QUIT`, and minimal `MODE`, `WHO`, `WHOIS`, `AWAY` and
-  `LIST` replies.
+  `ROOM`, `INVITE`, `KICK`, `MODE` and `LIST` ([rooms](#rooms)), `QUIT`,
+  and minimal `WHO`, `WHOIS` and `AWAY` replies. `ISUPPORT` says
+  `ROOMS=public,private`, so a client can tell rooms are there before
+  asking.
 - **`ROOM INTEREST <kind>`** is a run and nothing else: no room is made. A
   stack that keeps who asked, as below, can count who would want a kind of
-  room before anyone builds it. `ROOM` is not a standard IRC command; other
-  `ROOM` verbs are refused (`FAIL ROOM INVALID_PARAMS`) without a run.
+  room before anyone builds it. `ROOM` is not a standard IRC command; an
+  unknown verb is refused (`FAIL ROOM INVALID_PARAMS`) without a run.
 
   ```txcl
   # Scope 100: one key per account, so asking twice counts once.
@@ -203,14 +214,99 @@ INVALID_TARGET`.
   the sender, and `CHATHISTORY LATEST <nick>` reads the conversation. Only
   its two accounts can read it.
 - Its text never reaches a trace: `@irc.text` is removed from every trace
-  record, as mail content is, for channel messages too (`--trace-no-scrub`,
-  which `txco dev` turns on, keeps it). Rules still read it.
+  record, as mail content is, for channel messages too, and so are
+  `@irc.topic` and `@irc.reason` (`--trace-no-scrub`, which `txco dev`
+  turns on, keeps them). Rules still read them.
 - `@irc.first` marks a pair's first message, so a stack can limit how many
   new conversations an account starts (`txco://kv/incr` with a TTL) without
   a KV command per message.
 - Which conversations an account has is an index in KV (in the reserved
   `_txc.irc` namespace), written once per pair and read when the account
   connects to a node: never per message. An account may have up to 1,000.
+
+## Rooms
+
+A room is a channel someone made, whose members the chassis keeps. Rooms
+share one namespace with the network's own channels: a room's name is the
+one its owner claimed, first come, first served. A room is **public**, which
+anyone may join and `LIST` shows, or **private**, which only the people
+invited may join. The chassis keeps the rooms, their members, invitations
+and bans in the reserved `_txc.irc` namespace of the tenant's KV, which no
+rule can read or write. The stack decides only who may do what, by runs
+that each need `allow` (see [Events](#events)).
+
+- **Names.** `#` and a letter or digit, then lowercase letters, digits,
+  `-`, `_` and `.`, 40 characters at most (`#book-club`); names are
+  case-insensitive. A name a room has, or one a channel has been spoken in
+  (`#lobby`), can't be claimed. A stack keeps others for itself by refusing
+  `ROOM CREATE` for them.
+- **`ROOM CREATE <#name> <public|private>`** claims a name for a room owned
+  by the account: `ROOM CREATED <name> <mode>`, or `FAIL ROOM NAME_TAKEN`.
+  Its owner is its first member.
+- **`JOIN <room>`**: into a public room, anyone not banned; into a private
+  one, only someone invited (`473 … (+i)` otherwise). A banned account gets
+  `474 … (+b)` and a full room `471 … (+l)`. Once in, the account is a
+  member until it leaves or is removed, and a client rejoins its rooms as it
+  connects.
+- **`INVITE <nick> <room>`**, by a member, with the stack's allow, invites an
+  account: `341`, and the invitee's connections, on every node, get
+  `INVITE <nick> <room>`. Someone not connected sees it in `ROOM LIST`.
+  `JOIN` accepts it, and **`ROOM DECLINE <room>`** drops it.
+- **`ROOM LIST`** lists the account's rooms and invitations, one
+  `ROOM LIST <name> <owner|member|invited> <owner, or who invited> <mode>`
+  each, then `ROOM LISTEND`.
+- **`LIST`** shows the network's channels the client is in, then the public
+  rooms, with how many are in each and its topic. It never shows a private
+  room.
+- **`KICK <room> <nick> [:reason]`**, with the stack's allow, removes a
+  member, on every node: everyone in the room hears one `KICK`. Removed from
+  a private room, an account can't come back unless invited again; from a
+  public one, it can, unless banned. Kicking someone only invited withdraws
+  the invitation (`NOTE KICK INVITATION_WITHDRAWN`). The owner can't be
+  removed, nor anyone by themselves.
+- **`MODE <room> +i`** makes a room private, and **`-i`** public; **`+b
+  <nick>`** bans an account, removing it if it is in the room, and **`-b
+  <nick>`** lifts the ban. Each needs the stack's allow, and everyone in the
+  room hears it as `MODE`. `MODE <room>` says `+int` for a private room and
+  `+nt` for a public one, and `MODE <room> b` lists the bans.
+- **`ROOM LEAVE <room>`** leaves for good (a `PART`, to the others); an
+  owner can't. It is not a run.
+- **`ROOM DELETE <room>`**, with the stack's allow, ends the room: each
+  member is sent `KICK <room> <nick> :This room was deleted`, its history,
+  topic, read markers and records go, and its name is free again.
+- **History starts at joining**, in every room: a member reads what was said
+  from when they joined (`CHATHISTORY LATEST`), not before, so making a
+  private room public doesn't show its past. Removed and back, from the new
+  join.
+- **A private room's name is all anyone else can learn.** To someone who
+  isn't a member, every command about what is in it (`NAMES`, `WHO`,
+  `TOPIC`, `MODE`, `PRIVMSG`, `CHATHISTORY`, `INVITE`, `KICK`, `MARKREAD`,
+  …) answers exactly as it does for a name nobody made, and runs nothing;
+  `JOIN` is refused without a run. That the name is taken shows, at `JOIN`
+  and `ROOM CREATE`, so a name shouldn't say what is secret.
+- **A deleted room's name can be claimed again at once.** A node that missed
+  the deletion can't write into the new room: every write to a room's log
+  names the log's generation, which a deletion ends.
+- **Limits the chassis keeps**, whatever the stack says: 100 members and
+  invitations in a room; 19 rooms an account owns or is in (`CHANLIMIT` is
+  20, and one is the network's channel); 50 pending invitations an account
+  is shown; 1,000 public rooms in `LIST`.
+
+```txcl
+# Anyone may make a room, but not one of the network's names; its owner
+# invites, removes and bans people, sets its topic and its mode; only the
+# operator deletes rooms.
+WHEN @irc.cmd == "ROOM" && @irc.verb == "CREATE" && @irc.owned < 10 && @irc.channel !~ /^#(lobby|help|ops)$/
+  EMIT @irc.res.action = "allow"
+WHEN @irc.cmd == "ROOM" && @irc.verb == "DELETE" && @irc.account == "operator"
+  EMIT @irc.res.action = "allow"
+WHEN @irc.cmd == "JOIN" && @irc.room == true
+  EMIT @irc.res.action = "allow"
+WHEN (@irc.cmd == "INVITE" || @irc.cmd == "KICK" || @irc.cmd == "MODE") && @irc.owner == true
+  EMIT @irc.res.action = "allow"
+WHEN @irc.cmd == "TOPIC" && @irc.room == true && @irc.owner == true
+  EMIT @irc.res.action = "allow"
+```
 
 ## Several nodes
 

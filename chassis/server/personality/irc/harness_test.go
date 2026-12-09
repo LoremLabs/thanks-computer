@@ -54,10 +54,10 @@ func (f *fakeVerifier) Verify(_ context.Context, raw string) (oidc.Claims, error
 // returns the verdict (@irc.res.*), or an error as Emit would.
 type rules func(facts map[string]any) (map[string]any, error)
 
-// allowLogins is the smallest stack: sign-ins for "pause" allowed, and
-// nothing else said.
+// allowLogins is the smallest stack that lets anyone talk: sign-ins for
+// "pause" and JOINs allowed, and nothing else said.
 func allowLogins(facts map[string]any) (map[string]any, error) {
-	if facts["cmd"] == "LOGIN" && facts["aud"] == "pause" {
+	if (facts["cmd"] == "LOGIN" && facts["aud"] == "pause") || facts["cmd"] == "JOIN" {
 		return map[string]any{"action": "allow"}, nil
 	}
 	return nil, nil

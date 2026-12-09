@@ -22,6 +22,9 @@ const (
 	typePrivmsg = "privmsg"
 	typeNotice  = "notice"
 	typeTopic   = "topic" // a topicDoc; not played back as history (yet)
+	typeKick    = "kick"  // a room's kickDoc: someone removed, or leaving
+	typeEnd     = "end"   // a room's endDoc: it was deleted
+	typeMode    = "mode"  // a room's modeDoc: made public or private, or a ban
 )
 
 // chanRef is the notebook of channel id in tenant.

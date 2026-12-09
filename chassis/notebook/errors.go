@@ -62,6 +62,16 @@ func (e *StaleCursorError) Error() string {
 }
 func (e *StaleCursorError) Code() string { return "txco_notebook_stale_cursor" }
 
+// GenerationError is returned by an append that named a generation
+// (AppendReq.IfGeneration) the notebook is no longer at: it was deleted,
+// or deleted and made again. Nothing was written.
+type GenerationError struct{}
+
+func (e *GenerationError) Error() string {
+	return "notebook: not at the generation the append named (it was deleted, or deleted and made again)"
+}
+func (e *GenerationError) Code() string { return "txco_notebook_generation" }
+
 // StoreError wraps a database or driver failure.
 type StoreError struct {
 	Op  string

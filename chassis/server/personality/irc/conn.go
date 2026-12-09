@@ -273,8 +273,12 @@ func (c *client) handle(m ircmsg.Message) error {
 		c.markreadCmd(m)
 	case "ROOM":
 		return c.roomCmd(m)
+	case "INVITE":
+		return c.inviteCmd(m)
+	case "KICK":
+		return c.kickCmd(m)
 	case "MODE":
-		c.modeCmd(m)
+		return c.modeCmd(m)
 	case "WHO":
 		c.whoCmd(m)
 	case "TOPIC":
@@ -288,7 +292,7 @@ func (c *client) handle(m ircmsg.Message) error {
 	case "WHOIS":
 		c.numeric("318", param(m, len(m.Params)-1), "End of /WHOIS list")
 	case "LIST":
-		c.numeric("323", "End of /LIST")
+		c.listCmd()
 	default:
 		c.numeric("421", m.Command, "Unknown command")
 	}
@@ -521,13 +525,16 @@ func (c *client) tryRegister() error {
 	c.numeric("001", "Welcome to the "+network+" IRC network, "+c.account)
 	c.numeric("002", "Your host is "+c.host+", running thanks-computer")
 	c.numeric("003", "This server was created "+c.srv.start.UTC().Format(time.RFC1123))
-	c.numeric("004", c.host, "thanks-computer", "i", "bmnt")
+	c.numeric("004", c.host, "thanks-computer", "i", "bimnt")
 	c.numeric("005",
 		"NETWORK="+network, "CASEMAPPING=ascii", "CHANTYPES=#", "NICKLEN="+strconv.Itoa(nickLen),
 		"CHANNELLEN="+strconv.Itoa(channelLen), "CHANLIMIT=#:"+strconv.Itoa(maxChannels), "TOPICLEN="+strconv.Itoa(topicLen),
-		"PREFIX=(ov)@+", "CHANMODES=b,,,mnt", "TARGMAX=PRIVMSG:1,NOTICE:1,JOIN:"+strconv.Itoa(maxJoinTargets),
+		"PREFIX=(ov)@+", "CHANMODES=b,,,imnt", "TARGMAX=PRIVMSG:1,NOTICE:1,KICK:1,JOIN:"+strconv.Itoa(maxJoinTargets),
 		"CHATHISTORY="+strconv.Itoa(historyMax), "MSGREFTYPES=msgid,timestamp", "UTF8ONLY",
 		"are supported by this server")
+	// ROOMS: rooms people make (ROOM CREATE), public and private, so a
+	// client can tell before asking.
+	c.numeric("005", "KICKLEN="+strconv.Itoa(kickLen), "ROOMS=public,private", "are supported by this server")
 	c.numeric("422", "There is no message of the day")
 	return nil
 }
@@ -540,7 +547,7 @@ func (c *client) joinCmd(m ircmsg.Message) error {
 		return nil
 	}
 	if m.Params[0] == "0" {
-		for _, ch := range c.channels {
+		for _, ch := range c.liveChannels() {
 			c.net.part(c, ch, "Left all channels")
 			delete(c.channels, ch.folded)
 		}
@@ -555,14 +562,32 @@ func (c *client) joinCmd(m ircmsg.Message) error {
 			c.numeric("479", name, "Illegal channel name")
 			continue
 		}
-		if c.channels[fold(name)] != nil {
+		if ch, _ := c.joined(name); ch != nil {
 			continue
 		}
-		if len(c.channels) >= maxChannels {
+		if len(c.liveChannels()) >= maxChannels {
 			c.numeric("405", name, "You have joined too many channels")
 			continue
 		}
-		v, err := c.ask(map[string]any{"cmd": "JOIN", "channel": name, "account": c.account, "nick": c.account})
+		doc, found, err := c.net.room(c.ctx, fold(name))
+		if err != nil {
+			c.log.Warn("irc: reading a room", zap.String("err", err.Error()))
+			c.fail("JOIN", "TEMPORARILY_UNAVAILABLE", name, "Couldn't join just now; try again")
+			continue
+		}
+		if found && doc.live() {
+			if err := c.joinRoom(doc); err != nil {
+				return err
+			}
+			continue
+		}
+		if found {
+			c.numeric("403", name, "No such channel") // a room being deleted
+			continue
+		}
+		// Not a room: one of the network's own channels, if the stack
+		// says so.
+		v, err := c.ask(map[string]any{"cmd": "JOIN", "channel": name, "room": false, "account": c.account, "nick": c.account})
 		if err != nil {
 			if terminal(err) {
 				return err
@@ -570,7 +595,7 @@ func (c *client) joinCmd(m ircmsg.Message) error {
 			c.fail("JOIN", "TEMPORARILY_UNAVAILABLE", name, "Couldn't join just now; try again")
 			continue
 		}
-		if v.action == "deny" {
+		if v.action != "allow" { // like a sign-in, a JOIN fails closed
 			c.numeric("474", name, "Cannot join channel"+v.reasonSuffix())
 			continue
 		}
@@ -583,7 +608,7 @@ func (c *client) joinCmd(m ircmsg.Message) error {
 			}
 			mark = markParam(at)
 		}
-		ch, err := c.net.join(c.ctx, c, name, mark)
+		ch, err := c.net.join(c.ctx, c, name, mark, nil)
 		if err != nil {
 			c.log.Warn("irc: joining a channel", zap.String("err", err.Error()))
 			c.fail("JOIN", "TEMPORARILY_UNAVAILABLE", name, "Couldn't join just now; try again")
@@ -604,7 +629,7 @@ func (c *client) partCmd(m ircmsg.Message) {
 		reason = ""
 	}
 	for _, name := range strings.Split(m.Params[0], ",") {
-		ch := c.channels[fold(name)]
+		ch, _ := c.joined(name)
 		if ch == nil {
 			c.numeric("442", name, "You're not on that channel")
 			continue
@@ -616,7 +641,7 @@ func (c *client) partCmd(m ircmsg.Message) {
 
 func (c *client) namesCmd(m ircmsg.Message) {
 	for _, name := range strings.Split(param(m, 0), ",") {
-		if ch := c.channels[fold(name)]; ch != nil {
+		if ch, _ := c.joined(name); ch != nil {
 			c.names(ch.name, ch.nicks(), "")
 		} else {
 			c.numeric("366", name, "End of /NAMES list")
@@ -647,7 +672,7 @@ func (c *client) names(channel string, nicks []string, mark string) {
 	c.numeric("366", channel, "End of /NAMES list")
 }
 
-func (c *client) modeCmd(m ircmsg.Message) {
+func (c *client) modeCmd(m ircmsg.Message) error {
 	target := param(m, 0)
 	if !strings.HasPrefix(target, "#") {
 		if fold(target) == c.account {
@@ -655,24 +680,31 @@ func (c *client) modeCmd(m ircmsg.Message) {
 		} else {
 			c.numeric("502", "Can't change mode for other users")
 		}
-		return
+		return nil
 	}
-	ch := c.channels[fold(target)]
+	ch, _ := c.joined(target)
 	switch {
 	case ch == nil:
 		c.numeric("442", target, "You're not on that channel")
 	case len(m.Params) == 1:
-		c.numeric("324", ch.name, "+nt")
+		modes := "+nt"
+		if private, _ := ch.roomFacts(); private {
+			modes = "+int"
+		}
+		c.numeric("324", ch.name, modes)
+	case ch.room:
+		return c.roomMode(ch, m)
 	case m.Params[1] == "b" || m.Params[1] == "+b":
 		c.numeric("368", ch.name, "End of channel ban list")
 	default:
 		c.numeric("482", ch.name, "You're not a channel operator")
 	}
+	return nil
 }
 
 func (c *client) whoCmd(m ircmsg.Message) {
 	target := param(m, 0)
-	if ch := c.channels[fold(target)]; ch != nil {
+	if ch, _ := c.joined(target); ch != nil {
 		for _, n := range ch.nicks() {
 			c.numeric("352", ch.name, n, cloak(n), c.host, n, "H", "0 "+n)
 		}
@@ -685,7 +717,7 @@ func (c *client) whoCmd(m ircmsg.Message) {
 // shown to everyone who joins.
 func (c *client) topicCmd(m ircmsg.Message) error {
 	target := param(m, 0)
-	ch := c.channels[fold(target)]
+	ch, _ := c.joined(target)
 	if ch == nil {
 		c.numeric("442", target, "You're not on that channel")
 		return nil
@@ -707,8 +739,10 @@ func (c *client) topicCmd(m ircmsg.Message) error {
 		return nil
 	}
 	text = truncTopic(text)
+	private, owner := ch.roomFacts()
 	v, err := c.ask(map[string]any{
 		"cmd": "TOPIC", "channel": ch.name, "topic": text, "account": c.account, "nick": c.account,
+		"room": ch.room, "private": private, "owner": ch.room && owner == c.account,
 	})
 	if err != nil {
 		if terminal(err) {
@@ -722,6 +756,20 @@ func (c *client) topicCmd(m ircmsg.Message) error {
 		return nil
 	}
 	t := topicDoc{Text: text, Setter: c.account, At: c.srv.now().UTC()}
+	if ch.room {
+		// A room's topic is in its record, changed only at its
+		// generation, so it goes with the room.
+		switch err := c.net.setTopic(c.ctx, ch.folded, ch.generation(), t); {
+		case errors.Is(err, errRoomGone):
+			c.numeric("442", ch.name, "You're not on that channel")
+		case err != nil:
+			c.log.Warn("irc: changing a room's topic", zap.String("err", err.Error()))
+			c.fail("TOPIC", "TEMPORARILY_UNAVAILABLE", ch.name, "Topic not changed; try again")
+		default:
+			c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+		}
+		return nil
+	}
 	if err := c.srv.topics.put(c.ctx, c.net.tenant, ch.chanID, t); err != nil {
 		c.log.Warn("irc: storing a channel's topic", zap.String("err", err.Error()))
 		c.fail("TOPIC", "TEMPORARILY_UNAVAILABLE", ch.name, "Topic not changed; try again")
@@ -778,7 +826,7 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 		refuse("412", "No text to send")
 		return nil
 	}
-	ch := c.channels[fold(target)]
+	ch, _ := c.joined(target)
 	if ch == nil {
 		refuse("404", target, "You're not in that channel")
 		return nil
@@ -792,9 +840,10 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 		return nil
 	}
 	action := strings.HasPrefix(text, "\x01ACTION ")
+	private, _ := ch.roomFacts()
 	v, err := c.ask(map[string]any{
 		"cmd": cmd, "target": ch.name, "text": text, "action": action,
-		"account": c.account, "nick": c.account,
+		"account": c.account, "nick": c.account, "room": ch.room, "private": private,
 	})
 	if err != nil {
 		if terminal(err) {
@@ -809,14 +858,29 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 		refuse("404", ch.name, "Message refused"+v.reasonSuffix())
 		return nil
 	}
+	if _, ok := ch.since(c); !ok {
+		refuse("404", ch.name, "You're not in that channel") // removed while the run ran
+		return nil
+	}
 	typ := typePrivmsg
 	if notice {
 		typ = typeNotice
 	}
 	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.rc.RID})
+	var gen int64 // a room's log is written only at its generation (rooms.go)
+	if ch.room {
+		gen = ch.generation()
+	}
 	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
-		Ref: ch.ref, Type: typ, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL,
+		Ref: ch.ref, Type: typ, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL, IfGeneration: gen,
 	})
+	var gerr *notebook.GenerationError
+	if errors.As(err, &gerr) {
+		// The room was deleted, and this node missed it.
+		c.net.lostRoom(ch.folded, gen)
+		refuse("404", ch.name, "You're not in that channel")
+		return nil
+	}
 	if err != nil {
 		c.log.Warn("irc: appending to a channel's log", zap.String("err", err.Error()))
 		if !notice {
@@ -958,13 +1022,14 @@ func (c *client) historyCmd(m ircmsg.Message) {
 	limit = min(limit, historyMax)
 	var log notebook.Ref
 	var id, name string
+	var since int64 // the first seq the caller may read
 	if strings.HasPrefix(target, "#") {
-		ch := c.channels[fold(target)]
+		ch, from := c.joined(target)
 		if ch == nil {
 			c.fail("CHATHISTORY", "INVALID_TARGET", sub, target, "You're not in that channel")
 			return
 		}
-		log, id, name = ch.ref, ch.chanID, ch.name
+		log, id, name, since = ch.ref, ch.chanID, ch.name, from
 	} else {
 		if !validNick(target) {
 			c.fail("CHATHISTORY", "INVALID_TARGET", sub, target, "No such nick")
@@ -974,13 +1039,13 @@ func (c *client) historyCmd(m ircmsg.Message) {
 		id = convoID(c.account, name)
 		log = dmRef(c.rc.Tenant, id)
 	}
-	var afterSeq int64
+	var afterGen, afterSeq int64
 	var afterTime time.Time
 	switch {
 	case ref == "*":
 	case strings.HasPrefix(ref, "msgid="):
-		if mid, _, seq, ok := parseMsgid(strings.TrimPrefix(ref, "msgid=")); ok && mid == id {
-			afterSeq = seq
+		if mid, gen, seq, ok := parseMsgid(strings.TrimPrefix(ref, "msgid=")); ok && mid == id {
+			afterGen, afterSeq = gen, seq
 		}
 	case strings.HasPrefix(ref, "timestamp="):
 		t, err := time.Parse(time.RFC3339Nano, strings.TrimPrefix(ref, "timestamp="))
@@ -996,9 +1061,10 @@ func (c *client) historyCmd(m ircmsg.Message) {
 	head, ok, err := c.srv.logs.Stat(c.ctx, log)
 	var entries []notebook.Entry
 	if err == nil && ok {
-		var res notebook.ReadResult
-		res, err = c.srv.logs.Read(c.ctx, notebook.ReadReq{Ref: log, Tail: limit})
-		entries = res.Entries
+		if afterGen != head.Generation {
+			afterSeq = 0 // a msgid from before the log was made again
+		}
+		entries, err = c.latest(log, head.Generation, limit, max(since, afterSeq+1), afterTime)
 	}
 	if err != nil {
 		c.log.Warn("irc: reading history", zap.String("err", err.Error()))
@@ -1011,9 +1077,6 @@ func (c *client) historyCmd(m ircmsg.Message) {
 		c.send(nil, c.host, "BATCH", "+"+batch, "chathistory", name)
 	}
 	for _, e := range entries {
-		if e.Seq <= afterSeq || (!afterTime.IsZero() && !e.At.After(afterTime)) || e.Type == typeTopic {
-			continue
-		}
 		var s said
 		if jsonUnmarshal(e.Data, &s) != nil {
 			continue
@@ -1027,6 +1090,41 @@ func (c *client) historyCmd(m ircmsg.Message) {
 	if batch != "" {
 		c.send(nil, c.host, "BATCH", "-"+batch)
 	}
+}
+
+// latest reads up to limit of the newest messages in a log, oldest first:
+// from seq floor on, and after afterTime if set. Other entries (topic
+// changes, kicks) are passed over, and the log read further back to make
+// up the number, a few pages at most.
+func (c *client) latest(log notebook.Ref, gen int64, limit int, floor int64, afterTime time.Time) ([]notebook.Entry, error) {
+	var got []notebook.Entry // newest first
+	var upTo int64
+	for range 4 {
+		req := notebook.ReadReq{Ref: log, Tail: limit - len(got), UpTo: upTo}
+		if floor > 1 {
+			req.After = notebook.Cursor{Generation: gen, Seq: floor - 1}
+		}
+		if !afterTime.IsZero() {
+			req.Since = afterTime.Add(time.Nanosecond) // Since is "at or after"
+		}
+		res, err := c.srv.logs.Read(c.ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		for i := len(res.Entries) - 1; i >= 0; i-- {
+			if e := res.Entries[i]; e.Type == typePrivmsg || e.Type == typeNotice {
+				got = append(got, e)
+			}
+		}
+		if len(res.Entries) < req.Tail || len(got) >= limit {
+			break
+		}
+		if upTo = res.Entries[0].Seq - 1; upTo < max(floor, 1) {
+			break
+		}
+	}
+	slices.Reverse(got)
+	return got, nil
 }
 
 // targetsCmd is CHATHISTORY TARGETS <timestamp> <timestamp> <limit>: the
@@ -1059,7 +1157,7 @@ func (c *client) targetsCmd(m ircmsg.Message) {
 	}
 	var refs []notebook.Ref
 	var names []string
-	for _, ch := range c.channels {
+	for _, ch := range c.liveChannels() {
 		refs, names = append(refs, ch.ref), append(names, ch.name)
 	}
 	c.net.mu.Lock()
@@ -1197,7 +1295,7 @@ func (c *client) leaveAll() {
 	stillOn := c.net.disconnect(c, reason)
 	quiet := c.srv.draining.Load()
 	quitTo := map[*client]bool{}
-	for _, ch := range c.channels {
+	for _, ch := range c.liveChannels() {
 		for _, m := range c.net.leave(c, ch) {
 			if quiet {
 				continue
@@ -1300,6 +1398,39 @@ func (c *client) send(tags map[string]string, source, cmd string, params ...stri
 	c.enqueue(b)
 }
 
+// joined is the channel name, with the first seq this connection may
+// read in it, if the connection is in it. Only the reader goroutine
+// touches c.channels, but a kick, delivered from another goroutine, takes
+// a connection out of the channel's members: what that left behind here
+// is dropped as it is found.
+func (c *client) joined(name string) (*channel, int64) {
+	f := fold(name)
+	ch := c.channels[f]
+	if ch == nil {
+		return nil, 0
+	}
+	since, ok := ch.since(c)
+	if !ok {
+		delete(c.channels, f)
+		return nil, 0
+	}
+	return ch, since
+}
+
+// liveChannels is the channels the connection is in, dropping any a kick
+// took it out of.
+func (c *client) liveChannels() []*channel {
+	out := make([]*channel, 0, len(c.channels))
+	for f, ch := range c.channels {
+		if _, ok := ch.since(c); !ok {
+			delete(c.channels, f)
+			continue
+		}
+		out = append(out, ch)
+	}
+	return out
+}
+
 // trailingText reports whether a command's last parameter is text, sent
 // as a trailing parameter whatever it holds, as servers conventionally do
 // (`PRIVMSG #c :hi`, not `PRIVMSG #c hi`): some clients count on it.
@@ -1307,6 +1438,8 @@ func trailingText(cmd string, n int) bool {
 	switch cmd {
 	case "PRIVMSG", "NOTICE", "PART", "TOPIC":
 		return n >= 2
+	case "KICK":
+		return n >= 3
 	case "QUIT", "ERROR":
 		return n >= 1
 	}

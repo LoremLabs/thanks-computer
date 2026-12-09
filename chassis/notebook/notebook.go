@@ -109,12 +109,19 @@ func DefaultLimits() Limits {
 
 // AppendReq is one append. TTL > 0 overrides the head's ttl_secs for this
 // entry only; 0 inherits it.
+//
+// IfGeneration, when not 0, appends only to the notebook as it is at that
+// generation: a notebook since deleted, or deleted and made again, is left
+// as it is (a missing one isn't created) and Append returns a
+// *GenerationError. It is how a writer that holds on to a notebook can't
+// write into its successor of the same name.
 type AppendReq struct {
-	Ref       Ref
-	Type      string
-	Data      json.RawMessage
-	ObjectKey string
-	TTL       time.Duration
+	Ref          Ref
+	Type         string
+	Data         json.RawMessage
+	ObjectKey    string
+	TTL          time.Duration
+	IfGeneration int64
 }
 
 // AppendResult reports the entry's position. Existed means the object_key

@@ -123,7 +123,7 @@ func TestTopicLastWriterWins(t *testing.T) {
 		t.Fatal("a tie must settle the same way everywhere, and a topic is not newer than itself")
 	}
 
-	ch := &channel{name: "#lobby", members: map[*client]struct{}{}}
+	ch := &channel{name: "#lobby", members: map[*client]int64{}}
 	entry := func(seq int64, d topicDoc) notebook.Entry {
 		b, _ := json.Marshal(d)
 		return notebook.Entry{Seq: seq, Type: typeTopic, Data: b}

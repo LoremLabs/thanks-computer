@@ -82,7 +82,7 @@ func (s *server) advanceMark(ctx context.Context, tenant, account, id string, at
 // written for anything else.
 func (c *client) markTarget(target string, set bool) (id, name string, ok bool, err error) {
 	if strings.HasPrefix(target, "#") {
-		ch := c.channels[fold(target)]
+		ch, _ := c.joined(target)
 		if ch == nil {
 			return "", "", false, nil
 		}
@@ -176,5 +176,25 @@ func (n *network) publishMark(account, target string, at time.Time) {
 		return
 	}
 	b, _ := json.Marshal(frame{Kind: frameMark, Inst: cl.inst, Acct: account, Target: target, At: at})
+	cl.relay.Publish(n.tenant, b)
+}
+
+// invited tells an account's connections here that by invited it to a
+// room.
+func (n *network) invited(by, account, room string) {
+	for _, m := range n.clientsOf(account) {
+		m.sendFrom(by, "INVITE", account, room)
+	}
+}
+
+// publishInvite tells the other nodes of an invitation, for the
+// invitee's connections there. If the frame is lost, the invitation is
+// still in ROOM LIST.
+func (n *network) publishInvite(by, account, room string) {
+	cl := n.srv.cl
+	if cl == nil {
+		return
+	}
+	b, _ := json.Marshal(frame{Kind: frameInvite, Inst: cl.inst, Acct: account, Target: room, By: by})
 	cl.relay.Publish(n.tenant, b)
 }

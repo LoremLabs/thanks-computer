@@ -282,7 +282,7 @@ func TestRoomInterest(t *testing.T) {
 	c.send("ROOM", "ROOM CREATE #mine", "ROOM :two words", "ROOM INTEREST", "ROOM INTEREST not-a-kind")
 	c.expect("FAIL ROOM NEED_MORE_PARAMS")
 	c.expect("FAIL ROOM INVALID_PARAMS CREATE")
-	c.expect("FAIL ROOM INVALID_PARAMS * :There are no rooms")
+	c.expect("FAIL ROOM INVALID_PARAMS * :Unknown ROOM command")
 	c.expect("FAIL ROOM INVALID_PARAMS INTEREST")
 	c.expect("FAIL ROOM INVALID_PARAMS INTEREST")
 	if n := len(h.eventsWith("ROOM")); n != before {

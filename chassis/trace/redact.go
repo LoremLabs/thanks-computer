@@ -43,11 +43,13 @@ var (
 	}
 	headerRoots = []string{"_txc.web.req.headers", "_txc.web.res.headers", "_txc.llm.headers"}
 	// builtinHints are the same rule for what sits at a fixed path: what
-	// people write to each other (mail, and what is said on IRC, which may be
-	// a direct message) as well as credentials.
+	// people write to each other (mail; and on IRC what is said, which may be
+	// a direct message, and a topic and a reason for removing someone, which
+	// may be a private room's) as well as credentials.
 	builtinHints = Hints{
 		Redact: []string{"_txc.web.req.cookies"},
-		Omit:   []string{"_txc.lmtp.msg.raw", "_txc.lmtp.msg.attachments", "_txc.lmtp.msg.html", "_txc.irc.text"},
+		Omit: []string{"_txc.lmtp.msg.raw", "_txc.lmtp.msg.attachments", "_txc.lmtp.msg.html",
+			"_txc.irc.text", "_txc.irc.topic", "_txc.irc.reason"},
 	}
 )
 

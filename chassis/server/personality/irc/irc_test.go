@@ -189,6 +189,27 @@ func TestNickBinding(t *testing.T) {
 	}
 }
 
+// TestJoinFailsClosed — like a sign-in, a JOIN needs the stack's allow: a
+// stack that says nothing about channels has none.
+func TestJoinFailsClosed(t *testing.T) {
+	h := newHarness(t, nil)
+	h.setRules(func(f map[string]any) (map[string]any, error) {
+		if f["cmd"] == "JOIN" {
+			return nil, nil
+		}
+		return allowLogins(f)
+	})
+	alice := h.dial("alice")
+	alice.signIn("alice", h.token("a", "pause"))
+	alice.send("JOIN #lobby")
+	alice.expect("474 alice #lobby :Cannot join channel", "JOIN #lobby")
+	if n := len(h.eventsWith("JOIN")); n != 1 {
+		t.Errorf("%d JOIN runs", n)
+	}
+	alice.send("PRIVMSG #lobby :hi")
+	alice.expect("404 alice #lobby")
+}
+
 // TestJoinAndMessagePolicy — the stack refuses a channel, and a message.
 // A refused message is in nobody's channel and nobody's history.
 func TestJoinAndMessagePolicy(t *testing.T) {

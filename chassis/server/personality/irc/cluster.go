@@ -110,6 +110,7 @@ type show struct {
 	chans   []string // the folded channels it changed in
 	why     string
 	gone    bool // a connection ended (a QUIT, if it was the account's last)
+	kick    bool // taken out of a room: its log says so, not a PART
 }
 
 func newInstanceID() string {
@@ -377,6 +378,10 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 		if fr.Acct != "" && fr.Target != "" {
 			n.marked(fr.Acct, fr.Target, fr.At)
 		}
+	case frameInvite:
+		if fr.Acct != "" && fr.Target != "" && fr.By != "" {
+			n.invited(fr.By, fr.Acct, fr.Target)
+		}
 	case frameConn:
 		if fr.Conn != nil {
 			n.relayedConn(fr)
@@ -436,7 +441,7 @@ func (s *server) activeNetworks() []*network {
 // changedLocked records a change to one of this node's connections: the
 // next presence version, a frame for the other nodes, and the snapshot to
 // rewrite. Under n.mu.
-func (n *network) changedLocked(d *connDoc, gone bool, why string) {
+func (n *network) changedLocked(d *connDoc, gone bool, why string, kick bool) {
 	cl := n.srv.cl
 	if cl == nil || cl.draining.Load() {
 		return
@@ -446,7 +451,7 @@ func (n *network) changedLocked(d *connDoc, gone bool, why string) {
 	if gone {
 		cp.Channels = nil
 	}
-	b, _ := json.Marshal(frame{Kind: frameConn, Inst: cl.inst, Ver: n.ver, Conn: &cp, Gone: gone, Why: why})
+	b, _ := json.Marshal(frame{Kind: frameConn, Inst: cl.inst, Ver: n.ver, Conn: &cp, Gone: gone, Why: why, Kick: kick})
 	cl.relay.Publish(n.tenant, b)
 	n.dirtyLocked()
 }
@@ -644,7 +649,7 @@ func (n *network) applyLocked(p *peer, fr frame) []show {
 		return append(shows, s)
 	}
 	s := n.setConnLocked(p, id, &connDoc{ID: id, Account: fr.Conn.Account, Channels: slices.Clone(fr.Conn.Channels)})
-	s.why = fr.Why
+	s.why, s.kick = fr.Why, fr.Kick
 	return append(shows, s)
 }
 
@@ -901,11 +906,18 @@ func (n *network) show(shows []show) {
 			if ch == nil {
 				continue
 			}
+			if s.kick {
+				// The room's log tells them, in order (kickLocked); this
+				// frame may come before it, and must not take the account
+				// out of what the members here know first.
+				continue
+			}
 			ch.mu.Lock()
 			for _, m := range ch.reconcileLocked(s.account) {
-				if quit {
+				switch {
+				case quit:
 					quitTo[m] = true
-				} else {
+				default:
 					m.sendFrom(s.account, "PART", ch.name, why)
 				}
 			}

@@ -1,0 +1,4 @@
+# chat/_irc scope 100 — anyone signed in may join #lobby. A JOIN fails
+# closed: without this allow, nobody could.
+WHEN @irc.cmd == "JOIN" && @irc.channel == "#lobby"
+  EMIT @irc.res.action = "allow"
