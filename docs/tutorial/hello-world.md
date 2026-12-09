@@ -39,6 +39,11 @@ Your browser opens to sign in. The first time, you pick a **tenant** slug — yo
 handle in the cloud — and the service provisions it and enrolls a signing key on this
 machine. From now on, `txco` commands target *your* cloud tenant.
 
+No browser on this machine (a server, a container, an SSH session)? `txco login` notices,
+and shows a short code and an address instead. Open the address in a browser on any
+device — your laptop, your phone — check the code, and sign in there; the terminal carries
+on by itself. `txco login --device` asks for that way of signing in anywhere.
+
 ## 3. Pull a published package
 
 A **[package](../packages.md)** is a shareable stack: a tree of rules, versioned and

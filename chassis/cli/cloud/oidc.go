@@ -24,9 +24,13 @@ type oidcConfig struct {
 	Issuer                string `json:"issuer"`
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
-	UserinfoEndpoint      string `json:"userinfo_endpoint"`
-	RevocationEndpoint    string `json:"revocation_endpoint"`
-	JwksURI               string `json:"jwks_uri"`
+	// DeviceAuthorizationEndpoint is where a device sign-in (RFC 8628) starts —
+	// `txco login` on a machine with no browser. Empty when the cloud doesn't
+	// offer one; it is never synthesized, so only discovery turns it on.
+	DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
+	UserinfoEndpoint            string `json:"userinfo_endpoint"`
+	RevocationEndpoint          string `json:"revocation_endpoint"`
+	JwksURI                     string `json:"jwks_uri"`
 	// EnrollEndpoint is a thanks-computer extension to the discovery doc: the
 	// FULL chassis admin enroll URL (POST /auth/oauth/enroll). Lets the cloud
 	// point onboarding at its hosted chassis without a CLI release. Empty when
@@ -156,6 +160,13 @@ func exchangeCode(ctx context.Context, hc *http.Client, cfg *oidcConfig, code, v
 	form.Set("code_verifier", verifier)
 	form.Set("redirect_uri", redirectURI)
 
+	return postToken(ctx, hc, cfg, form)
+}
+
+// postToken POSTs a grant to the cloud's token endpoint and decodes the
+// tokens. An OAuth error body comes back as *oauthError, so a caller can tell
+// "not yet" from "no" (the device flow polls on authorization_pending).
+func postToken(ctx context.Context, hc *http.Client, cfg *oidcConfig, form url.Values) (*tokenResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
@@ -169,20 +180,7 @@ func exchangeCode(ctx context.Context, hc *http.Client, cfg *oidcConfig, code, v
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		var oe oauthError
-		if json.Unmarshal(body, &oe) == nil && oe.Code != "" {
-			return nil, &oe
-		}
-		// Not an OAuth error body — most likely an edge/infra block (CDN or
-		// firewall). Surface a snippet so the source is identifiable.
-		snippet := strings.Join(strings.Fields(string(body)), " ")
-		if len(snippet) > 300 {
-			snippet = snippet[:300] + "…"
-		}
-		if snippet != "" {
-			return nil, fmt.Errorf("token endpoint returned %s: %s", resp.Status, snippet)
-		}
-		return nil, fmt.Errorf("token endpoint returned %s", resp.Status)
+		return nil, endpointError("token endpoint", resp.Status, body)
 	}
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
@@ -192,6 +190,25 @@ func exchangeCode(ctx context.Context, hc *http.Client, cfg *oidcConfig, code, v
 		return nil, fmt.Errorf("token response missing access_token")
 	}
 	return &tr, nil
+}
+
+// endpointError turns a non-2xx answer from one of the cloud's OAuth endpoints
+// into an error: the OAuth error it carries, or failing that a snippet of the
+// body — most likely an edge/infra block (CDN or firewall) — so the source is
+// identifiable.
+func endpointError(what, status string, body []byte) error {
+	var oe oauthError
+	if json.Unmarshal(body, &oe) == nil && oe.Code != "" {
+		return &oe
+	}
+	snippet := strings.Join(strings.Fields(string(body)), " ")
+	if len(snippet) > 300 {
+		snippet = snippet[:300] + "…"
+	}
+	if snippet != "" {
+		return fmt.Errorf("%s returned %s: %s", what, status, snippet)
+	}
+	return fmt.Errorf("%s returned %s", what, status)
 }
 
 // verifyIDToken fetches the cloud-advertised JWKS and verifies the id_token's

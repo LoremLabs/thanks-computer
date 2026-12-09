@@ -2,9 +2,11 @@ package cloud
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -13,22 +15,24 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/cli/update"
 )
 
-// runLogin performs the OAuth Authorization Code + PKCE handshake through the
-// hosted cloud front door, stores the resulting tokens, and prints the
-// signed-in identity. The CLI talks ONLY to <cloud>: it opens <cloud>/auth
-// (which adds the identity-provider specifics — client_id, scope, the
-// upstream IdP — and redirects there) and exchanges the code at <cloud>/token.
-// Login-only: it does not enroll an ed25519 key or create a stack (deliberate
-// fast-follows).
+// runLogin signs in through the hosted cloud front door, stores the resulting
+// tokens, and prints the signed-in identity. With a browser on this machine it
+// is the OAuth Authorization Code + PKCE handshake: the CLI opens <cloud>/auth
+// (which adds the identity-provider specifics — client_id, scope, the upstream
+// IdP — and redirects there) and exchanges the code at <cloud>/token. With no
+// browser here (a server, an SSH session) it is the device flow instead: a
+// code to enter in a browser anywhere (device.go). Either way the CLI talks
+// ONLY to <cloud>. Chassis enrollment follows unless --no-enroll.
 func runLogin(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	profileFlag := fs.String("profile", "", "cloud profile name (defaults to TXCO_PROFILE, else \"cloud\"; not the active chassis profile)")
 	cloudFlag := fs.String("cloud", "", "cloud base URL (default "+defaultCloudURL+")")
 	dev := fs.Bool("dev", false, "use the local dev cloud ("+devCloudURL+")")
-	noOpen := fs.Bool("no-open", false, "print the sign-in URL instead of opening a browser")
+	noOpen := fs.Bool("no-open", false, "print the sign-in URL instead of opening a browser (for a browser on this machine)")
+	device := fs.Bool("device", false, "sign in with a code entered in a browser on any device (automatic when no browser can open here)")
 	insecure := fs.Bool("insecure", false, "skip TLS verification (local dev cloud only)")
-	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for the browser callback")
+	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for the sign-in to finish")
 	// Chassis enrollment (runs automatically after sign-in unless --no-enroll).
 	noEnroll := fs.Bool("no-enroll", false, "sign in only; skip creating/enrolling the hosted chassis tenant")
 	chassisFlag := fs.String("chassis", "", "chassis admin BASE URL for enrollment (overrides discovery)")
@@ -47,6 +51,11 @@ Sign in to the thanks-computer cloud. Opens your browser to the cloud
 sign-in page (which brokers the upstream identity provider — GitHub,
 Twitter, email...), captures the redirect on a loopback port, and stores
 the resulting tokens under `+auth.HomePathPretty()+`/cloud/<profile>.json.
+
+No browser on this machine (a server, a container, an SSH session)? Then
+it prints a short code and an address instead: open the address in a
+browser on any device, enter the code, and sign in there. --device asks
+for that way of signing in wherever you are.
 
 This is your cloud *account* identity — separate from `+"`txco auth`"+`,
 which manages chassis signing keys.
@@ -87,58 +96,38 @@ Flags:
 	// discovery doc this falls back to <cloud>/auth and <cloud>/token.
 	cfg, _ := discover(ctx, hc, cloudBase)
 
-	state, err := genState()
-	if err != nil {
-		auth.PrintCLIErrorf(stderr, "login: %v", err)
-		return 1
-	}
-	verifier, challenge, err := genPKCE()
-	if err != nil {
-		auth.PrintCLIErrorf(stderr, "login: %v", err)
-		return 1
-	}
-
-	ls, err := startLoopbackServer()
-	if err != nil {
-		auth.PrintCLIErrorf(stderr, "login: %v", err)
-		return 1
-	}
-	defer ls.Close()
-
-	redirectURI := ls.RedirectURI()
-	authURL := buildAuthorizeURL(cfg, redirectURI, state, challenge)
-
-	switch {
-	case *noOpen:
-		fmt.Fprintf(stdout, "Open this URL in your browser to sign in:\n\n  %s\n\n", authURL)
-	case openBrowser(authURL) != nil:
-		fmt.Fprintf(stdout, "Couldn't open a browser automatically. Open this URL to sign in:\n\n  %s\n\n", authURL)
-	default:
-		fmt.Fprintf(stdout, "Opening your browser to sign in...\nIf it doesn't open, visit:\n\n  %s\n\n", authURL)
+	// Which way to sign in. --device asks for the code; --no-open asks for the
+	// loopback URL to be printed (the browser is here, just not ours to open);
+	// otherwise the code is for when a browser here can't open or can't be
+	// seen. A cloud that doesn't advertise the device flow gets the loopback.
+	useDevice := *device || (!*noOpen && noLocalBrowser())
+	if useDevice && cfg.DeviceAuthorizationEndpoint == "" {
+		if *device {
+			auth.PrintCLIErrorf(stderr, "login: %v (%s)", errNoDeviceFlow, cloudBase)
+			return 1
+		}
+		useDevice = false
 	}
 
-	res, err := ls.Wait(ctx)
+	var tr *tokenResponse
+	var obtainedAt time.Time
+	var err error
+	if !useDevice {
+		canFallBack := cfg.DeviceAuthorizationEndpoint != "" && !*noOpen
+		tr, obtainedAt, err = loopbackSignIn(ctx, hc, cfg, *noOpen, canFallBack, stdout)
+		if errors.Is(err, errBrowserDidNotOpen) {
+			useDevice, err = true, nil
+		}
+	}
+	if useDevice {
+		tr, obtainedAt, err = deviceSignIn(ctx, hc, cfg, stdout)
+	}
 	if err != nil {
-		auth.PrintCLIErrorf(stderr, "login: timed out after %s waiting for the browser callback", *timeout)
-		return 1
-	}
-	if res.Err != nil {
-		auth.PrintCLIErrorf(stderr, "login: sign-in failed (%s)", res.Err.Error())
-		return 1
-	}
-	if stateMismatch(res.State, state) {
-		auth.PrintCLIError(stderr, "login: state mismatch — possible CSRF; aborting")
-		return 1
-	}
-	if res.Code == "" {
-		auth.PrintCLIError(stderr, "login: no authorization code returned")
-		return 1
-	}
-
-	obtainedAt := time.Now()
-	tr, err := exchangeCode(ctx, hc, cfg, res.Code, verifier, redirectURI)
-	if err != nil {
-		auth.PrintCLIErrorf(stderr, "login: token exchange failed: %v", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			auth.PrintCLIErrorf(stderr, "login: timed out after %s waiting for the sign-in to finish", *timeout)
+		} else {
+			auth.PrintCLIErrorf(stderr, "login: %v", err)
+		}
 		return 1
 	}
 
@@ -247,6 +236,68 @@ Flags:
 		auth.PrintCLIError(stderr, enrollDegradeMessage(err, endpoint))
 	}
 	return 0
+}
+
+// errBrowserDidNotOpen is loopbackSignIn's way of saying "no browser here":
+// the caller signs in with a device code instead.
+var errBrowserDidNotOpen = errors.New("couldn't open a browser")
+
+// loopbackSignIn is the browser-on-this-machine sign-in: Authorization Code +
+// PKCE, with the redirect captured on a 127.0.0.1 port. It opens the browser
+// unless noOpen, and returns the tokens and when they were obtained. When the
+// browser won't open and canFallBack is set it returns errBrowserDidNotOpen
+// without waiting; otherwise it prints the URL and waits, as for noOpen.
+func loopbackSignIn(ctx context.Context, hc *http.Client, cfg *oidcConfig, noOpen, canFallBack bool, stdout io.Writer) (*tokenResponse, time.Time, error) {
+	state, err := genState()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	verifier, challenge, err := genPKCE()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	ls, err := startLoopbackServer()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	defer ls.Close()
+
+	redirectURI := ls.RedirectURI()
+	authURL := buildAuthorizeURL(cfg, redirectURI, state, challenge)
+
+	switch {
+	case noOpen:
+		fmt.Fprintf(stdout, "Open this URL in your browser to sign in:\n\n  %s\n\n", authURL)
+	case openBrowser(authURL) != nil:
+		if canFallBack {
+			return nil, time.Time{}, errBrowserDidNotOpen
+		}
+		fmt.Fprintf(stdout, "Couldn't open a browser automatically. Open this URL to sign in:\n\n  %s\n\n", authURL)
+	default:
+		fmt.Fprintf(stdout, "Opening your browser to sign in...\nIf it doesn't open, visit:\n\n  %s\n\n", authURL)
+	}
+
+	res, err := ls.Wait(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if res.Err != nil {
+		return nil, time.Time{}, fmt.Errorf("sign-in failed (%s)", res.Err.Error())
+	}
+	if stateMismatch(res.State, state) {
+		return nil, time.Time{}, errors.New("state mismatch — possible CSRF; aborting")
+	}
+	if res.Code == "" {
+		return nil, time.Time{}, errors.New("no authorization code returned")
+	}
+
+	obtainedAt := time.Now()
+	tr, err := exchangeCode(ctx, hc, cfg, res.Code, verifier, redirectURI)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("token exchange failed: %w", err)
+	}
+	return tr, obtainedAt, nil
 }
 
 // warnClientOutdated fetches the bound chassis's client-version policy and

@@ -9,10 +9,11 @@
 // cloud, treating it as a generic OAuth front door: `txco login` opens the
 // browser to the cloud's authorize endpoint, captures the redirect on a
 // loopback listener, exchanges the code at the cloud's token endpoint, and
-// stores the tokens under $TXCO_HOME/cloud/<profile>.json (0600). The cloud
-// brokers whatever upstream identity provider it uses; the CLI neither
-// knows nor hardcodes it. Login-only for now: key enrollment and
-// hosted-stack creation are deliberate fast-follows.
+// stores the tokens under $TXCO_HOME/cloud/<profile>.json (0600). Where no
+// browser can open (a server, an SSH session) it signs in with the device
+// flow instead: a short code entered in a browser on any device (device.go).
+// The cloud brokers whatever upstream identity provider it uses; the CLI
+// neither knows nor hardcodes it.
 //
 // Reached two ways, both arriving here with the verb in args[0]:
 //   - top-level `txco login` / `txco logout` (dispatched from cli.go)
@@ -174,6 +175,9 @@ Cloud login authenticates your *user account* against the hosted
 thanks-computer control plane (sign in with GitHub, Twitter, email…).
 This is separate from `+"`txco auth`"+`, which manages the ed25519 signing
 keys that grant administrative authority over a chassis.
+
+On a machine with no browser, `+"`txco login`"+` shows a short code to enter
+in a browser on any device instead (`+"`txco login --device`"+` asks for that).
 
 Tokens are stored under `+auth.HomePathPretty()+`/cloud/<profile>.json (0600).
 
