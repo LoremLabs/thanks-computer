@@ -253,3 +253,39 @@ func TestTwoNodesDirectMessages(t *testing.T) {
 	h.hub.missed(b)
 	bob.expect(":dave!dave@user/dave PRIVMSG bob :while you were out")
 }
+
+// TestRoomInterest — ROOM INTEREST runs the stack, and is noted only on
+// its allow, with its reason; anything else about rooms is refused
+// without a run.
+func TestRoomInterest(t *testing.T) {
+	h := newHarness(t, nil)
+	c := h.dial("alice")
+	c.signIn("alice", h.token("a", "pause"))
+
+	c.send("ROOM INTEREST private")
+	c.expect("FAIL ROOM NOT_COUNTED INTEREST private :This network isn't asking about that")
+	runs := h.eventsWith("ROOM")
+	if len(runs) != 1 || runs[0]["verb"] != "INTEREST" || runs[0]["kind"] != "private" || runs[0]["account"] != "alice" {
+		t.Fatalf("the run's facts: %v", runs)
+	}
+
+	h.setRules(func(facts map[string]any) (map[string]any, error) {
+		if facts["cmd"] == "ROOM" {
+			return map[string]any{"action": "allow", "reason": "thanks, we'll say when"}, nil
+		}
+		return allowLogins(facts)
+	})
+	c.send("ROOM INTEREST Private")
+	c.expect("NOTE ROOM INTEREST private :thanks, we'll say when")
+
+	before := len(h.eventsWith("ROOM"))
+	c.send("ROOM", "ROOM CREATE #mine", "ROOM :two words", "ROOM INTEREST", "ROOM INTEREST not-a-kind")
+	c.expect("FAIL ROOM NEED_MORE_PARAMS")
+	c.expect("FAIL ROOM INVALID_PARAMS CREATE")
+	c.expect("FAIL ROOM INVALID_PARAMS * :There are no rooms")
+	c.expect("FAIL ROOM INVALID_PARAMS INTEREST")
+	c.expect("FAIL ROOM INVALID_PARAMS INTEREST")
+	if n := len(h.eventsWith("ROOM")); n != before {
+		t.Errorf("%d runs for refused ROOMs", n-before)
+	}
+}

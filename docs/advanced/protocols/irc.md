@@ -95,6 +95,7 @@ under `@irc.res.*`.
 | `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
 | `PRIVMSG`, `NOTICE` to a nick (a [direct message](#direct-messages)) | `target` (the recipient's account), `direct` (true), `first` (true on the pair's first message), `text`, `action`, `account`, `nick` | `action = "allow"`; `action = "deny"`, `reason` → `FAIL PRIVMSG MESSAGE_REFUSED` | refused: `401 … :Direct messages are off` |
 | `TOPIC` (a change) | `channel`, `topic` (empty to clear it), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
+| `ROOM` (`ROOM INTEREST <kind>`: a client says its user would want a kind of room, such as `private`, before a network has any) | `verb` (`INTEREST`), `kind` (lowercase), `account`, `nick` | `action = "allow"` → `NOTE ROOM INTEREST <kind> :<reason, or Noted>`; anything else → `FAIL ROOM NOT_COUNTED` | `FAIL ROOM NOT_COUNTED` |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
 
 A JOIN of several channels is one run per channel. A failed or timed-out run
@@ -120,8 +121,24 @@ sender's next event.
 
 - Commands: `CAP` (302), `AUTHENTICATE`, `NICK`, `USER`, `PING`/`PONG`,
   `JOIN`, `PART`, `PRIVMSG`, `NOTICE` (to a channel, or to a nick),
-  `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`, `QUIT`,
-  and minimal `MODE`, `WHO`, `WHOIS`, `AWAY` and `LIST` replies.
+  `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`,
+  `ROOM INTEREST`, `QUIT`, and minimal `MODE`, `WHO`, `WHOIS`, `AWAY` and
+  `LIST` replies.
+- **`ROOM INTEREST <kind>`** is a run and nothing else: no room is made. A
+  stack that keeps who asked, as below, can count who would want a kind of
+  room before anyone builds it. `ROOM` is not a standard IRC command; other
+  `ROOM` verbs are refused (`FAIL ROOM INVALID_PARAMS`) without a run.
+
+  ```txcl
+  # Scope 100: one key per account, so asking twice counts once.
+  WHEN @irc.cmd == "ROOM" && @irc.kind == "private"
+    EXEC "txco://kv/cas"
+    WITH key = &concat("interest.private.", @irc.account), value = true, into = "._interest"
+
+  # Scope 200: say so, once it is kept.
+  WHEN @irc.cmd == "ROOM" && exists ._interest
+    EMIT @irc.res.action = "allow", @irc.res.reason = "Noted, thanks."
+  ```
 - **Topics.** Anyone in a channel can read its topic, and a client is sent it
   on joining. Changing it needs the stack's `allow`, as on a `+t` channel: a
   topic is shown to everyone who joins. A change is announced to the channel

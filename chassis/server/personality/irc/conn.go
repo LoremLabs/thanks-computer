@@ -271,6 +271,8 @@ func (c *client) handle(m ircmsg.Message) error {
 		c.historyCmd(m)
 	case "MARKREAD":
 		c.markreadCmd(m)
+	case "ROOM":
+		return c.roomCmd(m)
 	case "MODE":
 		c.modeCmd(m)
 	case "WHO":
