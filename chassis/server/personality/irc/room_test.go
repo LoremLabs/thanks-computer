@@ -3,14 +3,16 @@ package irc
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // roomRules is a stack for rooms: anyone may make one; its owner may
-// invite, remove and ban people, switch its mode and set its topic; only
-// the operator (oper) deletes rooms.
+// invite, remove and ban people, make links, switch its mode and set its
+// topic; only the operator (oper) deletes rooms.
 func roomRules(facts map[string]any) (map[string]any, error) {
 	allow := map[string]any{"action": "allow"}
 	switch facts["cmd"] {
@@ -23,6 +25,11 @@ func roomRules(facts map[string]any) (map[string]any, error) {
 				return allow, nil
 			}
 			return map[string]any{"action": "deny", "reason": "operators only"}, nil
+		case "LINK":
+			if facts["owner"] == true {
+				return allow, nil
+			}
+			return map[string]any{"action": "deny", "reason": "only its owner can"}, nil
 		}
 	case "INVITE", "KICK", "MODE":
 		if facts["owner"] == true {
@@ -618,4 +625,138 @@ func TestLastMemberKickedThenRejoin(t *testing.T) {
 	alice.send("PRIVMSG " + room + " :second")
 	bob.expect(":second", "first")
 	bob.quiet()
+}
+
+// linkOf has c make an invitation link to room, open for 7 days from
+// now, and returns its token.
+func (c *testClient) linkOf(room string, now func() time.Time) string {
+	c.t.Helper()
+	c.send("ROOM LINK " + room)
+	f := strings.Fields(c.expect(" ROOM LINK " + room + " "))
+	if len(f) != 6 || !linkToken.MatchString(f[4]) {
+		c.t.Fatalf("a link: %q", f)
+	}
+	exp, err := strconv.ParseInt(f[5], 10, 64)
+	if left := time.Unix(exp, 0).Sub(now()); err != nil || left < linkTTL-time.Minute || left > linkTTL {
+		c.t.Fatalf("a link's expiry: %q", f[5])
+	}
+	return f[4]
+}
+
+// TestInvitationLinks — a room's owner makes links; each brings one
+// person in, for 7 days, unless revoked, and never a banned one; deleting
+// the room closes them. A token is said once, and is in no run and no
+// log.
+func TestInvitationLinks(t *testing.T) {
+	h := newHarness(t, nil)
+	var skew atomic.Int64
+	h.srv.now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	h.setRules(roomRules)
+	alice, bob, carol, dave, oper := h.dial("alice"), h.dial("bob"), h.dial("carol"), h.dial("dave"), h.dial("oper")
+	alice.signIn("alice", h.token("a", "pause"))
+	bob.signIn("bob", h.token("b", "pause"))
+	carol.signIn("carol", h.token("c", "pause"))
+	dave.signIn("dave", h.token("d", "pause"))
+	oper.signIn("oper", h.token("o", "pause"))
+	room := alice.makeRoom("#club", "private")
+	alice.join(room)
+	alice.send("INVITE bob " + room)
+	bob.expect("INVITE bob " + room)
+	bob.join(room)
+
+	// Only a member asks, and only with the stack's allow.
+	carol.send("ROOM LINK " + room)
+	carol.expect("FAIL ROOM NOT_MEMBER LINK " + room)
+	bob.send("ROOM LINK " + room)
+	bob.expect("FAIL ROOM NOT_ALLOWED LINK " + room + " :You can't make a link to this room: only its owner can")
+	token := alice.linkOf(room, h.srv.now)
+	if runs := h.eventsWith("ROOM"); runs[len(runs)-1]["verb"] != "LINK" || runs[len(runs)-1]["links"] != float64(0) ||
+		runs[len(runs)-1]["members"] != float64(2) {
+		t.Fatalf("LINK's run: %v", runs[len(runs)-1])
+	}
+	if d := roomOf(h, h.srv, room); len(d.Links) != 1 || d.people() != 3 {
+		t.Fatalf("the record: %+v", d)
+	}
+
+	// One person comes in by it, whatever case it's typed in; then it's
+	// used up.
+	carol.send("ROOM REDEEM " + strings.ToUpper(token))
+	carol.expect("alice!alice@user/alice INVITE carol " + room)
+	carol.expect("ROOM REDEEMED " + room + " alice private")
+	carol.join(room)
+	alice.expect("carol!carol@user/carol JOIN " + room)
+	for _, l := range []string{token, "nonsense", strings.Repeat("a", 26)} {
+		dave.send("ROOM REDEEM " + l)
+		dave.expect("FAIL ROOM INVALID_LINK REDEEM :That invitation link was used, revoked or has expired")
+	}
+	if d := roomOf(h, h.srv, room); len(d.Links) != 0 || d.people() != 3 {
+		t.Fatalf("used: %+v", d)
+	}
+
+	// Revoked, they let nobody in.
+	l1, l2 := alice.linkOf(room, h.srv.now), alice.linkOf(room, h.srv.now)
+	alice.send("ROOM REVOKE " + room)
+	alice.expect("ROOM REVOKED " + room + " 2")
+	alice.send("ROOM REVOKE " + room)
+	alice.expect("ROOM REVOKED " + room + " 0")
+	dave.send("ROOM REDEEM "+l1, "ROOM REDEEM "+l2)
+	dave.expect("FAIL ROOM INVALID_LINK REDEEM")
+	dave.expect("FAIL ROOM INVALID_LINK REDEEM")
+
+	// Expired, the same. (The clock stays a week on.)
+	l3 := alice.linkOf(room, h.srv.now)
+	skew.Store(int64(linkTTL + time.Minute))
+	dave.send("ROOM REDEEM " + l3)
+	dave.expect("FAIL ROOM INVALID_LINK REDEEM")
+
+	// Banned, nobody gets in by one, and it stays open; someone in the
+	// room already doesn't use it up.
+	l4 := alice.linkOf(room, h.srv.now)
+	alice.send("MODE " + room + " +b dave")
+	alice.expect("MODE " + room + " +b dave!*@*")
+	dave.send("ROOM REDEEM " + l4)
+	dave.expect("FAIL ROOM BANNED REDEEM " + room + " :You're banned from that room")
+	bob.send("ROOM REDEEM " + l4)
+	bob.expect("ROOM REDEEMED " + room + " alice private")
+	if d := roomOf(h, h.srv, room); len(d.Links) != 1 { // l4; l3, expired, dropped by the ban's change
+		t.Fatalf("after a ban: %+v", d.Links)
+	}
+
+	// At most 20 open at once.
+	alice.send("ROOM REVOKE " + room)
+	alice.expect("ROOM REVOKED " + room)
+	for range maxLinks {
+		alice.linkOf(room, h.srv.now)
+	}
+	alice.send("ROOM LINK " + room)
+	alice.expect("FAIL ROOM TOO_MANY_LINKS LINK " + room)
+	alice.send("ROOM REVOKE " + room)
+	alice.expect("ROOM REVOKED " + room + " 20")
+
+	// Deleted, its room takes its links with it; made again, the name
+	// has none.
+	l5 := alice.linkOf(room, h.srv.now)
+	oper.send("ROOM DELETE " + room)
+	oper.expect("ROOM DELETED " + room)
+	if _, found, _ := h.srv.kv.Get(context.Background(), "t1", clusterNS, linkKey(linkHash(l5))); found {
+		t.Fatal("a deleted room's link is still kept")
+	}
+	dave.makeRoom(room, "public")
+	dave.send("ROOM REDEEM " + l5)
+	dave.expect("FAIL ROOM INVALID_LINK REDEEM")
+
+	// No token is in a run's facts, or in the log.
+	h.mu.Lock()
+	events := strings.Join(h.events, "\n")
+	h.mu.Unlock()
+	for _, tok := range []string{token, l1, l2, l3, l4, l5} {
+		if strings.Contains(events, tok) {
+			t.Errorf("a token is in a run")
+		}
+		for _, e := range h.logs.All() {
+			if strings.Contains(e.Message, tok) || strings.Contains(fmt.Sprint(e.ContextMap()), tok) {
+				t.Errorf("a token is in the log: %s", e.Message)
+			}
+		}
+	}
 }

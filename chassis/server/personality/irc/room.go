@@ -19,11 +19,16 @@ import (
 //	ROOM LEAVE <room>                     stop being a member (an owner can't)
 //	ROOM DECLINE <room>                   drop an invitation
 //	ROOM DELETE <room>                    end a room, and its history
+//	ROOM LINK <room>                      an invitation link: ROOM LINK <room> <token> <expires, unix>
+//	ROOM REDEEM <token>                   take one: ROOM REDEEMED <room> <by> <mode>, then JOIN
+//	ROOM REVOKE <room>                    close the links you made (all, for the owner): ROOM REVOKED <room> <n>
 //	ROOM INTEREST <kind>                  say the user would want a kind of room
 //
-// CREATE, DELETE, INVITE, KICK, a mode change and a JOIN are runs of the
-// stack, with @irc.cmd and facts saying what is asked, and each needs its
-// allow. LIST, LEAVE and DECLINE are the account's own business: no run.
+// CREATE, DELETE, LINK, INVITE, KICK, a mode change and a JOIN are runs
+// of the stack, with @irc.cmd and facts saying what is asked, and each
+// needs its allow. LIST, LEAVE, DECLINE, REDEEM and REVOKE are the
+// account's own business: no run. A link's token is said once, to the
+// connection that asked, and is in no run's facts and no log.
 //
 // ROOM INTEREST <kind> is a run and nothing else, from before rooms:
 // @irc.verb = "INTEREST" and @irc.kind, so a stack can count who would
@@ -49,6 +54,12 @@ func (c *client) roomCmd(m ircmsg.Message) error {
 		c.roomList()
 	case "LEAVE", "DECLINE", "DELETE":
 		return c.roomChange(verb, param(m, 1))
+	case "LINK":
+		return c.roomLink(param(m, 1))
+	case "REDEEM":
+		c.roomRedeem(param(m, 1))
+	case "REVOKE":
+		c.roomRevoke(param(m, 1))
 	default:
 		if !roomVerb.MatchString(verb) {
 			verb = "*"
@@ -246,6 +257,137 @@ func (c *client) roomChange(verb, name string) error {
 		busy()
 	}
 	return nil
+}
+
+// roomOf reads the live room name, for verb, which c must be a member of.
+// false means it was answered.
+func (c *client) roomOf(verb, name string) (roomDoc, bool) {
+	echo := name
+	if !validChannel(echo) {
+		echo = "*"
+	}
+	if !validChannel(name) {
+		c.fail("ROOM", "NO_SUCH_ROOM", verb, echo, "No such room")
+		return roomDoc{}, false
+	}
+	doc, found, err := c.net.room(c.ctx, fold(name))
+	switch {
+	case err != nil:
+		c.log.Warn("irc: reading a room", zap.String("err", err.Error()))
+		c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", verb, echo, "Nothing changed; try again")
+	case !found || !doc.live():
+		c.fail("ROOM", "NO_SUCH_ROOM", verb, echo, "No such room")
+	case !doc.member(c.account):
+		c.fail("ROOM", "NOT_MEMBER", verb, doc.Name, "You aren't in that room")
+	default:
+		return doc, true
+	}
+	return roomDoc{}, false
+}
+
+// roomLink is ROOM LINK <room>: by a member, with the stack's allow, an
+// invitation link that brings one person in, for 7 days. Its token is
+// said once, here.
+func (c *client) roomLink(name string) error {
+	doc, ok := c.roomOf("LINK", name)
+	if !ok {
+		return nil
+	}
+	busy := func() { c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "LINK", doc.Name, "No link made; try again") }
+	open := doc.openLinks(c.srv.now())
+	switch {
+	case open >= maxLinks:
+		c.fail("ROOM", "TOO_MANY_LINKS", "LINK", doc.Name, "This room has as many open links as it can; ROOM REVOKE closes yours")
+		return nil
+	case doc.people() >= maxRoomPeople:
+		c.fail("ROOM", "ROOM_FULL", "LINK", doc.Name, "This room is full")
+		return nil
+	}
+	v, err := c.ask(map[string]any{
+		"cmd": "ROOM", "verb": "LINK", "channel": doc.Name, "room": true, "private": doc.private(),
+		"owner": doc.Owner == c.account, "members": doc.people(), "links": open,
+		"account": c.account, "nick": c.account,
+	})
+	if err != nil {
+		if terminal(err) {
+			return err
+		}
+		busy()
+		return nil
+	}
+	if v.action != "allow" {
+		c.fail("ROOM", "NOT_ALLOWED", "LINK", doc.Name, "You can't make a link to this room"+v.reasonSuffix())
+		return nil
+	}
+	token, expires, err := c.net.makeLink(c.ctx, doc.Name, c.account, doc.Gen)
+	switch {
+	case errors.Is(err, errManyLinks):
+		c.fail("ROOM", "TOO_MANY_LINKS", "LINK", doc.Name, "This room has as many open links as it can; ROOM REVOKE closes yours")
+	case errors.Is(err, errRoomFull):
+		c.fail("ROOM", "ROOM_FULL", "LINK", doc.Name, "This room is full")
+	case errors.Is(err, errRoomGone), errors.Is(err, errNotMember):
+		c.fail("ROOM", "NO_SUCH_ROOM", "LINK", doc.Name, "No such room")
+	case err != nil:
+		c.log.Warn("irc: making a link", zap.String("err", err.Error()))
+		busy()
+	default:
+		c.send(nil, c.host, "ROOM", "LINK", doc.Name, token, strconv.FormatInt(expires.Unix(), 10))
+		c.rc.AddFuel(1)
+	}
+	return nil
+}
+
+// roomRedeem is ROOM REDEEM <token>: an invitation link taken, its room
+// is said, and c is invited to it; JOIN goes in. Every connection of c's
+// hears the invitation, as for INVITE.
+func (c *client) roomRedeem(token string) {
+	token = strings.ToLower(token)
+	bad := func() {
+		c.fail("ROOM", "INVALID_LINK", "REDEEM", "That invitation link was used, revoked or has expired")
+	}
+	if !linkToken.MatchString(token) {
+		bad()
+		return
+	}
+	doc, by, used, err := c.net.redeemLink(c.ctx, token, c.account)
+	switch {
+	case errors.Is(err, errBadLink):
+		bad()
+		return
+	case errors.Is(err, errBanned):
+		c.fail("ROOM", "BANNED", "REDEEM", doc.Name, "You're banned from that room")
+		return
+	case err != nil:
+		c.log.Warn("irc: redeeming a link", zap.String("err", err.Error()))
+		c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "REDEEM", "Nothing changed; try again")
+		return
+	}
+	if used {
+		c.net.invited(by, c.account, doc.Name)
+		c.net.publishInvite(by, c.account, doc.Name)
+	}
+	c.send(nil, c.host, "ROOM", "REDEEMED", doc.Name, by, doc.mode())
+	c.rc.AddFuel(1)
+}
+
+// roomRevoke is ROOM REVOKE <room>: the open links to it that c made, or,
+// for its owner, all of them, closed.
+func (c *client) roomRevoke(name string) {
+	doc, ok := c.roomOf("REVOKE", name)
+	if !ok {
+		return
+	}
+	n, err := c.net.revokeLinks(c.ctx, doc.Name, c.account)
+	switch {
+	case errors.Is(err, errRoomGone), errors.Is(err, errNotMember):
+		c.fail("ROOM", "NO_SUCH_ROOM", "REVOKE", doc.Name, "No such room")
+	case err != nil:
+		c.log.Warn("irc: revoking links", zap.String("err", err.Error()))
+		c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "REVOKE", doc.Name, "Nothing changed; try again")
+	default:
+		c.send(nil, c.host, "ROOM", "REVOKED", doc.Name, strconv.Itoa(n))
+		c.rc.AddFuel(1)
+	}
 }
 
 // joinRoom is a JOIN of a room (doc): a member, or anyone not banned to

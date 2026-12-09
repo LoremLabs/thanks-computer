@@ -2,10 +2,15 @@ package irc
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -31,6 +36,8 @@ import (
 //	               its invitations and bans, and its log's generation
 //	rooms.<acct>   an account's rooms and invitations, for ROOM LIST
 //	directory      the public rooms, for LIST
+//	link.<hash>    an invitation link: the room it is to, by the SHA-256
+//	               of its token, which is kept nowhere
 //
 // The room's record is the truth. An account's index is kept a superset
 // of it — an entry goes in before the record changes, and comes out
@@ -44,20 +51,30 @@ import (
 // same name: its write fails, and it ends the room there (lostRoom). Its
 // sequencer ends it too, on seeing another generation (seqr.gone).
 //
+// An invitation link (ROOM LINK) is a token of 128 random bits, said
+// once to whoever asked for it, that brings one person in: redeemed
+// (ROOM REDEEM), it is used up, and they are invited as if by whoever
+// made it. A link is open for 7 days, and counts among the room's people
+// until it is used, revoked or expired. The record keeps each open link
+// by its token's hash, and link.<hash> finds the room from a token; the
+// record is the truth.
+//
 // The stack decides policy: who may make a room, invite, remove or ban
-// people, set a topic, switch a room's mode or delete it, and how many
-// may be in one. Each of those runs must return allow. Membership the
-// server enforces itself, within caps of its own.
+// people, make links, set a topic, switch a room's mode or delete it, and
+// how many may be in one. Each of those runs must return allow.
+// Membership the server enforces itself, within caps of its own.
 
 const (
 	modePublic  = "public"
 	modePrivate = "private"
 
-	maxRoomPeople = 100             // a room's members and invitations
-	maxRooms      = maxChannels - 1 // the rooms an account owns or is in: #lobby is the other channel
-	maxInvited    = 50              // the pending invitations an account's index keeps
-	maxDirectory  = 1000            // the public rooms LIST can show
-	kickLen       = 255             // KICKLEN
+	maxRoomPeople = 100                // a room's members, invitations and open links
+	maxRooms      = maxChannels - 1    // the rooms an account owns or is in: #lobby is the other channel
+	maxInvited    = 50                 // the pending invitations an account's index keeps
+	maxDirectory  = 1000               // the public rooms LIST can show
+	maxLinks      = 20                 // a room's open invitation links
+	linkTTL       = 7 * 24 * time.Hour // how long a link stays open
+	kickLen       = 255                // KICKLEN
 
 	// mendAfter is how old an index entry must be before a read may drop
 	// it for want of a record: it is written first, and its record may
@@ -76,6 +93,8 @@ var (
 	errRoomFull   = errors.New("irc: the room is full")
 	errUnchanged  = errors.New("irc: nothing to change")
 	errContention = errors.New("irc: a record kept changing")
+	errBadLink    = errors.New("irc: the link was used, revoked or has expired")
+	errManyLinks  = errors.New("irc: the room has as many open links as it can")
 )
 
 // Room roles, as an index and ROOM LIST name them.
@@ -101,6 +120,19 @@ type roomBan struct {
 	At time.Time `json:"at"`
 }
 
+// roomLink is an open invitation link, kept by its token's hash.
+type roomLink struct {
+	By      string    `json:"by"`
+	At      time.Time `json:"at"`
+	Expires time.Time `json:"expires"`
+}
+
+// linkDoc is link.<hash>: the room an invitation link is to.
+type linkDoc struct {
+	Room string `json:"room"` // folded
+	Gen  int64  `json:"gen"`
+}
+
 type roomDoc struct {
 	V       int                   `json:"v"`
 	Name    string                `json:"name"` // folded, as claimed
@@ -112,6 +144,7 @@ type roomDoc struct {
 	Members map[string]roomMember `json:"members"`
 	Invited map[string]roomInvite `json:"invited,omitempty"`
 	Banned  map[string]roomBan    `json:"banned,omitempty"`
+	Links   map[string]roomLink   `json:"links,omitempty"`   // open links, by their tokens' hashes
 	Deleted *time.Time            `json:"deleted,omitempty"` // a tombstone, while it is purged
 }
 
@@ -150,7 +183,20 @@ func (d *roomDoc) topic() topicDoc {
 	return *d.Topic
 }
 
-func (d *roomDoc) people() int { return len(d.Members) + len(d.Invited) }
+// people is how many the room has room for less: its members, its
+// invitations and its open links.
+func (d *roomDoc) people() int { return len(d.Members) + len(d.Invited) + len(d.Links) }
+
+// openLinks is how many of the room's links are open at now.
+func (d *roomDoc) openLinks(now time.Time) int {
+	n := 0
+	for _, l := range d.Links {
+		if now.Before(l.Expires) {
+			n++
+		}
+	}
+	return n
+}
 
 type roomEntry struct {
 	R  string    `json:"r"` // owner, member or invited
@@ -188,6 +234,27 @@ type modeDoc struct {
 
 func roomKey(folded string) string   { return "room." + chanID(folded) }
 func roomsKey(account string) string { return "rooms." + account }
+func linkKey(hash string) string     { return "link." + hash }
+
+// linkToken is what an invitation link's token is: 128 bits in lowercase
+// base32, without padding.
+var linkToken = regexp.MustCompile(`^[a-z2-7]{26}$`)
+
+// newLinkToken makes an invitation link's token, and its hash.
+func newLinkToken() (token, hash string, err error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", err
+	}
+	token = strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))
+	return token, linkHash(token), nil
+}
+
+// linkHash is how a token is kept: its SHA-256, in hex.
+func linkHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
 
 // roomName is what a room's name must be: # and a letter or digit, then
 // lowercase letters, digits, - _ and ., without spaces, 40 characters in
@@ -245,12 +312,21 @@ func (n *network) room(ctx context.Context, folded string) (roomDoc, bool, error
 }
 
 // editRoom changes a live room's record with fn and returns it as
-// written. A room deleted, never made, or (gen, when not 0) at another
-// generation is errRoomGone.
+// written, its expired links dropped. A room deleted, never made, or
+// (gen, when not 0) at another generation is errRoomGone.
 func (n *network) editRoom(ctx context.Context, folded string, gen int64, ttl time.Duration, fn func(d *roomDoc) error) (roomDoc, error) {
+	now := n.srv.now()
 	return editJSON(ctx, n, roomKey(folded), ttl, func(d *roomDoc, found bool) error {
 		if !found || !d.live() || (gen != 0 && d.Gen != gen) {
 			return errRoomGone
+		}
+		for h, l := range d.Links {
+			if !now.Before(l.Expires) {
+				delete(d.Links, h)
+			}
+		}
+		if d.Links == nil {
+			d.Links = map[string]roomLink{}
 		}
 		if d.Members == nil {
 			d.Members = map[string]roomMember{}
@@ -782,10 +858,151 @@ func (n *network) purgeRoom(ctx context.Context, doc roomDoc) {
 		warn("a read marker", n.srv.kv.Delete(ctx, n.tenant, nsRead, readKey(a, id)))
 		warn("an index", n.dropRoomEntry(ctx, a, f))
 	}
+	for h := range doc.Links {
+		warn("a link", n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(h)))
+	}
 	n.list(ctx, f, false)
 	if err == nil {
 		warn("its record", n.srv.kv.Delete(ctx, n.tenant, clusterNS, roomKey(f)))
 	}
+}
+
+// makeLink opens an invitation link to the room at generation gen, by
+// one of its members: its token, which is said once and kept nowhere, and
+// when it expires. Its entry in link.<hash> goes first, so the record
+// never has a link that can't be found.
+func (n *network) makeLink(ctx context.Context, folded, by string, gen int64) (string, time.Time, error) {
+	token, hash, err := newLinkToken()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	now := n.srv.now().UTC()
+	expires := now.Add(linkTTL)
+	b, _ := json.Marshal(linkDoc{Room: folded, Gen: gen})
+	if err := n.srv.kv.Set(ctx, n.tenant, clusterNS, linkKey(hash), b, linkTTL); err != nil {
+		return "", time.Time{}, err
+	}
+	_, err = n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		switch {
+		case !d.member(by):
+			return errNotMember
+		case len(d.Links) >= maxLinks:
+			return errManyLinks
+		case d.people() >= maxRoomPeople:
+			return errRoomFull
+		}
+		d.Links[hash] = roomLink{By: by, At: now, Expires: expires}
+		return nil
+	})
+	if err != nil {
+		if derr := n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(hash)); derr != nil {
+			n.srv.log.Warn("irc: deleting a link not made", zap.String("err", derr.Error()))
+		}
+		return "", time.Time{}, err
+	}
+	return token, expires, nil
+}
+
+// redeemLink takes an invitation link's token for account, and returns
+// its room and who invited them. An open link is used up, and account
+// invited, as if by whoever made the link (used is true). Already in the
+// room or invited, the link stays open. A link used, revoked, expired, or
+// to a room since deleted is errBadLink; one account banned there,
+// errBanned.
+func (n *network) redeemLink(ctx context.Context, token, account string) (doc roomDoc, by string, used bool, err error) {
+	hash := linkHash(token)
+	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, linkKey(hash))
+	if err != nil {
+		return roomDoc{}, "", false, err
+	}
+	var ld linkDoc
+	if !found || json.Unmarshal(raw, &ld) != nil {
+		return roomDoc{}, "", false, errBadLink
+	}
+	doc, found, err = n.room(ctx, ld.Room)
+	if err != nil {
+		return roomDoc{}, "", false, err
+	}
+	l, open := doc.Links[hash]
+	switch {
+	case !found || !doc.live() || doc.Gen != ld.Gen:
+		return roomDoc{}, "", false, errBadLink
+	case doc.member(account):
+		return doc, doc.Owner, false, nil
+	case doc.invited(account):
+		return doc, doc.Invited[account].By, false, nil
+	case !open || !n.srv.now().Before(l.Expires):
+		return roomDoc{}, "", false, errBadLink
+	case doc.banned(account):
+		return doc, "", false, errBanned
+	}
+	if err := n.setRoomEntry(ctx, account, ld.Room, roleInvited); err != nil {
+		return roomDoc{}, "", false, err
+	}
+	now := n.srv.now().UTC()
+	doc, err = n.editRoom(ctx, ld.Room, ld.Gen, 0, func(d *roomDoc) error {
+		used, by = false, ""
+		switch l, open := d.Links[hash]; {
+		case d.member(account):
+			by = d.Owner
+			return errUnchanged
+		case d.invited(account):
+			by = d.Invited[account].By
+			return errUnchanged
+		case !open:
+			return errBadLink
+		case d.banned(account):
+			return errBanned
+		default:
+			delete(d.Links, hash)
+			d.Invited[account] = roomInvite{By: l.By, At: now}
+			used, by = true, l.By
+			return nil
+		}
+	})
+	if errors.Is(err, errRoomGone) {
+		err = errBadLink
+	}
+	if err != nil {
+		return roomDoc{}, "", false, err
+	}
+	if used {
+		if err := n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(hash)); err != nil {
+			n.srv.log.Warn("irc: deleting a used link", zap.String("err", err.Error()))
+		}
+	}
+	return doc, by, used, nil
+}
+
+// revokeLinks closes the open links to a room that by made, or, for its
+// owner, all of them, and says how many it closed.
+func (n *network) revokeLinks(ctx context.Context, folded, by string) (int, error) {
+	var gone []string
+	_, err := n.editRoom(ctx, folded, 0, 0, func(d *roomDoc) error {
+		gone = gone[:0]
+		if !d.member(by) {
+			return errNotMember
+		}
+		for h, l := range d.Links {
+			if l.By == by || d.Owner == by {
+				gone = append(gone, h)
+				delete(d.Links, h)
+			}
+		}
+		if len(gone) == 0 {
+			return errUnchanged
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	for _, h := range gone {
+		if err := n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(h)); err != nil {
+			n.srv.log.Warn("irc: deleting a revoked link", zap.String("err", err.Error()))
+		}
+	}
+	return len(gone), nil
 }
 
 // appendRoom appends an entry to a room's log, at its generation,

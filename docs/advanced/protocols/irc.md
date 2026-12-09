@@ -97,6 +97,7 @@ under `@irc.res.*`.
 | `TOPIC` (a change) | `channel`, `topic` (empty to clear it), `room`, `private`, `owner` (whether the account owns the room), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `ROOM` with `verb = "CREATE"` (`ROOM CREATE <#name> <public\|private>`) | `channel` (the name), `kind` (`public` or `private`), `owned` (rooms the account owns), `rooms` (rooms it owns or is in), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`FAIL ROOM NOT_ALLOWED`) | refused |
 | `ROOM` with `verb = "DELETE"` | `channel`, `owner`, `member` (whether the account owns or is in the room), `private`, `members`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
+| `ROOM` with `verb = "LINK"` (`ROOM LINK <room>`, by a member: an invitation link) | `channel`, `room` (true), `private`, `owner`, `members` (members, invitations and open links), `links` (open links), `account`, `nick`; never the token | `action = "allow"`; `reason` is shown on a refusal (`FAIL ROOM NOT_ALLOWED`) | refused |
 | `ROOM` with `verb = "INTEREST"` (`ROOM INTEREST <kind>`: a client says its user would want a kind of room) | `kind` (lowercase), `account`, `nick` | `action = "allow"` → `NOTE ROOM INTEREST <kind> :<reason, or Noted>`; anything else → `FAIL ROOM NOT_COUNTED` | `FAIL ROOM NOT_COUNTED` |
 | `INVITE` (to a room, by a member) | `channel`, `target` (the invitee's account), `room` (true), `private`, `owner`, `members`, `invited` (already invited), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `KICK` (from a room, by a member) | `channel`, `target`, `reason`, `room` (true), `private`, `owner`, `invited` (the target is only invited: the invitation is withdrawn), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
@@ -252,6 +253,23 @@ that each need `allow` (see [Events](#events)).
   account: `341`, and the invitee's connections, on every node, get
   `INVITE <nick> <room>`. Someone not connected sees it in `ROOM LIST`.
   `JOIN` accepts it, and **`ROOM DECLINE <room>`** drops it.
+- **`ROOM LINK <room>`**, by a member, with the stack's allow, makes an
+  invitation link: `ROOM LINK <room> <token> <expiry, Unix seconds>`. The
+  token is 128 random bits in lowercase base32, said once, to that
+  connection only. It is in no run's facts and no log, and the chassis keeps
+  only its SHA-256. A link brings one person in, for 7 days, and counts
+  among the room's people while it is open. A room has at most 20 open
+  (`FAIL ROOM TOO_MANY_LINKS`).
+- **`ROOM REDEEM <token>`**, by anyone signed in, uses a link up: the
+  account is invited as if by whoever made it (`INVITE` to its connections,
+  then `ROOM REDEEMED <room> <who invited> <mode>`), and `JOIN` goes in. A
+  link that was used, revoked or has expired, or whose room was deleted, is
+  `FAIL ROOM INVALID_LINK`, the same for each. A banned account gets `FAIL
+  ROOM BANNED`, and the link stays open, as it does for someone already in
+  the room or invited. It is not a run.
+- **`ROOM REVOKE <room>`** closes the open links the account made, or, for
+  the room's owner, all of them: `ROOM REVOKED <room> <how many>`. It is
+  not a run. Deleting a room closes its links.
 - **`ROOM LIST`** lists the account's rooms and invitations, one
   `ROOM LIST <name> <owner|member|invited> <owner, or who invited> <mode>`
   each, then `ROOM LISTEND`.
@@ -287,15 +305,15 @@ that each need `allow` (see [Events](#events)).
 - **A deleted room's name can be claimed again at once.** A node that missed
   the deletion can't write into the new room: every write to a room's log
   names the log's generation, which a deletion ends.
-- **Limits the chassis keeps**, whatever the stack says: 100 members and
-  invitations in a room; 19 rooms an account owns or is in (`CHANLIMIT` is
-  20, and one is the network's channel); 50 pending invitations an account
-  is shown; 1,000 public rooms in `LIST`.
+- **Limits the chassis keeps**, whatever the stack says: 100 members,
+  invitations and open links in a room; 20 open links; 19 rooms an account
+  owns or is in (`CHANLIMIT` is 20, and one is the network's channel); 50
+  pending invitations an account is shown; 1,000 public rooms in `LIST`.
 
 ```txcl
 # Anyone may make a room, but not one of the network's names; its owner
-# invites, removes and bans people, sets its topic and its mode; only the
-# operator deletes rooms.
+# invites, removes and bans people, makes links, sets its topic and its
+# mode; only the operator deletes rooms.
 WHEN @irc.cmd == "ROOM" && @irc.verb == "CREATE" && @irc.owned < 10 && @irc.channel !~ /^#(lobby|help|ops)$/
   EMIT @irc.res.action = "allow"
 WHEN @irc.cmd == "ROOM" && @irc.verb == "DELETE" && @irc.account == "operator"
@@ -303,6 +321,8 @@ WHEN @irc.cmd == "ROOM" && @irc.verb == "DELETE" && @irc.account == "operator"
 WHEN @irc.cmd == "JOIN" && @irc.room == true
   EMIT @irc.res.action = "allow"
 WHEN (@irc.cmd == "INVITE" || @irc.cmd == "KICK" || @irc.cmd == "MODE") && @irc.owner == true
+  EMIT @irc.res.action = "allow"
+WHEN @irc.cmd == "ROOM" && @irc.verb == "LINK" && @irc.owner == true
   EMIT @irc.res.action = "allow"
 WHEN @irc.cmd == "TOPIC" && @irc.room == true && @irc.owner == true
   EMIT @irc.res.action = "allow"
