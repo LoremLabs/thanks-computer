@@ -15,6 +15,7 @@ const (
 	secretRaw    = "MAILRAWBYTES"
 	secretHTML   = "MAILHTMLBYTES"
 	secretFile   = "ATTACHEDBYTES"
+	secretSaid   = "SAIDTOBOBALONE"
 )
 
 // secretEnvelope has one of everything, in the case each head writes it.
@@ -23,11 +24,12 @@ const secretEnvelope = `{"_txc":{"src":"http",` +
 	`"cookies":{"s":["` + secretCookie + `"]}},` +
 	`"res":{"headers":{"set-cookie":["s=` + secretCookie + `"],"content-type":["text/plain"]}}},` +
 	`"llm":{"headers":{"authorization":"Bearer ` + secretToken + `"}},` +
-	`"lmtp":{"msg":{"raw":"` + secretRaw + `","html":"` + secretHTML + `","attachments":[{"content":"` + secretFile + `"}],"text":"kept"}}}}`
+	`"lmtp":{"msg":{"raw":"` + secretRaw + `","html":"` + secretHTML + `","attachments":[{"content":"` + secretFile + `"}],"text":"kept"}},` +
+	`"irc":{"cmd":"PRIVMSG","direct":true,"target":"bob","text":"` + secretSaid + `"}}}`
 
 func assertNoSecrets(t *testing.T, b []byte) {
 	t.Helper()
-	for _, s := range []string{secretToken, secretCookie, secretRaw, secretHTML, secretFile} {
+	for _, s := range []string{secretToken, secretCookie, secretRaw, secretHTML, secretFile, secretSaid} {
 		if strings.Contains(string(b), s) {
 			t.Errorf("%q reached the record: %s", s, b)
 		}
@@ -49,6 +51,7 @@ func TestScrub(t *testing.T) {
 		"_txc.web.res.headers.set-cookie":     "[REDACTED]",
 		"_txc.web.req.cookies":                "[REDACTED]",
 		"_txc.lmtp.msg.text":                  "kept",
+		"_txc.irc.target":                     "bob",
 	} {
 		if got := gjson.GetBytes(out, path).String(); got != want {
 			t.Errorf("%s = %q, want %q", path, got, want)
@@ -176,7 +179,7 @@ func TestCutRecordUnderAStackHintIsDropped(t *testing.T) {
 
 func assertKeepsSecrets(t *testing.T, b []byte) {
 	t.Helper()
-	for _, s := range []string{secretToken, secretCookie, secretRaw, secretHTML, secretFile} {
+	for _, s := range []string{secretToken, secretCookie, secretRaw, secretHTML, secretFile, secretSaid} {
 		if !strings.Contains(string(b), s) {
 			t.Errorf("%q is missing from the record: %s", s, b)
 		}

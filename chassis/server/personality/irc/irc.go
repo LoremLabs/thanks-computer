@@ -34,6 +34,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/loremlabs/thanks-computer/chassis/config"
+	"github.com/loremlabs/thanks-computer/chassis/kv"
 	"github.com/loremlabs/thanks-computer/chassis/notebook"
 	"github.com/loremlabs/thanks-computer/chassis/oidc"
 	"github.com/loremlabs/thanks-computer/chassis/processor"
@@ -117,6 +118,7 @@ type server struct {
 	verify verifier
 	accts  accounts
 	topics topics
+	kv     *kv.KV // peer indexes (dm.go) and read markers (read.go)
 	logs   *notebook.Store
 	now    func() time.Time
 	start  time.Time
@@ -200,7 +202,7 @@ func newServer(log *zap.Logger, cfg settings, env tcp.Env, v verifier) *server {
 	now := time.Now
 	return &server{
 		log: log, cfg: cfg, lim: env.Limits, verify: v,
-		accts: accounts{kv: env.KV, now: now}, topics: topics{kv: env.KV},
+		accts: accounts{kv: env.KV, now: now}, topics: topics{kv: env.KV}, kv: env.KV,
 		logs: env.Notebook, now: now, start: now(),
 		nets: map[string]*network{}, clients: map[*client]struct{}{},
 	}

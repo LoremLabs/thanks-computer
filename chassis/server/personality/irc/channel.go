@@ -33,6 +33,8 @@ type network struct {
 	mu       sync.Mutex
 	channels map[string]*channel // by folded name
 	conns    map[string]int      // account → its registered connections here
+	people   map[string]*person  // account → its connections here, and its peers (dm.go)
+	convos   map[string]*convo   // the conversations held here, by id (dm.go)
 
 	// With a relay (cluster.go). local is this node's registered
 	// connections, as the other nodes see them; ver counts changes to it.
@@ -55,6 +57,7 @@ func (s *server) network(tenant string) *network {
 	if n == nil {
 		n = &network{
 			srv: s, tenant: tenant, channels: map[string]*channel{}, conns: map[string]int{},
+			people: map[string]*person{}, convos: map[string]*convo{},
 			local: map[string]*connDoc{}, peers: map[string]*peer{},
 			inChan: map[string]map[string]int{}, onNet: map[string]int{},
 		}
@@ -71,7 +74,8 @@ func (s *server) existing(tenant string) *network {
 }
 
 // connect counts a newly registered connection. The first one here makes
-// the network active: with a relay, it reads the other nodes' state.
+// the network active: with a relay, it reads the other nodes' state. The
+// account's first one here reads its conversations (dm.go).
 func (n *network) connect(ctx context.Context, c *client) {
 	n.mu.Lock()
 	n.conns[c.account]++
@@ -80,17 +84,28 @@ func (n *network) connect(ctx context.Context, c *client) {
 	activating := !n.active
 	n.active = true
 	n.changedLocked(d, false, "")
+	p := n.people[c.account]
+	arriving := p == nil
+	if arriving {
+		p = &person{clients: map[*client]struct{}{}, peers: map[string]bool{}}
+		n.people[c.account] = p
+	}
+	p.clients[c] = struct{}{}
 	n.mu.Unlock()
 	if activating && n.srv.cl != nil {
 		n.activate(ctx)
 	}
+	if arriving {
+		n.loadPeers(ctx, c.account)
+	}
 }
 
 // disconnect uncounts a connection that is ending, and reports whether
-// its account is still on the network, here or on another node.
+// its account is still on the network, here or on another node. The
+// account's last one here lets go of the conversations nobody else here
+// is in.
 func (n *network) disconnect(c *client, why string) bool {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if d := n.local[c.rc.RID]; d != nil {
 		delete(n.local, d.ID)
 		n.changedLocked(d, true, why)
@@ -101,7 +116,15 @@ func (n *network) disconnect(c *client, why string) bool {
 	if len(n.local) == 0 {
 		n.deactivateLocked()
 	}
-	return n.conns[c.account]+n.onNet[c.account] > 0
+	stop := n.goneLocked(c)
+	stillOn := n.conns[c.account]+n.onNet[c.account] > 0
+	n.mu.Unlock()
+	for _, cv := range stop {
+		cv.mu.Lock()
+		cv.stopLocked()
+		cv.mu.Unlock()
+	}
+	return stillOn
 }
 
 // joined and parted record a local connection's channels.
@@ -154,7 +177,6 @@ func (n *network) stillOn(account string) bool {
 type channel struct {
 	net                  *network
 	name, folded, chanID string
-	ref                  notebook.Ref
 	refs                 int // under net.mu: members plus joins in flight
 
 	mu       sync.Mutex
@@ -163,30 +185,26 @@ type channel struct {
 	shown    map[string]bool // the accounts the members here know are present
 	topic    topicDoc        // read when the channel is set up here, then kept by its log
 
-	// The sequencer. next is the seq to deliver next, 0 while the channel
-	// has no local member (nothing to deliver to, and the head to start
-	// from is read again on the next join). fillTo asks for a catch-up read
-	// up to that seq even with nothing pending.
-	gen, retired int64
-	next, fillTo int64
-	pending      map[int64]notebook.Entry
-	fill         *time.Timer
+	// The sequencer, over the channel's log (ref). It runs while the
+	// channel has a local member.
+	seqr
 }
 
 // join adds c to the channel name, creating it here if need be. The
 // others hear the JOIN if c's account wasn't already present; the joiner
-// hears its own JOIN and the names before anything said in the channel.
-func (n *network) join(ctx context.Context, c *client, name string) (*channel, error) {
+// hears its own JOIN and the names (with its read marker, mark, if it
+// asked for them) before anything said in the channel.
+func (n *network) join(ctx context.Context, c *client, name, mark string) (*channel, error) {
 	f := fold(name)
 	n.mu.Lock()
 	ch := n.channels[f]
 	if ch == nil {
 		id := chanID(f)
 		ch = &channel{
-			net: n, name: name, folded: f, chanID: id, ref: chanRef(n.tenant, id),
+			net: n, name: name, folded: f, chanID: id,
 			members: map[*client]struct{}{}, accounts: map[string]int{}, shown: map[string]bool{},
-			pending: map[int64]notebook.Entry{},
 		}
+		ch.seqr = newSeqr(n.srv, &ch.mu, chanRef(n.tenant, id), "a channel's", ch.deliverLocked)
 		n.channels[f] = ch
 	}
 	ch.refs++
@@ -195,14 +213,9 @@ func (n *network) join(ctx context.Context, c *client, name string) (*channel, e
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	if ch.next == 0 {
-		head, ok, err := n.srv.logs.Stat(ctx, ch.ref)
-		if err != nil {
+		if err := ch.startLocked(ctx); err != nil {
 			n.release(ch)
 			return nil, err
-		}
-		ch.gen, ch.next = 0, 1
-		if ok {
-			ch.gen, ch.next = head.Generation, head.HighSeq+1
 		}
 		// The topic after the head (see topic.go): a change since is
 		// either in KV already or delivered from the log.
@@ -222,7 +235,7 @@ func (n *network) join(ctx context.Context, c *client, name string) (*channel, e
 	if ch.topic.Text != "" {
 		c.sendTopic(ch.name, ch.topic)
 	}
-	c.names(ch.name, ch.nicksLocked())
+	c.names(ch.name, ch.nicksLocked(), mark)
 	return ch, nil
 }
 
@@ -273,12 +286,8 @@ func (ch *channel) removeLocked(c *client) {
 		delete(ch.accounts, c.account)
 	}
 	if len(ch.members) == 0 {
-		ch.next, ch.fillTo, ch.pending, ch.shown = 0, 0, map[int64]notebook.Entry{}, map[string]bool{}
-		ch.topic = topicDoc{}
-		if ch.fill != nil {
-			ch.fill.Stop()
-			ch.fill = nil
-		}
+		ch.stopLocked()
+		ch.shown, ch.topic = map[string]bool{}, topicDoc{}
 	}
 }
 
@@ -338,158 +347,6 @@ func (ch *channel) isMember(c *client) bool {
 	defer ch.mu.Unlock()
 	_, ok := ch.members[c]
 	return ok
-}
-
-// offer hands the sequencer an entry from the channel's log: one this
-// node just appended, or one relayed from another node. Entries are
-// delivered in seq order, each once; an early one waits for the gap before
-// it to arrive, or to be read from the log (gapFill).
-func (ch *channel) offer(gen int64, e notebook.Entry) {
-	ch.mu.Lock()
-	defer ch.mu.Unlock()
-	if ch.next == 0 || gen == ch.retired {
-		return
-	}
-	if gen != ch.gen {
-		ch.newGenerationLocked(gen)
-	}
-	ch.acceptLocked(e)
-}
-
-// newGenerationLocked follows the log to a new generation: it was
-// recreated (only an operator can delete it), its seqs start again at 1,
-// and the old generation's are stale.
-func (ch *channel) newGenerationLocked(gen int64) {
-	if ch.gen != 0 {
-		ch.retired = ch.gen
-		ch.pending = map[int64]notebook.Entry{}
-	}
-	ch.gen, ch.next, ch.fillTo = gen, 1, 0
-}
-
-func (ch *channel) acceptLocked(e notebook.Entry) {
-	switch {
-	case e.Seq < ch.next:
-		return // delivered already
-	case e.Seq > ch.next:
-		ch.pending[e.Seq] = e
-		ch.armFillLocked()
-		return
-	}
-	ch.deliverLocked(e)
-	ch.next++
-	ch.flushLocked()
-}
-
-func (ch *channel) flushLocked() {
-	for {
-		p, ok := ch.pending[ch.next]
-		if !ok {
-			break
-		}
-		delete(ch.pending, ch.next)
-		ch.deliverLocked(p)
-		ch.next++
-	}
-	if len(ch.pending) == 0 && ch.fillTo < ch.next && ch.fill != nil {
-		ch.fill.Stop()
-		ch.fill = nil
-	}
-}
-
-func (ch *channel) armFillLocked() {
-	if ch.fill == nil {
-		ch.fill = time.AfterFunc(ch.net.srv.cfg.fillWait, ch.gapFill)
-	}
-}
-
-// catchUp reads what the log has beyond what was delivered: after the
-// relay may have lost frames, with nothing yet pending to show it.
-func (ch *channel) catchUp(ctx context.Context) {
-	ch.mu.Lock()
-	active := ch.next != 0
-	ch.mu.Unlock()
-	if !active {
-		return
-	}
-	head, ok, err := ch.net.srv.logs.Stat(ctx, ch.ref)
-	if err != nil || !ok {
-		return
-	}
-	ch.mu.Lock()
-	defer ch.mu.Unlock()
-	if ch.next == 0 || head.Generation == ch.retired {
-		return
-	}
-	if head.Generation != ch.gen {
-		ch.newGenerationLocked(head.Generation)
-	}
-	if head.HighSeq >= ch.next && head.HighSeq > ch.fillTo {
-		ch.fillTo = head.HighSeq
-		ch.armFillLocked()
-	}
-}
-
-// gapFill reads what the sequencer is still waiting for from the log, and
-// skips past what the log no longer has (an expired entry).
-func (ch *channel) gapFill() {
-	ch.mu.Lock()
-	ch.fill = nil
-	if ch.next == 0 {
-		ch.mu.Unlock()
-		return
-	}
-	// The gap before the lowest entry held comes first; a catch-up target
-	// beyond it is the next round's.
-	from, gen := ch.next, ch.gen
-	upTo := ch.fillTo
-	if len(ch.pending) > 0 {
-		lowest := int64(-1)
-		for seq := range ch.pending {
-			if lowest < 0 || seq < lowest {
-				lowest = seq
-			}
-		}
-		upTo = lowest - 1
-	}
-	ch.mu.Unlock()
-	if upTo < from {
-		return
-	}
-
-	// Exactly the gap: from up to the lowest entry held, or the head.
-	req := notebook.ReadReq{Ref: ch.ref, UpTo: upTo, Limit: 500}
-	if from > 1 {
-		req.After = notebook.Cursor{Generation: gen, Seq: from - 1}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	res, err := ch.net.srv.logs.Read(ctx, req)
-	cancel()
-
-	ch.mu.Lock()
-	defer ch.mu.Unlock()
-	if ch.next == 0 || ch.gen != gen {
-		return
-	}
-	if err != nil {
-		ch.net.srv.log.Warn("irc: reading a channel's log to fill a gap", zap.String("err", err.Error()))
-		ch.armFillLocked()
-		return
-	}
-	for _, e := range res.Entries {
-		if e.Seq >= ch.next && e.Seq <= upTo {
-			ch.next = e.Seq // a seq the log no longer has is skipped
-			ch.deliverLocked(e)
-			ch.next++
-		}
-	}
-	if res.Next.IsZero() && ch.next <= upTo {
-		ch.next = upTo + 1 // the whole gap was read: the rest is gone from the log
-	}
-	ch.flushLocked()
-	if len(ch.pending) > 0 || ch.fillTo >= ch.next {
-		ch.armFillLocked()
-	}
 }
 
 // topicLocked takes a topic change from the log: everyone here hears it,

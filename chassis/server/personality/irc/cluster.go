@@ -371,6 +371,12 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 		if ch != nil {
 			ch.offer(fr.Gen, notebook.Entry{Seq: fr.Seq, At: fr.At, Type: fr.Type, Data: fr.Data})
 		}
+	case frameDM:
+		n.receiveDM(fr)
+	case frameMark:
+		if fr.Acct != "" && fr.Target != "" {
+			n.marked(fr.Acct, fr.Target, fr.At)
+		}
 	case frameConn:
 		if fr.Conn != nil {
 			n.relayedConn(fr)
@@ -381,7 +387,8 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 }
 
 // missed re-reads what the relay may have lost: every active network's
-// presence, and every channel's log beyond what was delivered.
+// presence, and every channel's and conversation's log beyond what was
+// delivered.
 func (cl *cluster) missed() {
 	now := time.Now().UnixNano()
 	if last := cl.missedAt.Load(); now-last < int64(time.Second) || !cl.missedAt.CompareAndSwap(last, now) {
@@ -401,6 +408,7 @@ func (cl *cluster) missed() {
 			for _, ch := range chans {
 				ch.catchUp(ctx)
 			}
+			n.resyncDMs(ctx)
 		}()
 	}
 }

@@ -92,7 +92,8 @@ under `@irc.res.*`.
 |---|---|---|---|
 | `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in) | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `JOIN` | `channel`, `account`, `nick` | `action = "deny"`, `reason` → `474` | joins |
-| `PRIVMSG`, `NOTICE` | `target` (the channel), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
+| `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
+| `PRIVMSG`, `NOTICE` to a nick (a [direct message](#direct-messages)) | `target` (the recipient's account), `direct` (true), `first` (true on the pair's first message), `text`, `action`, `account`, `nick` | `action = "allow"`; `action = "deny"`, `reason` → `FAIL PRIVMSG MESSAGE_REFUSED` | refused: `401 … :Direct messages are off` |
 | `TOPIC` (a change) | `channel`, `topic` (empty to clear it), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
 
@@ -106,6 +107,10 @@ which by IRC convention gets no reply, is dropped.
 WHEN @irc.cmd == "JOIN" && @irc.channel != "#lobby"
   EMIT @irc.res.action = "deny",
        @irc.res.reason = "this network has one channel, #lobby"
+
+# Direct messages between anyone signed in.
+WHEN @irc.direct == true
+  EMIT @irc.res.action = "allow"
 ```
 
 Fan-out costs fuel beyond the run: about one per 20 deliveries, charged to the
@@ -114,16 +119,17 @@ sender's next event.
 ## What a client gets
 
 - Commands: `CAP` (302), `AUTHENTICATE`, `NICK`, `USER`, `PING`/`PONG`,
-  `JOIN`, `PART`, `PRIVMSG`, `NOTICE`, `NAMES`, `TOPIC`, `CHATHISTORY
-  LATEST`, `QUIT`, and minimal `MODE`, `WHO`, `WHOIS`, `AWAY` and `LIST`
-  replies.
+  `JOIN`, `PART`, `PRIVMSG`, `NOTICE` (to a channel, or to a nick),
+  `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`, `QUIT`,
+  and minimal `MODE`, `WHO`, `WHOIS`, `AWAY` and `LIST` replies.
 - **Topics.** Anyone in a channel can read its topic, and a client is sent it
   on joining. Changing it needs the stack's `allow`, as on a `+t` channel: a
   topic is shown to everyone who joins. A change is announced to the channel
   and kept until the next one (not subject to `--irc-history-ttl`); up to 390
   bytes (`TOPICLEN`).
 - Capabilities: `sasl` (PLAIN), `server-time`, `message-tags`, `echo-message`,
-  `batch`, `draft/chathistory`, `account-tag`, `multi-prefix`.
+  `batch`, `draft/chathistory`, `draft/read-marker`, `account-tag`,
+  `multi-prefix`.
 - Every message carries a `msgid`, and `account` and `time` tags for clients
   that asked for them.
 - **Presence follows the account, not the connection.** One account may be
@@ -143,7 +149,51 @@ Topic changes go in the log too, so that they are heard in order with what is
 said, but `CHATHISTORY` returns messages only.
 `CHATHISTORY LATEST <channel> * <n>` (up to 100) answers in a `chathistory`
 batch; `CHATHISTORY LATEST <channel> msgid=<id> <n>` or `timestamp=<t>`
-returns what came after.
+returns what came after. `CHATHISTORY LATEST <nick> …` does the same for the
+conversation with that account (below).
+
+`CHATHISTORY TARGETS <timestamp> <timestamp> <n>` lists the channels the
+connection is in, and its account's conversations, whose latest message
+falls between the two times, each as `CHATHISTORY TARGETS <target> <time>`
+in a `draft/chathistory-targets` batch. A client back after a while learns
+from it who wrote while it was away.
+
+**Read markers** (`draft/read-marker`). `MARKREAD <target> timestamp=<t>`
+records the time of the last message the account has read in a channel it
+is in, or in a conversation it has; `MARKREAD <target>` asks for it (`*` when
+there is none). A marker only moves forward: an older time is answered with
+the one that stands. When it moves, every connection of the account that
+asked for read markers is told, on every node. A JOIN brings the channel's
+marker before the end of its names. Markers are the tenant's, in KV
+(`irc.read`), one write per move.
+
+## Direct messages
+
+`PRIVMSG <nick>` and `NOTICE <nick>` are direct messages between two
+accounts. **They need the stack's allow**: a network whose stack says
+nothing about them has none (`401 … :Direct messages are off on this
+network`), so adding them is the stack's choice. A nick nobody holds is
+`401 No such nick`, without a run; a message to yourself is `FAIL PRIVMSG
+INVALID_TARGET`.
+
+- Each pair of accounts has one conversation, with a log of its own beside
+  the channels' (same namespace, same `--irc-history-ttl`). A message gets a
+  `msgid` and is heard in log order, each once, as in a channel.
+- It reaches every connection of the recipient, and the sender's other
+  connections; the sending one only with `echo-message`. On the wire, the
+  target is the recipient, for both of them.
+- Someone not connected gets it from history: `CHATHISTORY TARGETS` names
+  the sender, and `CHATHISTORY LATEST <nick>` reads the conversation. Only
+  its two accounts can read it.
+- Its text never reaches a trace: `@irc.text` is removed from every trace
+  record, as mail content is, for channel messages too (`--trace-no-scrub`,
+  which `txco dev` turns on, keeps it). Rules still read it.
+- `@irc.first` marks a pair's first message, so a stack can limit how many
+  new conversations an account starts (`txco://kv/incr` with a TTL) without
+  a KV command per message.
+- Which conversations an account has is an index in KV (in the reserved
+  `_txc.irc` namespace), written once per pair and read when the account
+  connects to a node: never per message. An account may have up to 1,000.
 
 ## Several nodes
 
@@ -158,6 +208,11 @@ and either store node-local.
   loses or delivers late only delays a message: a node reads the gap from the
   log, and after the relay reconnects it reads whatever came after the last
   message it delivered.
+- **Direct messages** go the same way, through the conversation's log, to
+  whichever nodes either account is connected to. A conversation that is new
+  to a node starts from its first message, so one whose frames were all
+  lost is read in full once the relay reconnects. A moved read marker is a
+  frame too.
 - **Presence** follows one rule: a node is the authority only for the
   connections attached to it. Each node keeps a snapshot of its connections
   per tenant in KV (in the reserved `_txc.irc` namespace) and relays each

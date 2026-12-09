@@ -29,6 +29,11 @@ func chanRef(tenant, id string) notebook.Ref {
 	return notebook.Ref{Tenant: tenant, Namespace: historyNS, Name: "chan/" + id}
 }
 
+// dmRef is the notebook of conversation id (dm.go) in tenant.
+func dmRef(tenant, id string) notebook.Ref {
+	return notebook.Ref{Tenant: tenant, Namespace: historyNS, Name: "dm/" + id}
+}
+
 // said is one message as the log keeps it.
 type said struct {
 	Nick    string `json:"nick"`
@@ -37,6 +42,9 @@ type said struct {
 	// Conn is the sending connection, so that it hears its own message
 	// only when it asked to (echo-message), wherever it is delivered from.
 	Conn string `json:"conn,omitempty"`
+	// To is a direct message's recipient: the PRIVMSG's target, for
+	// both of the conversation's accounts. Empty in a channel's log.
+	To string `json:"to,omitempty"`
 }
 
 // msgid names an entry for good: the channel, the notebook's generation

@@ -427,8 +427,8 @@ func TestCapNegotiation(t *testing.T) {
 	}
 }
 
-// TestNotInChannel — talking in a channel you haven't joined, or to a
-// person, is refused.
+// TestNotInChannel — talking in a channel you haven't joined, or to
+// nobody, is refused.
 func TestNotInChannel(t *testing.T) {
 	h := newHarness(t, nil)
 	c := h.dial("alice")
@@ -436,7 +436,7 @@ func TestNotInChannel(t *testing.T) {
 	c.send("PRIVMSG #lobby :hi")
 	c.expect("404 alice #lobby")
 	c.send("PRIVMSG bob :hi")
-	c.expect("401 alice bob :Direct messages are off")
+	c.expect("401 alice bob :No such nick")
 	c.send("NOTICE bob :hi", "PING x")
 	c.expect("PONG", "401") // a NOTICE is never answered
 	if n := len(h.eventsWith("PRIVMSG")) + len(h.eventsWith("NOTICE")); n != 0 {

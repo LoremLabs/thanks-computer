@@ -66,19 +66,28 @@ func lookupRelay(name string) (RelayConstructor, error) {
 }
 
 // frame is what crosses the relay, as JSON. Kind "msg" is one entry of a
-// channel's log; kind "conn" is the new state of one connection attached
-// to the origin instance.
+// channel's log, and "dm" one of a conversation's; kind "conn" is the new
+// state of one connection attached to the origin instance; kind "mark"
+// is an account's new read marker.
 type frame struct {
 	Kind string `json:"k"`
 	Inst string `json:"i"` // the origin instance
 
-	// msg
-	Chan string          `json:"c,omitempty"` // folded channel name
+	// msg and dm
+	Chan string          `json:"c,omitempty"` // msg: folded channel name
 	Gen  int64           `json:"g,omitempty"`
 	Seq  int64           `json:"s,omitempty"`
-	At   time.Time       `json:"at,omitzero"`
+	At   time.Time       `json:"at,omitzero"` // also mark's timestamp
 	Type string          `json:"t,omitempty"`
 	Data json.RawMessage `json:"d,omitempty"` // a said, as logged
+
+	// dm
+	Conv  string   `json:"cv,omitempty"` // the conversation's id
+	Peers []string `json:"p,omitempty"`  // its two accounts
+
+	// mark
+	Acct   string `json:"ac,omitempty"`
+	Target string `json:"tg,omitempty"` // a channel's name, or the other account
 
 	// conn
 	Ver  int64    `json:"v,omitempty"` // the instance's presence version for this tenant
@@ -89,6 +98,8 @@ type frame struct {
 
 const (
 	frameMsg  = "msg"
+	frameDM   = "dm"
+	frameMark = "mark"
 	frameConn = "conn"
 	// frameSync asks the other nodes to read the sender's snapshot again:
 	// it is back after its lease ran out, and they may have dropped it.

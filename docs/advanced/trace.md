@@ -100,6 +100,7 @@ Unless `--trace-no-scrub` is set, these are removed from every record of every r
 | Credential headers, in any case: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token` | under `_txc.web.req.headers`, `_txc.web.res.headers`, `_txc.llm.headers` | value becomes `"[REDACTED]"` |
 | Parsed cookies | `_txc.web.req.cookies` | value becomes `"[REDACTED]"` |
 | Mail content | `_txc.lmtp.msg.raw`, `.html`, `.attachments` | field removed |
+| What is said on IRC, in a channel or a direct message | `_txc.irc.text` | field removed |
 
 Rules still read all of these at runtime. Declaring a hint for one is harmless and no longer needed.
 

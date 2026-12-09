@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,15 +53,16 @@ const (
 	capChathistory
 	capAccountTag
 	capMultiPrefix
+	capReadMarker
 )
 
 var capNames = map[string]capBit{
 	"sasl": capSASL, "server-time": capServerTime, "message-tags": capMessageTags,
 	"echo-message": capEchoMessage, "batch": capBatch, "draft/chathistory": capChathistory,
-	"account-tag": capAccountTag, "multi-prefix": capMultiPrefix,
+	"account-tag": capAccountTag, "multi-prefix": capMultiPrefix, "draft/read-marker": capReadMarker,
 }
 
-const capList = "account-tag batch draft/chathistory echo-message message-tags multi-prefix sasl server-time"
+const capList = "account-tag batch draft/chathistory draft/read-marker echo-message message-tags multi-prefix sasl server-time"
 
 // errQuit ends the connection in good order.
 var errQuit = errors.New("quit")
@@ -267,6 +269,8 @@ func (c *client) handle(m ircmsg.Message) error {
 		c.namesCmd(m)
 	case "CHATHISTORY":
 		c.historyCmd(m)
+	case "MARKREAD":
+		c.markreadCmd(m)
 	case "MODE":
 		c.modeCmd(m)
 	case "WHO":
@@ -568,7 +572,16 @@ func (c *client) joinCmd(m ircmsg.Message) error {
 			c.numeric("474", name, "Cannot join channel"+v.reasonSuffix())
 			continue
 		}
-		ch, err := c.net.join(c.ctx, c, name)
+		// Read markers: the channel's, before the end of its names.
+		mark := ""
+		if c.has(capReadMarker) {
+			at, err := c.srv.readMark(c.ctx, c.rc.Tenant, c.account, chanID(fold(name)))
+			if err != nil {
+				c.log.Warn("irc: reading a read marker", zap.String("err", err.Error()))
+			}
+			mark = markParam(at)
+		}
+		ch, err := c.net.join(c.ctx, c, name, mark)
 		if err != nil {
 			c.log.Warn("irc: joining a channel", zap.String("err", err.Error()))
 			c.fail("JOIN", "TEMPORARILY_UNAVAILABLE", name, "Couldn't join just now; try again")
@@ -602,15 +615,17 @@ func (c *client) partCmd(m ircmsg.Message) {
 func (c *client) namesCmd(m ircmsg.Message) {
 	for _, name := range strings.Split(param(m, 0), ",") {
 		if ch := c.channels[fold(name)]; ch != nil {
-			c.names(ch.name, ch.nicks())
+			c.names(ch.name, ch.nicks(), "")
 		} else {
 			c.numeric("366", name, "End of /NAMES list")
 		}
 	}
 }
 
-// names is RPL_NAMREPLY in lines that fit, then RPL_ENDOFNAMES.
-func (c *client) names(channel string, nicks []string) {
+// names is RPL_NAMREPLY in lines that fit, then RPL_ENDOFNAMES. A JOIN's
+// carries the channel's read marker (mark) before the end, for a client
+// that asked for read markers.
+func (c *client) names(channel string, nicks []string, mark string) {
 	var line []string
 	size := 0
 	for _, n := range nicks {
@@ -623,6 +638,9 @@ func (c *client) names(channel string, nicks []string) {
 	}
 	if len(line) > 0 {
 		c.numeric("353", "=", channel, strings.Join(line, " "))
+	}
+	if mark != "" {
+		c.send(nil, c.host, "MARKREAD", channel, mark)
 	}
 	c.numeric("366", channel, "End of /NAMES list")
 }
@@ -753,8 +771,7 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 		refuse("407", target, "Too many targets")
 		return nil
 	case !strings.HasPrefix(target, "#"):
-		refuse("401", target, "Direct messages are off on this network")
-		return nil
+		return c.sayTo(cmd, target, text)
 	case text == "":
 		refuse("412", "No text to send")
 		return nil
@@ -812,6 +829,102 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 	return nil
 }
 
+// sayTo is PRIVMSG and NOTICE to a nick: a direct message, logged in the
+// pair's conversation (dm.go) and delivered to both accounts'
+// connections. Unlike a channel message it needs the stack's allow, so a
+// network whose stack says nothing about direct messages has none.
+func (c *client) sayTo(cmd, target, text string) error {
+	notice := cmd == "NOTICE"
+	refuse := func(code string, params ...string) {
+		if !notice {
+			c.numeric(code, params...)
+		}
+	}
+	failed := func(code string, rest ...string) {
+		if !notice {
+			c.fail(cmd, code, rest...)
+		}
+	}
+	peer := fold(target)
+	switch {
+	case !validNick(target):
+		refuse("401", target, "No such nick")
+		return nil
+	case peer == c.account:
+		failed("INVALID_TARGET", target, "You can't send a message to yourself")
+		return nil
+	case text == "":
+		refuse("412", "No text to send")
+		return nil
+	}
+	if why := cleanText(text); why != "" {
+		failed("INVALID_TEXT", target, why)
+		return nil
+	}
+	if c.tooLongToSend(cmd, peer, text) {
+		refuse("417", "Message too long")
+		return nil
+	}
+	exists, first, err := c.net.knows(c.ctx, c.account, peer)
+	if err != nil {
+		c.log.Warn("irc: looking up a direct message's recipient", zap.String("err", err.Error()))
+		failed("TEMPORARILY_UNAVAILABLE", target, "Not sent; try again")
+		return nil
+	}
+	if !exists {
+		refuse("401", target, "No such nick")
+		return nil
+	}
+	action := strings.HasPrefix(text, "\x01ACTION ")
+	v, err := c.ask(map[string]any{
+		"cmd": cmd, "target": peer, "direct": true, "first": first, "text": text, "action": action,
+		"account": c.account, "nick": c.account,
+	})
+	if err != nil {
+		if terminal(err) {
+			return err
+		}
+		failed("TEMPORARILY_UNAVAILABLE", target, "Not sent; try again")
+		return nil
+	}
+	switch v.action {
+	case "allow":
+	case "deny":
+		failed("MESSAGE_REFUSED", target, "Message refused"+v.reasonSuffix())
+		return nil
+	default:
+		refuse("401", target, "Direct messages are off on this network")
+		return nil
+	}
+	cv, err := c.net.open(c.ctx, c.account, peer, first)
+	if errors.Is(err, errTooManyPeers) {
+		failed("TOO_MANY_CONVERSATIONS", target, "Not sent: too many conversations")
+		return nil
+	}
+	if err != nil {
+		c.log.Warn("irc: opening a conversation", zap.String("err", err.Error()))
+		failed("TEMPORARILY_UNAVAILABLE", target, "Not sent; try again")
+		return nil
+	}
+	typ := typePrivmsg
+	if notice {
+		typ = typeNotice
+	}
+	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.rc.RID, To: peer})
+	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
+		Ref: cv.ref, Type: typ, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL,
+	})
+	if err != nil {
+		c.log.Warn("irc: appending to a conversation's log", zap.String("err", err.Error()))
+		failed("TEMPORARILY_UNAVAILABLE", target, "Not sent; try again")
+		return nil
+	}
+	cv.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typ, Data: data})
+	c.net.publishDM(cv, res, typ, data)
+	c.rc.AddFuel(1)
+	return nil
+}
+
 // tooLongToSend reports whether the message, as relayed with this
 // connection's prefix, would pass the line limit.
 func (c *client) tooLongToSend(cmd, channel, text string) bool {
@@ -820,13 +933,19 @@ func (c *client) tooLongToSend(cmd, channel, text string) bool {
 }
 
 // historyCmd is CHATHISTORY LATEST, the form pause uses on joining: the
-// latest lines, or those after a msgid or timestamp. The other forms come
-// later.
+// latest lines, or those after a msgid or timestamp. Its target is a
+// channel the connection is in, or a nick: the conversation with that
+// account, which only its two accounts can read. TARGETS lists where
+// there is something; the other forms come later.
 func (c *client) historyCmd(m ircmsg.Message) {
 	sub := strings.ToUpper(param(m, 0))
+	if sub == "TARGETS" {
+		c.targetsCmd(m)
+		return
+	}
 	target, ref := param(m, 1), param(m, 2)
 	if sub != "LATEST" {
-		c.fail("CHATHISTORY", "INVALID_PARAMS", sub, "Only LATEST is supported")
+		c.fail("CHATHISTORY", "INVALID_PARAMS", sub, "Only LATEST and TARGETS are supported")
 		return
 	}
 	limit, err := strconv.Atoi(param(m, 3))
@@ -835,17 +954,30 @@ func (c *client) historyCmd(m ircmsg.Message) {
 		return
 	}
 	limit = min(limit, historyMax)
-	ch := c.channels[fold(target)]
-	if ch == nil {
-		c.fail("CHATHISTORY", "INVALID_TARGET", sub, target, "You're not in that channel")
-		return
+	var log notebook.Ref
+	var id, name string
+	if strings.HasPrefix(target, "#") {
+		ch := c.channels[fold(target)]
+		if ch == nil {
+			c.fail("CHATHISTORY", "INVALID_TARGET", sub, target, "You're not in that channel")
+			return
+		}
+		log, id, name = ch.ref, ch.chanID, ch.name
+	} else {
+		if !validNick(target) {
+			c.fail("CHATHISTORY", "INVALID_TARGET", sub, target, "No such nick")
+			return
+		}
+		name = fold(target)
+		id = convoID(c.account, name)
+		log = dmRef(c.rc.Tenant, id)
 	}
 	var afterSeq int64
 	var afterTime time.Time
 	switch {
 	case ref == "*":
 	case strings.HasPrefix(ref, "msgid="):
-		if id, _, seq, ok := parseMsgid(strings.TrimPrefix(ref, "msgid=")); ok && id == ch.chanID {
+		if mid, _, seq, ok := parseMsgid(strings.TrimPrefix(ref, "msgid=")); ok && mid == id {
 			afterSeq = seq
 		}
 	case strings.HasPrefix(ref, "timestamp="):
@@ -859,22 +991,22 @@ func (c *client) historyCmd(m ircmsg.Message) {
 		c.fail("CHATHISTORY", "INVALID_PARAMS", ref, "Invalid message reference")
 		return
 	}
-	head, ok, err := c.srv.logs.Stat(c.ctx, ch.ref)
+	head, ok, err := c.srv.logs.Stat(c.ctx, log)
 	var entries []notebook.Entry
 	if err == nil && ok {
 		var res notebook.ReadResult
-		res, err = c.srv.logs.Read(c.ctx, notebook.ReadReq{Ref: ch.ref, Tail: limit})
+		res, err = c.srv.logs.Read(c.ctx, notebook.ReadReq{Ref: log, Tail: limit})
 		entries = res.Entries
 	}
 	if err != nil {
-		c.log.Warn("irc: reading a channel's history", zap.String("err", err.Error()))
+		c.log.Warn("irc: reading history", zap.String("err", err.Error()))
 		c.fail("CHATHISTORY", "MESSAGE_ERROR", sub, target, "History is unavailable just now")
 		return
 	}
 	batch := ""
 	if c.has(capBatch) {
 		batch = objectKey()[:10]
-		c.send(nil, c.host, "BATCH", "+"+batch, "chathistory", ch.name)
+		c.send(nil, c.host, "BATCH", "+"+batch, "chathistory", name)
 	}
 	for _, e := range entries {
 		if e.Seq <= afterSeq || (!afterTime.IsZero() && !e.At.After(afterTime)) || e.Type == typeTopic {
@@ -884,7 +1016,98 @@ func (c *client) historyCmd(m ircmsg.Message) {
 		if jsonUnmarshal(e.Data, &s) != nil {
 			continue
 		}
-		c.sendSaid(ch.name, e, s, msgid(ch.chanID, head.Generation, e.Seq), batch)
+		to := name
+		if s.To != "" {
+			to = s.To // a direct message's recipient: one of the two
+		}
+		c.sendSaid(to, e, s, msgid(id, head.Generation, e.Seq), batch)
+	}
+	if batch != "" {
+		c.send(nil, c.host, "BATCH", "-"+batch)
+	}
+}
+
+// targetsCmd is CHATHISTORY TARGETS <timestamp> <timestamp> <limit>: the
+// conversations and channels whose latest message falls between the two
+// times (both excluded), ordered by it in the direction the times go.
+// The channels are those the connection is in; the conversations, its
+// account's.
+func (c *client) targetsCmd(m ircmsg.Message) {
+	bound := func(p string) (time.Time, bool) {
+		ts, ok := strings.CutPrefix(p, "timestamp=")
+		t, err := time.Parse(time.RFC3339Nano, ts)
+		return t, ok && err == nil
+	}
+	from, ok1 := bound(param(m, 1))
+	to, ok2 := bound(param(m, 2))
+	limit, err := strconv.Atoi(param(m, 3))
+	if !ok1 || !ok2 || err != nil || limit <= 0 {
+		c.fail("CHATHISTORY", "INVALID_PARAMS", "TARGETS", "Invalid parameters")
+		return
+	}
+	limit = min(limit, historyMax)
+	lo, hi := from, to
+	if hi.Before(lo) {
+		lo, hi = hi, lo
+	}
+
+	type found struct {
+		name string
+		at   time.Time
+	}
+	var refs []notebook.Ref
+	var names []string
+	for _, ch := range c.channels {
+		refs, names = append(refs, ch.ref), append(names, ch.name)
+	}
+	c.net.mu.Lock()
+	var peers []string
+	p := c.net.people[c.account]
+	loaded := p != nil && p.loaded
+	if loaded {
+		for q := range p.peers {
+			peers = append(peers, q)
+		}
+	}
+	c.net.mu.Unlock()
+	if !loaded {
+		if peers, err = c.net.readPeers(c.ctx, c.account); err != nil {
+			c.log.Warn("irc: reading an account's conversations", zap.String("err", err.Error()))
+			c.fail("CHATHISTORY", "MESSAGE_ERROR", "TARGETS", "History is unavailable just now")
+			return
+		}
+	}
+	for _, q := range peers {
+		refs, names = append(refs, dmRef(c.rc.Tenant, convoID(c.account, q))), append(names, q)
+	}
+	var out []found
+	for i, r := range refs {
+		head, ok, err := c.srv.logs.Stat(c.ctx, r)
+		if err != nil {
+			c.log.Warn("irc: reading history", zap.String("err", err.Error()))
+			c.fail("CHATHISTORY", "MESSAGE_ERROR", "TARGETS", "History is unavailable just now")
+			return
+		}
+		if ok && head.HighSeq > 0 && head.UpdatedAt.After(lo) && head.UpdatedAt.Before(hi) {
+			out = append(out, found{names[i], head.UpdatedAt})
+		}
+	}
+	slices.SortFunc(out, func(a, b found) int { return a.at.Compare(b.at) })
+	if to.Before(from) {
+		slices.Reverse(out)
+	}
+	out = out[:min(len(out), limit)]
+	c.rc.AddFuel(1 + int64(len(refs))/20)
+
+	var tags map[string]string
+	batch := ""
+	if c.has(capBatch) {
+		batch = objectKey()[:10]
+		tags = map[string]string{"batch": batch}
+		c.send(nil, c.host, "BATCH", "+"+batch, "draft/chathistory-targets")
+	}
+	for _, f := range out {
+		c.send(tags, c.host, "CHATHISTORY", "TARGETS", f.name, f.at.UTC().Format("2006-01-02T15:04:05.000Z"))
 	}
 	if batch != "" {
 		c.send(nil, c.host, "BATCH", "-"+batch)
