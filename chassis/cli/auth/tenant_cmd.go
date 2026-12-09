@@ -785,14 +785,11 @@ func runHostnamesAdd(args []string, stdout, stderr io.Writer) int {
 	// Routing-record reminder. The TXT proves ownership but does NOT
 	// route traffic — that's what bit us when test2.loremlabs.com
 	// `verify` succeeded but `curl` failed with "Could not resolve
-	// host" (no CNAME/A pointed at the chassis). Kept generic so the
-	// chassis doesn't hardcode an operator-specific CNAME target
-	// (different deployments, different target hostnames); the
-	// operator's docs spell out the exact value.
+	// host" (no CNAME/A pointed at the chassis). The target is the
+	// deployment's own (--custom-domain-target), sent with the challenge;
+	// a chassis with none configured gets the generic line.
 	fmt.Fprintln(stdout, "")
-	fmt.Fprintln(stdout, "also route traffic for this hostname to the chassis:")
-	fmt.Fprintf(stdout, "  CNAME %s. -> <your operator's custom-domain target>\n", h.Hostname)
-	fmt.Fprintln(stdout, "  (or an A record to the chassis IP for an apex domain)")
+	printRouteHint(stdout, h.Hostname, ch.RouteTarget)
 	fmt.Fprintln(stdout, "The TXT above ONLY proves ownership; it does NOT route traffic.")
 
 	if h.Stack == "" {
@@ -951,7 +948,26 @@ func runHostnamesChallenge(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "")
 		fmt.Fprintln(stdout, "(The TXT must contain THIS token. Re-running `challenge` reuses it; --rotate changes it.)")
 	}
+	if ch.RouteTarget != "" {
+		fmt.Fprintln(stdout, "")
+		printRouteHint(stdout, hostname, ch.RouteTarget)
+	}
 	return 0
+}
+
+// printRouteHint prints the DNS record that sends a custom domain's traffic
+// to the chassis. routeTarget is the deployment's CNAME target as the chassis
+// reported it; empty (an older chassis, or none configured) prints a
+// placeholder for the user to fill in from the operator's docs.
+func printRouteHint(stdout io.Writer, hostname, routeTarget string) {
+	fmt.Fprintln(stdout, "also route traffic for this hostname to the chassis:")
+	if routeTarget == "" {
+		fmt.Fprintf(stdout, "  CNAME %s. -> <your operator's custom-domain target>\n", hostname)
+		fmt.Fprintln(stdout, "  (or an A record to the chassis IP for an apex domain)")
+		return
+	}
+	fmt.Fprintf(stdout, "    %s.  CNAME  %s.\n", hostname, routeTarget)
+	fmt.Fprintf(stdout, "  (an apex domain cannot hold a CNAME: use your DNS host's ALIAS or flattening to %s)\n", routeTarget)
 }
 
 func runHostnamesVerify(args []string, stdout, stderr io.Writer) int {

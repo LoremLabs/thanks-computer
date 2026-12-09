@@ -928,3 +928,50 @@ func TestHostnamePortSuffix(t *testing.T) {
 		}
 	}
 }
+
+// TestChallengeCarriesTheCustomDomainTarget: the challenge answer names the
+// deployment's CNAME target (--custom-domain-target), on a fresh mint and on
+// a reused one, so the CLI can print the exact record. With none configured
+// the field is absent, and the CLI falls back to its generic line.
+func TestChallengeCarriesTheCustomDomainTarget(t *testing.T) {
+	c := newHostnameTestController(t)
+	body := mustJSON(t, map[string]any{"hostname": "routed.local", "stack": "default/web"})
+	c.handleCreateHostname(httptest.NewRecorder(), withTenantContext(
+		httptest.NewRequest(http.MethodPost, "/v1/tenants/default/hostnames",
+			bytes.NewReader(body)), "tnt_default"))
+
+	mint := func() (challengeRecord, string) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		req := mustMuxVarsRequest(t, http.MethodPost,
+			"/v1/tenants/default/hostnames/routed.local/challenges", "tnt_default",
+			map[string]string{"hostname": "routed.local"})
+		req.Body = io.NopCloser(bytes.NewReader(mustJSON(t, map[string]any{"method": "dns-txt"})))
+		req.Header.Set("Content-Type", "application/json")
+		c.handleCreateChallenge(rr, req)
+		if rr.Code != http.StatusCreated && rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var got challengeRecord
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode: %v body=%s", err, rr.Body.String())
+		}
+		return got, rr.Body.String()
+	}
+
+	// Unset: no field on the wire at all.
+	first, raw := mint()
+	if first.RouteTarget != "" || strings.Contains(raw, "route_target") {
+		t.Fatalf("unset target: route_target should be absent, body=%s", raw)
+	}
+
+	// Set, written the way an operator might: spaces, capitals, a trailing dot.
+	c.pu.Conf.CustomDomainTarget = "  Custom.Example.COM. "
+	reused, _ := mint()
+	if !reused.Reused {
+		t.Fatalf("second mint should reuse the active challenge")
+	}
+	if reused.RouteTarget != "custom.example.com" {
+		t.Errorf("reused challenge: route_target=%q, want custom.example.com", reused.RouteTarget)
+	}
+}

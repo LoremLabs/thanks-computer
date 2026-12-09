@@ -1360,6 +1360,10 @@ type HostnameChallenge struct {
 	// The CLI prints a loud "previous token revoked — update your DNS"
 	// warning so the operator notices their existing TXT is now stale.
 	Rotated bool `json:"rotated,omitempty"`
+	// RouteTarget is the deployment's custom-domain CNAME target, when the
+	// operator configured one (--custom-domain-target). Empty from an older
+	// chassis or an unconfigured one.
+	RouteTarget string `json:"route_target,omitempty"`
 }
 
 // HostnameStatus is the read-only state-of-the-hostname view returned

@@ -31,6 +31,15 @@ Add this TXT record to your DNS:
     _txco-verify.acme.example.com.  TXT  "txco-verify=tcv_XS6ZBUZDKSX6VR36D4ETD4BESTCLS5W46"
 ```
 
+The TXT record only proves the name is yours. To send its traffic here, point the name at the deployment's custom-domain target, which the same command prints:
+
+```text
+also route traffic for this hostname to the chassis:
+    acme.example.com.  CNAME  custom.example.net.
+```
+
+The target is the operator's `--custom-domain-target`. On a chassis with none set, the command prints a placeholder and the operator's own docs give the value. An apex domain cannot hold a CNAME, so use your DNS host's ALIAS or flattening record to the same target.
+
 Then run: 
 
 ```sh

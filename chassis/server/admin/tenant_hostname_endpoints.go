@@ -683,6 +683,11 @@ type challengeRecord struct {
 	// mint this one (only possible via force=true). The CLI uses this
 	// to print a loud "previous token revoked — update your DNS" warn.
 	Rotated bool `json:"rotated,omitempty"`
+	// RouteTarget is the hostname a custom domain is pointed at (a CNAME
+	// target) to send its traffic to this deployment: --custom-domain-target.
+	// The challenge only proves ownership, so the CLI prints this beside it.
+	// Empty when the operator has not configured one.
+	RouteTarget string `json:"route_target,omitempty"`
 }
 
 type verifyResponse struct {
@@ -766,6 +771,7 @@ func (c *Controller) handleCreateChallenge(w http.ResponseWriter, r *http.Reques
 		switch {
 		case lookupErr == nil && existing != nil:
 			rec := buildChallengeRecord(*existing, host.Hostname, hostnamePortSuffix(c.pu.Conf))
+			rec.RouteTarget = customDomainTarget(c.pu.Conf)
 			rec.Reused = true
 			writeJSON(w, http.StatusOK, rec)
 			return
@@ -808,6 +814,7 @@ func (c *Controller) handleCreateChallenge(w http.ResponseWriter, r *http.Reques
 	}
 
 	rec := buildChallengeRecord(ch, host.Hostname, hostnamePortSuffix(c.pu.Conf))
+	rec.RouteTarget = customDomainTarget(c.pu.Conf)
 	rec.Rotated = rotated
 	writeJSON(w, http.StatusCreated, rec)
 }
@@ -1142,6 +1149,12 @@ func (c *Controller) verifyChallenge(ctx context.Context, hostname string, ch te
 }
 
 // hostnamePortSuffix is the port the HTTP-01 verifier fetches on, as a URL
+// customDomainTarget is --custom-domain-target as a bare, lower-case host
+// name: no surrounding space, no trailing dot. Empty when unset.
+func customDomainTarget(conf config.Config) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(conf.CustomDomainTarget), "."))
+}
+
 // suffix ("" for 80): --verify-http-port where a proxy takes the hostname's
 // HTTP, else this chassis's own --web-addr.
 func hostnamePortSuffix(conf config.Config) string {
