@@ -213,7 +213,7 @@ func TestPrintDevicePrompt(t *testing.T) {
 	da.VerificationURIComplete = ""
 	out.Reset()
 	printDevicePrompt(&out, &da)
-	if !strings.Contains(out.String(), "enter this code") || strings.Contains(out.String(), "user_code=") {
+	if !strings.Contains(out.String(), "Enter this code") || strings.Contains(out.String(), "user_code=") {
 		t.Errorf("bare-address prompt:\n%s", out.String())
 	}
 }

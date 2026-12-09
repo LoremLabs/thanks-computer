@@ -200,15 +200,14 @@ func printDevicePrompt(w io.Writer, da *deviceAuth) {
 	if open == "" {
 		open = da.VerificationURI
 	}
-	fmt.Fprintf(w, "Sign in from a browser on any device. Open:\n\n  %s\n\n", open)
+	fmt.Fprintf(w, "Sign by opening:\n\n%s\n\n", open)
 	if open != da.VerificationURI {
-		fmt.Fprintf(w, "and check that it shows this code:\n\n  %s\n\n", da.UserCode)
-		fmt.Fprintf(w, "Typing it in? Go to %s and enter the code there.\n", da.VerificationURI)
+		fmt.Fprintf(w, "1) Check that it shows this code,\n 2) Complete the sign in there:\n\n  %s\n\n", da.UserCode)
 	} else {
-		fmt.Fprintf(w, "and enter this code:\n\n  %s\n\n", da.UserCode)
+		fmt.Fprintf(w, "1) Enter this code,\n 2) Complete the sign in there:\n\n  %s\n\n", da.UserCode)
 	}
 	if da.ExpiresIn >= 60 {
 		fmt.Fprintf(w, "The code is good for %d minutes. ", da.ExpiresIn/60)
 	}
-	fmt.Fprintf(w, "Waiting for you to sign in...\n\n")
+	fmt.Fprintf(w, "Waiting...\n\n")
 }
