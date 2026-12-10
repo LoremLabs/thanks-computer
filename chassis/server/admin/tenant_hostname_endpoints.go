@@ -1044,6 +1044,95 @@ type statusChallenge struct {
 	Instructions string `json:"instructions"`
 }
 
+// handleHostnameDKIM: POST /hostnames/{hostname}/dkim gives a verified
+// hostname of the tenant a DKIM key of its own, if it has none, and answers
+// with the TXT record to publish at <selector>._domainkey.<hostname>. It is
+// for a domain whose DNS is elsewhere (a Cloudflare zone, say): from then on
+// txco://sendmail signs mail From it as d=<hostname>. Asking again answers
+// with the same key.
+//
+// Fails closed: a hostname that isn't the tenant's is 404, one not verified
+// is 409, and so is one under a zone the fleet serves, which is signed with
+// the zone's key already and publishes no other (a key of its own would
+// outrank the zone's in signing, with no record behind it).
+func (c *Controller) handleHostnameDKIM(w http.ResponseWriter, r *http.Request) {
+	if err := policy.RequireCapability(r.Context(), "hostname:*:write"); err != nil {
+		auth.WriteForbidden(w, signature.ErrCapabilityDenied)
+		return
+	}
+	ac := auth.FromContext(r.Context())
+	if ac == nil || ac.TenantID == "" {
+		writeJSONError(w, http.StatusInternalServerError, "tenant_id_missing", nil)
+		return
+	}
+	hostname := mux.Vars(r)["hostname"]
+	host, err := c.tenants.LookupActiveHostname(r.Context(), hostname)
+	switch {
+	case errors.Is(err, tenants.ErrNotFound):
+		writeJSONError(w, http.StatusNotFound, "hostname_not_found", map[string]any{"hostname": hostname})
+		return
+	case err != nil:
+		writeJSONError(w, http.StatusInternalServerError, "lookup_hostname", map[string]any{"err": err.Error()})
+		return
+	}
+	if host.TenantID != ac.TenantID {
+		writeJSONError(w, http.StatusNotFound, "hostname_not_found", map[string]any{"hostname": hostname})
+		return
+	}
+	if host.VerifiedAt == nil {
+		writeJSONError(w, http.StatusConflict, "hostname_not_verified",
+			map[string]any{"hostname": host.Hostname, "hint": "verify it first: txco auth tenant hostnames verify " + host.Hostname})
+		return
+	}
+	created := false
+	if host.DKIMPrivatePEM == "" {
+		// Something signing for it already, with no key on the row, is a
+		// zone the fleet serves.
+		_, _, _, signed, serr := tenants.DKIMSignerForDomain(r.Context(), c.pu.RuntimeDB, host.Hostname, c.pu.RuntimeDialect)
+		if serr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "lookup_signer", map[string]any{"err": serr.Error()})
+			return
+		}
+		if signed {
+			writeJSONError(w, http.StatusConflict, "signed_by_zone",
+				map[string]any{"hostname": host.Hostname, "hint": "a DNS zone this chassis serves signs its mail already, and publishes the key"})
+			return
+		}
+		did, kerr := c.keyHostDKIM(r.Context(), host)
+		if kerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "key_hostname", map[string]any{"err": kerr.Error()})
+			return
+		}
+		created = did
+		if err := c.pu.Dbc.ReloadAfterWrite(); err != nil {
+			c.pu.Logger.Warn("dbcache reload after keying a hostname failed; FS watcher will retry",
+				zap.String("err", err.Error()))
+		}
+		// Read it back: the key this call made, or another admin's.
+		if host, err = c.tenants.LookupActiveHostname(r.Context(), host.Hostname); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "lookup_hostname", map[string]any{"err": err.Error()})
+			return
+		}
+		if host.DKIMPublicB64 == "" {
+			writeJSONError(w, http.StatusInternalServerError, "key_hostname", map[string]any{"err": "no key after keying"})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hostname":   host.Hostname,
+		"selector":   host.DKIMSelector,
+		"public_key": host.DKIMPublicB64,
+		"created":    created,
+		// A structured host's record is in DNS the fleet serves already.
+		"published": host.CreatedBy == tenants.SystemStructuredHostCreatedBy,
+		"record": map[string]any{
+			"name":  host.DKIMSelector + "._domainkey." + host.Hostname,
+			"type":  "TXT",
+			"value": "v=DKIM1; k=rsa; p=" + host.DKIMPublicB64,
+		},
+	})
+}
+
 // handleHostnameStatus is the read-only counterpart to
 // handleCreateChallenge: it returns the hostname row plus the current
 // active challenge(s) — including the token an operator should put

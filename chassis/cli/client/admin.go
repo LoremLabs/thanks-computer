@@ -1731,6 +1731,47 @@ func (c *Client) VerifyHostname(ctx context.Context, hostname string) (*Hostname
 	return &out, nil
 }
 
+// HostnameDKIMResponse is the DKIM key of a verified hostname, and the TXT
+// record that publishes it.
+type HostnameDKIMResponse struct {
+	Hostname  string `json:"hostname"`
+	Selector  string `json:"selector"`
+	PublicKey string `json:"public_key"`
+	Created   bool   `json:"created"`
+	Published bool   `json:"published"` // the chassis's own DNS publishes the record
+	Record    struct {
+		Name  string `json:"name"`
+		Type  string `json:"type"`
+		Value string `json:"value"`
+	} `json:"record"`
+}
+
+// HostnameDKIM gives a verified hostname of the tenant a DKIM key of its
+// own, if it has none, and returns it with the record to publish.
+func (c *Client) HostnameDKIM(ctx context.Context, hostname string) (*HostnameDKIMResponse, error) {
+	endpoint := c.scopedURL("/hostnames/" + url.PathEscape(hostname) + "/dkim")
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.applyAuth(httpReq, nil); err != nil {
+		return nil, err
+	}
+	resp, err := c.do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, decodeError(resp)
+	}
+	var out HostnameDKIMResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("decode dkim: %w", err)
+	}
+	return &out, nil
+}
+
 // RemoveHostname soft-deletes a hostname binding. Idempotent — the
 // server returns 200 with revoked=true whether or not the row was
 // present.

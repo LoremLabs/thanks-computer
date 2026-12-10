@@ -33,13 +33,15 @@ const (
 	// claimBatch bounds how many due rows one poll pass claims, so a backlog
 	// drains over several passes instead of one giant burst.
 	claimBatch = 200
-	// fireDispatchTimeout caps a single event's pipeline run (it may send an
-	// email). Generous; the at-most-once bias on response timeout is in fire().
-	fireDispatchTimeout = 60 * time.Second
 	// purgeEveryNPasses runs the retention delete every Nth poll pass so it
 	// isn't on every tick (cheap, but pointless to run each period).
 	purgeEveryNPasses = 30
 )
+
+// fireDispatchTimeout caps a single event's pipeline run (it may send an
+// email). Generous; the at-most-once bias on response timeout is in fire().
+// A variable so a test of that timeout need not wait a minute for it.
+var fireDispatchTimeout = 60 * time.Second
 
 // Controller is the scheduled inlet. It satisfies the server's
 // Start()/Stop() controller contract.
@@ -200,7 +202,7 @@ func (c *Controller) poll(ctx context.Context, maxInflight int) {
 
 // fire dispatches one claimed event onto the bus, re-tenanting it into the
 // tenant's `_scheduled/0`, and records the terminal state:
-//   - response received  → MarkDone
+//   - response received  → MarkDone (even if the node is stopping by then)
 //   - response timeout    → MarkFailed (it WAS dispatched; at-most-once bias —
 //     don't risk a double-fire by leaving it claimable)
 //   - couldn't even reach the bus (shutdown) → leave 'claimed' so the stale
@@ -244,7 +246,10 @@ func (c *Controller) fire(ctx context.Context, ev sched.Claimed) {
 				zap.String("event_id", ev.ID), zap.String("tenant", ev.Tenant),
 				zap.Int("status", status), zap.String("reason", reason))
 		}
-		if err := c.store.MarkDone(dctx, ev.ID); err != nil {
+		// Not on dctx: the event has run, and a record refused because the
+		// node is stopping (or the deadline passed just now) would leave the
+		// row claimed, for the stale sweep to fire a second time.
+		if err := c.store.MarkDone(context.Background(), ev.ID); err != nil {
 			c.pu.Logger.Warn("scheduled mark-done failed",
 				zap.String("event_id", ev.ID), zap.Error(err))
 			return

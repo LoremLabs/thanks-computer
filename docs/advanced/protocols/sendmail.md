@@ -69,6 +69,21 @@ domain its tenant doesn't own. If a send fails with `from_not_verified`, add and
 verify the hostname first (`txco auth tenant hostnames add … && … verify`).
 :::
 
+### Which key signs
+
+Mail is DKIM-signed as the `from` domain, with the first key that covers it:
+
+1. **A hostname's own key:** a structured host (`hostnames add --mint`) has one from the start, and this chassis's DNS publishes it. A verified hostname whose DNS is elsewhere, such as at your registrar or Cloudflare, gets one with
+
+   ```sh
+   txco auth tenant hostnames dkim mail.acme.example
+   ```
+
+   It prints the TXT record to add there, at `txco._domainkey.<hostname>`. Asking again prints the same key.
+2. **A delegated zone's key,** for a domain in a [zone this chassis serves](./dns.md): minted with the zone and published by it. A hostname in such a zone can't get a key of its own (`signed_by_zone`).
+
+With neither, mail goes out unsigned. Until the record is published, receivers can't check the signature, so add it before sending much. SPF and DMARC are records of yours too: SPF must cover the relay your operator sends from.
+
 ## What comes back
 
 The `EXEC` of the operation merges a result under `_sendmail.result`:

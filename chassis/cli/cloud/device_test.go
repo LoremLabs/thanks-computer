@@ -204,7 +204,9 @@ func TestPrintDevicePrompt(t *testing.T) {
 	for _, want := range []string{
 		"https://cloud.example/device?user_code=BCDF-GHJK",
 		"\n  BCDF-GHJK\n",
+		"Sign in by opening:",
 		"Check that it shows this code",
+		"\n2) Complete the sign in there:", // the second step, flush with the first
 		"good for 10 minutes",
 	} {
 		if !strings.Contains(out.String(), want) {
@@ -220,6 +222,7 @@ func TestPrintDevicePrompt(t *testing.T) {
 		"https://cloud.example/device\n",
 		"\n  BCDF-GHJK\n",
 		"Enter this code",
+		"\n2) Complete the sign in there:",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("bare-address prompt is missing %q:\n%s", want, out.String())

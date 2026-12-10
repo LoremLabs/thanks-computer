@@ -516,6 +516,8 @@ func runTenantHostnames(args []string, stdout, stderr io.Writer) int {
 		return runHostnamesChallenge(args[1:], stdout, stderr)
 	case "verify":
 		return runHostnamesVerify(args[1:], stdout, stderr)
+	case "dkim":
+		return runHostnamesDKIM(args[1:], stdout, stderr)
 	case "status", "show":
 		return runHostnamesStatus(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -556,6 +558,9 @@ Available commands:
                                          Idempotent: reuses an active non-expired
                                          challenge unless --rotate is given.
   verify <hostname> [--tenant SLUG]      Attempt the active challenge
+  dkim <hostname> [--tenant SLUG]        Give a verified hostname a DKIM key of its
+                                         own, for mail From it, and print the TXT
+                                         record to publish where its DNS is
   status <hostname> [--tenant SLUG]      Read-only: show verification state +
                                          the current active token (no mutation)
 
@@ -1016,6 +1021,68 @@ func runHostnamesVerify(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "verified %s (method=%s) at %s\n", hostname, resp.Method, resp.VerifiedAt)
+	return 0
+}
+
+// runHostnamesDKIM: `txco auth tenant hostnames dkim <hostname>` — a
+// verified hostname whose DNS is elsewhere gets a DKIM key of its own, so
+// mail From it is signed as d=<hostname>; prints the record to publish.
+func runHostnamesDKIM(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("auth tenant hostnames dkim", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	url := fs.String("url", "", "chassis admin endpoint (defaults to meta's chassis_url)")
+	profile := fs.String("profile", "", fmt.Sprintf("profile name (defaults to TXCO_PROFILE, then %s/active, then \"local\")", HomePathPretty()))
+	name := fs.String("name", "", "alias for --profile (kept for back-compat)")
+	targetSel := fs.String("target", "", "chassis to act on: a profile name or a raw admin URL")
+	tenant := fs.String("tenant", "", "tenant slug owning the hostname")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		PrintCLIError(stderr, "auth tenant hostnames dkim: hostname is required")
+		return 2
+	}
+	hostname := fs.Arg(0)
+	if err := fs.Parse(fs.Args()[1:]); err != nil {
+		return 2
+	}
+	if *targetSel == "" {
+		*targetSel = trailingPositional(fs)
+	}
+
+	applyTargetSelector(*targetSel, url, profile)
+	resolvedProfile, err := resolveProfileForTenant(*profile, *name)
+	if err != nil {
+		PrintCLIErrorf(stderr, "auth tenant hostnames dkim: %v", err)
+		return 1
+	}
+	target, err := buildSignedTarget(resolvedProfile, *url)
+	if err != nil {
+		PrintCLIErrorf(stderr, "auth tenant hostnames dkim: %v", err)
+		return 1
+	}
+	if target.Auth == nil && !LocalChassis(target.Addr) {
+		PrintCLIError(stderr, "auth tenant hostnames dkim: no signing key configured")
+		return 1
+	}
+	target.Tenant = ResolveTenant(*tenant, resolvedProfile)
+
+	resp, err := client.New(target).HostnameDKIM(context.Background(), hostname)
+	if err != nil {
+		PrintCLIErrorf(stderr, "auth tenant hostnames dkim: %v", err)
+		return 1
+	}
+	if resp.Created {
+		fmt.Fprintf(stdout, "%s has a DKIM key of its own now (selector %s).\n", resp.Hostname, resp.Selector)
+	} else {
+		fmt.Fprintf(stdout, "%s already had its DKIM key (selector %s).\n", resp.Hostname, resp.Selector)
+	}
+	if resp.Published {
+		fmt.Fprintf(stdout, "Mail From %s is signed with it, and this chassis's DNS publishes its record:\n\n", resp.Hostname)
+	} else {
+		fmt.Fprintf(stdout, "Mail From %s is signed with it. Publish this record where its DNS is, so receivers can check it:\n\n", resp.Hostname)
+	}
+	fmt.Fprintf(stdout, "  %s  %s  \"%s\"\n", resp.Record.Name, resp.Record.Type, resp.Record.Value)
 	return 0
 }
 

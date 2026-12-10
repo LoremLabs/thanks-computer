@@ -581,13 +581,20 @@ func (c *Controller) readReply(job string) (pending, bool) {
 	return p, true
 }
 
+// createTemp opens the file writeFile writes before it renames it into
+// place. A variable so a test can hand it a file that cannot be written.
+var createTemp = os.CreateTemp
+
+// writeFile puts data at dir/name, whole or not at all: a write that fails
+// leaves whatever was there.
 func writeFile(dir, name string, data []byte) error {
-	tmp, err := os.CreateTemp(dir, "."+name+".*")
+	tmp, err := createTemp(dir, "."+name+".*")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
-	if err := tmp.Chmod(0o600); err == nil {
+	err = tmp.Chmod(0o600)
+	if err == nil {
 		_, err = tmp.Write(data)
 	}
 	if err == nil {

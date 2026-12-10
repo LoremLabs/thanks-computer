@@ -587,6 +587,7 @@ func (c *Controller) Start() {
 	tenantR.HandleFunc("/hostnames/{hostname}/attach", c.handleAttachHostname).Methods(http.MethodPost)
 	tenantR.HandleFunc("/hostnames/{hostname}/challenges", c.handleCreateChallenge).Methods(http.MethodPost)
 	tenantR.HandleFunc("/hostnames/{hostname}/verify", c.handleVerifyHostname).Methods(http.MethodPost)
+	tenantR.HandleFunc("/hostnames/{hostname}/dkim", c.handleHostnameDKIM).Methods(http.MethodPost)
 	// Read-only state-of-the-hostname (incl. current verify token without
 	// rotating it). Closes the rotation footgun: pre-status, the only
 	// way to "see" the token was `challenge`, which rotated it.

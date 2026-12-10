@@ -102,7 +102,12 @@ func (c Credential) check() error {
 	return nil
 }
 
-// Save writes a credential, readable by its owner alone.
+// createTemp opens the file Save writes before it renames it into place. A
+// variable so a test can hand Save a file that cannot be written.
+var createTemp = os.CreateTemp
+
+// Save writes a credential, readable by its owner alone. The file is whole
+// or it is not replaced: a write that fails leaves the one already there.
 func (h Home) Save(c Credential) error {
 	if err := c.check(); err != nil {
 		return err
@@ -115,12 +120,13 @@ func (h Home) Save(c Credential) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "."+c.ID+".*")
+	tmp, err := createTemp(dir, "."+c.ID+".*")
 	if err != nil {
 		return err
 	}
 	name := tmp.Name()
-	if err := tmp.Chmod(0o600); err == nil {
+	err = tmp.Chmod(0o600)
+	if err == nil {
 		_, err = tmp.Write(append(raw, '\n'))
 	}
 	if err == nil {

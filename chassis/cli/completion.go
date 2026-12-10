@@ -102,6 +102,7 @@ var authChildren = []node{
 					{Name: "remove", Desc: "Revoke a hostname binding", Aliases: []string{"rm"}},
 					{Name: "challenge", Desc: "Issue a proof-of-ownership challenge"},
 					{Name: "verify", Desc: "Verify a hostname via its active challenge"},
+					{Name: "dkim", Desc: "Give a verified hostname a DKIM key, and print its record"},
 					{Name: "status", Desc: "Show hostname binding status", Aliases: []string{"show"}},
 				},
 			},

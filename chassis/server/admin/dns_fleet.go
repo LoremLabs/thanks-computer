@@ -139,56 +139,13 @@ func (c *Controller) BackfillStructuredHostDKIM(ctx context.Context) (int, error
 				zap.String("hostname", hostname), zap.Error(lerr))
 			continue
 		}
-		if h.DKIMPrivatePEM != "" {
-			continue // raced — already keyed
+		did, kerr := c.keyHostDKIM(ctx, h)
+		if kerr != nil {
+			return keyed, kerr
 		}
-		priv, pub, gerr := tenants.GenerateDKIM()
-		if gerr != nil {
-			return keyed, gerr
+		if did {
+			keyed++
 		}
-		h.DKIMSelector, h.DKIMPrivatePEM, h.DKIMPublicB64 = tenants.DKIMSelector, priv, pub
-
-		var ref, sum string
-		if c.fleetEnabled() {
-			r, s, ferr := c.fleetUploadHostnameUpsert(ctx, h)
-			if ferr != nil {
-				return keyed, ferr
-			}
-			ref, sum = r, s
-		}
-		tx, terr := c.pu.RuntimeDB.BeginTx(ctx, nil)
-		if terr != nil {
-			return keyed, terr
-		}
-		// The empty-key guard is the multi-admin claim: two admins backfilling
-		// concurrently generate DIFFERENT keypairs, and an unconditional UPDATE
-		// would let the loser overwrite the winner's key in the DB while BOTH
-		// fleet-publish their own — data-plane signer and published DNS TXT
-		// could then disagree forever. Losing the conditional UPDATE means the
-		// other admin keyed (and published) this host — skip it entirely.
-		res, uerr := tx.ExecContext(ctx,
-			c.rb(`UPDATE tenant_hostnames SET dkim_selector = ?, dkim_private_pem = ?, dkim_public_b64 = ?
-			  WHERE id = ? AND dkim_private_pem = ''`),
-			h.DKIMSelector, h.DKIMPrivatePEM, h.DKIMPublicB64, h.ID)
-		if uerr != nil {
-			_ = tx.Rollback()
-			return keyed, uerr
-		}
-		if n, aerr := res.RowsAffected(); aerr == nil && n == 0 {
-			_ = tx.Rollback()
-			continue // raced — a competing admin keyed it; its event is canonical
-		}
-		if c.fleetEnabled() {
-			if _, qerr := c.fleetQueueEvent(ctx, tx,
-				controlevent.TypeHostnameBound, h.TenantID, "", 0, 0, ref, sum); qerr != nil {
-				_ = tx.Rollback()
-				return keyed, qerr
-			}
-		}
-		if cerr := tx.Commit(); cerr != nil {
-			return keyed, cerr
-		}
-		keyed++
 	}
 	if keyed > 0 {
 		c.pu.Logger.Info("backfilled per-host DKIM keys for structured hosts", zap.Int("count", keyed))
@@ -197,6 +154,64 @@ func (c *Controller) BackfillStructuredHostDKIM(ctx context.Context) (int, error
 		}
 	}
 	return keyed, nil
+}
+
+// keyHostDKIM gives hostname row h a per-host DKIM keypair (selector
+// DKIMSelector), if it has none, and fleet-publishes the row so data-plane
+// nodes sign its mail with it. It reports whether this call keyed it: false
+// when h had a key, or when another admin keyed it first (whose key stands).
+// It does not reload the dbcache. Control-plane only.
+func (c *Controller) keyHostDKIM(ctx context.Context, h tenants.Hostname) (bool, error) {
+	if h.DKIMPrivatePEM != "" {
+		return false, nil
+	}
+	priv, pub, gerr := tenants.GenerateDKIM()
+	if gerr != nil {
+		return false, gerr
+	}
+	h.DKIMSelector, h.DKIMPrivatePEM, h.DKIMPublicB64 = tenants.DKIMSelector, priv, pub
+
+	var ref, sum string
+	if c.fleetEnabled() {
+		r, s, ferr := c.fleetUploadHostnameUpsert(ctx, h)
+		if ferr != nil {
+			return false, ferr
+		}
+		ref, sum = r, s
+	}
+	tx, terr := c.pu.RuntimeDB.BeginTx(ctx, nil)
+	if terr != nil {
+		return false, terr
+	}
+	// The empty-key guard is the multi-admin claim: two admins keying
+	// concurrently generate DIFFERENT keypairs, and an unconditional UPDATE
+	// would let the loser overwrite the winner's key in the DB while BOTH
+	// fleet-publish their own — data-plane signer and published DNS TXT
+	// could then disagree forever. Losing the conditional UPDATE means the
+	// other admin keyed (and published) this host — leave it to theirs.
+	res, uerr := tx.ExecContext(ctx,
+		c.rb(`UPDATE tenant_hostnames SET dkim_selector = ?, dkim_private_pem = ?, dkim_public_b64 = ?
+		  WHERE id = ? AND dkim_private_pem = ''`),
+		h.DKIMSelector, h.DKIMPrivatePEM, h.DKIMPublicB64, h.ID)
+	if uerr != nil {
+		_ = tx.Rollback()
+		return false, uerr
+	}
+	if n, aerr := res.RowsAffected(); aerr == nil && n == 0 {
+		_ = tx.Rollback()
+		return false, nil // raced — a competing admin keyed it; its event is canonical
+	}
+	if c.fleetEnabled() {
+		if _, qerr := c.fleetQueueEvent(ctx, tx,
+			controlevent.TypeHostnameBound, h.TenantID, "", 0, 0, ref, sum); qerr != nil {
+			_ = tx.Rollback()
+			return false, qerr
+		}
+	}
+	if cerr := tx.Commit(); cerr != nil {
+		return false, cerr
+	}
+	return true, nil
 }
 
 // normalizeSuffix lowercases + strips a leading "." and trailing "." from the
