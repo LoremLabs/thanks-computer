@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -238,7 +239,10 @@ func BenchmarkRunWalk(b *testing.B) {
 	// "frames" = index-backed lookups but frame-per-scope recursion (the
 	// breakpoint flag gates fast-forward off without a break scope set) —
 	// i.e. the state after the ops-index fix but before fast-forward.
-	for _, mode := range []string{"fastforward", "frames", "oracle"} {
+	// "fastforward-250KB" is the same walk carrying an envelope the size of
+	// a pony run's (~250KB before `_txc`): what a hop costs that grows with
+	// the envelope.
+	for _, mode := range []string{"fastforward", "fastforward-250KB", "frames", "oracle"} {
 		b.Run(mode, func(b *testing.B) {
 
 			pu, sqlHandle := newFileBackedUnit(b)
@@ -257,6 +261,10 @@ func BenchmarkRunWalk(b *testing.B) {
 			raw := `{"path":"/miss"}`
 			if mode == "frames" {
 				raw = `{"path":"/miss","_txc":{"flag_breakpoint":true}}`
+			}
+			if mode == "fastforward-250KB" {
+				raw = `{"path":"/miss","_packet":[` +
+					strings.Repeat(`{"role":"user","content":"lorem ipsum dolor sit amet"},`, 4500) + `{}]}`
 			}
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {

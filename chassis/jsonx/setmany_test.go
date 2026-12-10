@@ -7,8 +7,14 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// setManyChain is the chain SetMany stands for: sjson.Set, and sjson.SetRaw
+// for a RawJSON value.
 func setManyChain(doc string, sets []PathVal) string {
 	for _, s := range sets {
+		if raw, ok := s.Val.(RawJSON); ok {
+			doc, _ = sjson.SetRaw(doc, s.Path, string(raw))
+			continue
+		}
 		doc, _ = sjson.Set(doc, s.Path, s.Val)
 	}
 	return doc

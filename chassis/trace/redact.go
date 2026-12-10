@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"sync"
@@ -55,12 +56,31 @@ var (
 
 // Scrub removes what never reaches a trace. b must be whole JSON: a value cut
 // short cannot be found (AsyncSink scrubs before it caps). It never mutates b.
+//
+// It runs on every step's input and output, and an envelope can be hundreds
+// of KB, so it works inside `_txc`, where everything it looks for lives
+// (scrubTxc); scrubWhole is the same work on the whole record, for a record
+// without a `_txc` object it can trust.
 func Scrub(b []byte) []byte {
 	if len(b) == 0 {
 		return b
 	}
+	if out, ok := scrubTxc(b); ok {
+		return out
+	}
+	return scrubWhole(b)
+}
+
+// scrubWhole looks up every path from the top of b, and each edit copies b.
+func scrubWhole(b []byte) []byte {
+	return scrubPaths(b, headerRoots, builtinHints)
+}
+
+// scrubPaths finds the sensitive headers under roots, then applies builtin
+// and redacts those headers, in Scrub's order.
+func scrubPaths(b []byte, roots []string, builtin Hints) []byte {
 	var paths []string
-	for _, root := range headerRoots {
+	for _, root := range roots {
 		gjson.GetBytes(b, root).ForEach(func(k, _ gjson.Result) bool {
 			if sensitiveHeaders[strings.ToLower(k.String())] {
 				paths = append(paths, root+"."+gjson.Escape(k.String()))
@@ -68,7 +88,87 @@ func Scrub(b []byte) []byte {
 			return true
 		})
 	}
-	return ApplyHints(ApplyHints(b, builtinHints), Hints{Redact: paths})
+	return ApplyHints(ApplyHints(b, builtin), Hints{Redact: paths})
+}
+
+// Scrub's paths with their `_txc.` taken off, for scrubTxc.
+var (
+	txcHeaderRoots  = underTxc(headerRoots)
+	txcBuiltinHints = Hints{Redact: underTxc(builtinHints.Redact), Omit: underTxc(builtinHints.Omit)}
+)
+
+func underTxc(paths []string) []string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		rest, ok := strings.CutPrefix(p, "_txc.")
+		if !ok {
+			panic("trace: Scrub path outside _txc: " + p) // scrubTxc would miss it
+		}
+		out[i] = rest
+	}
+	return out
+}
+
+// scrubTxc is scrubWhole done inside `_txc`: the same lookups and edits made
+// on `_txc`'s value alone, which is then spliced back into a copy of b once.
+// It gives the same bytes because sjson (v1.0.4, no Options) edits a nested
+// path by finding its first segment with gjson.Get, editing that value alone
+// and writing the bytes before it, the edited value and the bytes after it.
+// Every edit here is under `_txc`, so each one changes only that value, and
+// the next finds `_txc` at the same offset with the edited value after it.
+// That holds when `_txc` is an object whose span gjson reports exactly and
+// that is valid JSON (the gates below); ok=false sends any other record to
+// scrubWhole. A failed edit leaves the value as it was, as it leaves the
+// whole record in scrubWhole (ApplyHints skips an edit that errs).
+func scrubTxc(b []byte) ([]byte, bool) {
+	if b[0] != '{' {
+		return nil, false
+	}
+	r := gjson.GetBytes(b, "_txc")
+	if r.Index <= 0 || !r.IsObject() || r.Index+len(r.Raw) > len(b) ||
+		string(b[r.Index:r.Index+len(r.Raw)]) != r.Raw {
+		return nil, false
+	}
+	sub := b[r.Index : r.Index+len(r.Raw) : r.Index+len(r.Raw)]
+	if !gjson.ValidBytes(sub) {
+		return nil, false
+	}
+	// gjson tries a dotted path in every key that matches its first segment,
+	// sjson edits the first: in a record with a second `_txc` (not one the
+	// chassis writes), scrubWhole finds a path in the second and edits the
+	// first, which no edit inside the first alone reproduces.
+	if laterTxcKey(b[r.Index+len(r.Raw):]) {
+		return nil, false
+	}
+	edited := scrubPaths(sub, txcHeaderRoots, txcBuiltinHints)
+	if len(edited) == 0 {
+		return nil, false // not an edit sjson makes to a valid object
+	}
+	if len(edited) == len(sub) && &edited[0] == &sub[0] {
+		return b, true // nothing to scrub: ApplyHints handed sub back untouched
+	}
+	out := make([]byte, 0, len(b)-len(sub)+len(edited))
+	out = append(out, b[:r.Index]...)
+	out = append(out, edited...)
+	out = append(out, b[r.Index+len(sub):]...)
+	return out, true
+}
+
+// laterTxcKey reports whether gjson, having looked inside the first `_txc` of
+// a record, would go on to another `_txc` key in rest (the bytes after that
+// first value). gjson's object loop carries on from there exactly as it starts
+// an object, so rest behind a '{' is scanned the same way, keys unescaped as
+// gjson does. A key spelled "_txc" contains those bytes, an escaped one a
+// backslash: rest with neither (as a chassis envelope's short tail) is done
+// without the copy.
+func laterTxcKey(rest []byte) bool {
+	if !bytes.Contains(rest, []byte("_txc")) && bytes.IndexByte(rest, '\\') < 0 {
+		return false
+	}
+	probe := make([]byte, 0, len(rest)+1)
+	probe = append(probe, '{')
+	probe = append(probe, rest...)
+	return gjson.GetBytes(probe, "_txc").Exists()
 }
 
 // droppedRecord stands in for a record cut short that a stack's hints cover: a

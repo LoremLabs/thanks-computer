@@ -169,9 +169,30 @@ type budgetState struct {
 	// (txco://allowance/enter); nil until then. Write-once per name.
 	allowance atomic.Pointer[allowancePin]
 
-	mu     sync.Mutex
-	seen   map[string]bool
-	recent []string // ring of last 3 transitions, for the exhaustion error payload
+	mu   sync.Mutex
+	seen map[string]bool
+	// seenJSON is seen as the JSON list the envelope carries, in the order
+	// the keys arrived, kept with the map (addSeenLocked) so a sync writes
+	// it instead of encoding the whole set on every hop. Replaced, never
+	// written in place: a sync reads it under mu and uses it after.
+	seenJSON string
+	recent   []string // ring of last 3 transitions, for the exhaustion error payload
+}
+
+// addSeenLocked records key in the seen-set and its JSON list; s.mu held.
+// Each element is encoding/json's own encoding of the string, so the list is
+// byte for byte what json.Marshal of the keys in that order writes.
+func (s *budgetState) addSeenLocked(key string) {
+	if s.seen[key] {
+		return
+	}
+	s.seen[key] = true
+	enc, _ := json.Marshal(key) // a string always encodes
+	if len(s.seenJSON) <= 2 {   // "" or "[]"
+		s.seenJSON = "[" + string(enc) + "]"
+		return
+	}
+	s.seenJSON = s.seenJSON[:len(s.seenJSON)-1] + "," + string(enc) + "]"
 }
 
 // FuelExhaustedError is the structured terminal error for fuel exhaustion.
@@ -240,6 +261,7 @@ func loadBudget(ctx context.Context, raw string, conf config.Config) (context.Co
 		maxTTL:    int64(conf.OpScopeTTLMax),
 		penaltyMs: int64(conf.OpRepeatPenaltyMs),
 		seen:      map[string]bool{},
+		seenJSON:  "[]",
 	}
 	s.maxFuel.Store(int64(conf.MaxFuelPerRequest))
 	if v := gjson.Get(raw, "_txc.fuel_used"); v.Exists() {
@@ -255,7 +277,7 @@ func loadBudget(ctx context.Context, raw string, conf config.Config) (context.Co
 	}
 	if arr := gjson.Get(raw, "_txc._seen"); arr.IsArray() {
 		for _, e := range arr.Array() {
-			s.seen[e.String()] = true
+			s.addSeenLocked(e.String()) // not yet shared: no lock needed
 		}
 	}
 	ctx = context.WithValue(ctx, ctxKeyBudget, s)
@@ -399,7 +421,7 @@ func chargeTransition(ctx context.Context, from, to string) (time.Duration, erro
 		repeat = fr.sawTransition(key)
 	} else {
 		repeat = s.seen[key]
-		s.seen[key] = true
+		s.addSeenLocked(key)
 	}
 	s.recent = append(s.recent, key)
 	if len(s.recent) > 3 {
@@ -427,24 +449,24 @@ func syncBudgetToEnvelope(ctx context.Context, raw string) string {
 		return raw
 	}
 	s.mu.Lock()
-	seen := make([]string, 0, len(s.seen))
-	for k := range s.seen {
-		seen = append(seen, k)
-	}
+	seen := s.seenJSON
 	s.mu.Unlock()
-	// After the first sync all three paths exist, so this is one
-	// splice pass instead of three full-envelope copies per scope hop.
-	raw = jsonx.SetMany(raw, []jsonx.PathVal{
+	if seen == "" {
+		seen = "[]"
+	}
+	// All under `_txc`: SetMany finds the paths inside that object alone and
+	// writes the envelope once, and after the first sync every path exists.
+	// The seen list goes in as it is (seenJSON is the bytes json.Marshal
+	// writes for the list), so a hop no longer re-encodes the whole set.
+	sets := []jsonx.PathVal{
 		{Path: "_txc.fuel_used", Val: s.fuel.Load()},
 		{Path: "_txc.ttl", Val: s.ttl.Load()},
-		{Path: "_txc._seen", Val: seen},
-	})
-	// Set apart, and only when pinned: an object value would push the three
-	// sets above off SetMany's single-pass path.
-	if p := s.allowance.Load(); p != nil {
-		raw, _ = sjson.Set(raw, "_txc.allowance", p.envelope())
+		{Path: "_txc._seen", Val: jsonx.RawJSON(seen)},
 	}
-	return raw
+	if p := s.allowance.Load(); p != nil {
+		sets = append(sets, jsonx.PathVal{Path: "_txc.allowance", Val: p.envelope()})
+	}
+	return jsonx.SetMany(raw, sets)
 }
 
 // StripBudgetFromOutbound deletes the chassis-internal budget fields from
