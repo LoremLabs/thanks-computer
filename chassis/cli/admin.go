@@ -27,6 +27,8 @@ func runAdmin(args []string, stdout, stderr io.Writer) int {
 		return runAdminResync(args[1:], stdout, stderr)
 	case "tenant":
 		return runAdminTenant(args[1:], stdout, stderr)
+	case "issuer", "issuers":
+		return runAdminIssuer(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		printAdminUsage(stdout)
 		return 0
@@ -52,11 +54,15 @@ Usage:
   txco admin tenant show <slug>                Show a tenant's admission state (enabled/suspended + deny reason)
   txco admin tenant suspend <slug> [--status]  Deny a tenant's requests (default 402) until resumed
   txco admin tenant resume <slug>              Restore a suspended tenant
+  txco admin issuer list                       The token issuers trusted for enrollment
+  txco admin issuer add <url> --audience --prefix   Trust a platform's issuer
 
 Operator-facing chassis maintenance. `+"`resync`"+` re-broadcasts one tenant's
 current rows (tenant + hostnames + active stacks) as fleet-sync events so a
 replica that missed an event converges. `+"`tenant suspend/resume`"+` flips a
 tenant's request admission (the 402/403 gate), live on the next request.
+`+"`issuer`"+` manages the platforms whose tokens may enroll keys and create
+tenants (`+"`txco admin issuer help`"+`).
 All require a super_admin signing profile.
 
 To open the admin web UI in your browser, use `+"`txco auth login`"+` (it signs

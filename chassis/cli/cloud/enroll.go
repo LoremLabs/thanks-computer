@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -27,17 +28,23 @@ type enrollChoices struct {
 	identity  string // who the id_token says is signing in; shown before "name your space"
 }
 
-// resolveEnrollEndpoint picks the FULL enroll URL: the cloud's advertised
-// txco_enroll_endpoint (verbatim) → a --chassis BASE (+/auth/oauth/enroll) →
-// the built-in constant (dev or prod). The CLI never guesses the path.
+// resolveEnrollEndpoint picks the FULL enroll URL: a --chassis BASE
+// (+/auth/oauth/enroll) → the cloud's advertised txco_enroll_endpoint
+// (verbatim) → the built-in constant (dev or prod). The CLI never guesses
+// the path.
+//
+// --chassis comes first because it is what the person typed, and its help
+// has always said it "overrides discovery". It used to lose to the
+// discovery document, so the flag did nothing whenever the cloud advertised
+// an endpoint.
 func resolveEnrollEndpoint(cfg *oidcConfig, chassisBase string, dev bool) string {
+	if b := strings.TrimSpace(chassisBase); b != "" {
+		return strings.TrimRight(b, "/") + enrollPath
+	}
 	if cfg != nil {
 		if e := strings.TrimSpace(cfg.EnrollEndpoint); e != "" {
 			return e
 		}
-	}
-	if b := strings.TrimSpace(chassisBase); b != "" {
-		return strings.TrimRight(b, "/") + enrollPath
 	}
 	if dev {
 		return devEnrollEndpoint
@@ -136,9 +143,118 @@ func isConnRefused(err error) bool {
 		strings.Contains(msg, "timeout")
 }
 
+// idTokenEnv carries an id_token to `txco cloud enroll` without a file. The
+// token is never a command-line argument: arguments show in a process list.
+const idTokenEnv = "TXCO_CLOUD_ID_TOKEN"
+
+// maxIDTokenBytes bounds a token read from a file or a pipe; the chassis
+// refuses a longer one anyway.
+const maxIDTokenBytes = 16 << 10
+
+// readIDToken returns the token a machine was handed: from path, from
+// stdin when path is "-", else from the environment. ok is false when none
+// of the three was given, which is the ordinary signed-in enroll.
+func readIDToken(path string, stdin io.Reader) (token string, ok bool, err error) {
+	var raw []byte
+	switch {
+	case path == "-":
+		raw, err = io.ReadAll(io.LimitReader(stdin, maxIDTokenBytes+1))
+	case path != "":
+		var f *os.File
+		if f, err = os.Open(path); err == nil {
+			raw, err = io.ReadAll(io.LimitReader(f, maxIDTokenBytes+1))
+			_ = f.Close()
+		}
+	default:
+		env := os.Getenv(idTokenEnv)
+		if strings.TrimSpace(env) == "" {
+			return "", false, nil
+		}
+		raw = []byte(env)
+	}
+	if err != nil {
+		return "", true, fmt.Errorf("read the id_token: %w", err)
+	}
+	token = strings.TrimSpace(string(raw))
+	switch {
+	case token == "":
+		return "", true, errors.New("the id_token is empty")
+	case len(raw) > maxIDTokenBytes:
+		return "", true, errors.New("the id_token is too long to be one")
+	case strings.ContainsAny(token, " \t\r\n"):
+		return "", true, errors.New("the id_token has whitespace inside it; expected one compact token")
+	}
+	return token, true, nil
+}
+
+// runEnrollWithToken is `txco cloud enroll --id-token-file`: enroll a key
+// with a token a platform minted for this machine, with no browser and no
+// stored session. Nothing is read from or written to the cloud token store.
+//
+// The key is the profile's own, made beforehand with
+// `txco auth init --name <profile> --thumbprint`, because the token names
+// the key it enrolls and so the key has to exist before the token does.
+func runEnrollWithToken(idToken, profile, chassis string, dev bool, ec enrollChoices, stdout, stderr io.Writer) int {
+	profile = strings.TrimSpace(profile)
+	if profile == "" {
+		auth.PrintCLIError(stderr, "cloud enroll: --profile is required with an id_token: it names the key to enroll and the profile to write")
+		return 2
+	}
+	// No discovery: there is no sign-in service in this flow to ask.
+	endpoint := resolveEnrollEndpoint(nil, chassis, dev)
+
+	if !ec.sshAgent && ec.sshKey == "" && !ec.newKey {
+		keyPath, err := auth.KeyPath(profile)
+		if err != nil {
+			auth.PrintCLIErrorf(stderr, "cloud enroll: %v", err)
+			return 1
+		}
+		if _, err := os.Stat(keyPath); err != nil {
+			auth.PrintCLIErrorf(stderr, "cloud enroll: profile %q has no key at %s", profile, keyPath)
+			fmt.Fprintf(stderr, "  make it first, and give its thumbprint to whoever signs the token:\n")
+			fmt.Fprintf(stderr, "    txco auth init --name %s --thumbprint\n", profile)
+			return 1
+		}
+		ec.sshKey = keyPath
+	}
+	// A machine has nobody to ask: take --tenant, or the chassis's suggestion.
+	ec.assumeYes = true
+
+	if _, err := performEnroll(endpoint, idToken, profile, ec, stdout, stderr); err != nil {
+		auth.PrintCLIErrorf(stderr, "cloud enroll: %s\n  endpoint: %s", tokenEnrollError(err), endpoint)
+		return 1
+	}
+	return 0
+}
+
+// tokenEnrollError says why the chassis refused a platform's token in the
+// chassis's own words, which name the claim at fault, in place of the raw
+// status and detail map.
+func tokenEnrollError(err error) string {
+	var he *client.HTTPError
+	if !errors.As(err, &he) {
+		return err.Error()
+	}
+	hint, _ := he.Detail["hint"].(string)
+	reason, _ := he.Detail["reason"].(string)
+	switch {
+	case he.Code == "invalid_token" && reason != "":
+		return fmt.Sprintf("the chassis refused the token (%s): %s", reason, hint)
+	case he.Code == "invalid_token":
+		return "the chassis refused the token: it is expired, not for this chassis, or from an issuer this chassis does not trust"
+	case he.Code == "not_found":
+		return "this chassis trusts no token issuer (enrollment by id_token is off)"
+	case hint != "":
+		return fmt.Sprintf("%s: %s", he.Code, hint)
+	}
+	return err.Error()
+}
+
 // runEnroll is `txco cloud enroll` — a standalone re-run of the chassis
 // enrollment using the cloud token already stored for the profile (e.g. a
-// second machine, or after a transient enroll failure during login).
+// second machine, or after a transient enroll failure during login). With
+// --id-token-file (or TXCO_CLOUD_ID_TOKEN) it enrolls with a token a
+// platform minted instead: see runEnrollWithToken.
 func runEnroll(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cloud enroll", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -152,6 +268,7 @@ func runEnroll(args []string, stdout, stderr io.Writer) int {
 	_ = fs.Bool("no-ssh-agent", false, "(deprecated; no-op — the default no longer auto-detects ssh-agent)")
 	sshKey := fs.String("ssh-key", "", "use an existing on-disk key (e.g. ~/.ssh/id_ed25519)")
 	newKey := fs.Bool("new-key", false, "generate a fresh chassis key under $TXCO_HOME instead of ~/.ssh/")
+	idTokenFile := fs.String("id-token-file", "", "enroll with the id_token in this file (- for stdin) instead of a signed-in session; or set "+idTokenEnv)
 	fs.Usage = func() {
 		banner.PrintLogo(stderr)
 		fmt.Fprint(stderr, `
@@ -161,12 +278,39 @@ Enroll (or re-enroll) a chassis key for an already-signed-in cloud profile,
 creating your hosted tenant on first run and writing+activating the chassis
 profile. Run `+"`txco login`"+` first.
 
+Without a browser: a platform that the chassis trusts as a token issuer can
+mint a token for this machine, and --id-token-file enrolls with it. No
+session is read or stored. The token names the key it enrolls, so make the
+key first and hand its thumbprint to the platform:
+
+    JKT=$(txco auth init --name bakery --thumbprint)
+    # ...the platform returns a token whose cnf.jkt is $JKT...
+    txco cloud enroll --id-token-file token --tenant op-bakery --profile bakery
+
+--id-token-file - reads the token from stdin, and `+idTokenEnv+` supplies it
+from the environment. In this mode --profile is required, the key is
+`+"`$TXCO_HOME/keys/<profile>.ed25519`"+`, nothing prompts, and the chassis is
+--chassis, or --dev, or the built-in address.
+
 Flags:
 `)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+
+	if idToken, given, err := readIDToken(*idTokenFile, os.Stdin); given {
+		if err != nil {
+			auth.PrintCLIErrorf(stderr, "cloud enroll: %v", err)
+			return 1
+		}
+		return runEnrollWithToken(idToken, *profileFlag, *chassis, *dev, enrollChoices{
+			tenant:   *tenant,
+			sshAgent: *sshAgent,
+			sshKey:   *sshKey,
+			newKey:   *newKey,
+		}, stdout, stderr)
 	}
 
 	profile := resolveCloudReadProfile(*profileFlag)

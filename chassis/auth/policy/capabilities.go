@@ -52,6 +52,22 @@ var KnownCapabilities = map[string]bool{
 	"actor:*:revoke": true,
 	"actor:*:*":      true,
 
+	// A tenant's stacks, read through the admin API: the list and each
+	// stack's detail and versions.
+	"stack:*:read": true,
+	"stack:*:*":    true,
+
+	// The op-writable KV store. `read` lists a namespace's keys and reads
+	// allowances; `write` sets and deletes allowances.
+	"kv:*:read":  true,
+	"kv:*:write": true,
+	"kv:*:*":     true,
+
+	// The inspect inlet: asking the tenant's own _inspect ops for state
+	// cards.
+	"inspect:*:read": true,
+	"inspect:*:*":    true,
+
 	// Hostname routing (claim, revoke, challenge, verify all gated
 	// by this single capability — they're all "manipulate the
 	// tenant_hostnames table for this tenant").

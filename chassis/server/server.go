@@ -2623,6 +2623,19 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	pu.Handle([]byte("txco://basic-auth-encode"), event.OpsHandlerFunc(ops.BasicAuthEncode))
 	pu.Handle([]byte("txco://basic-auth-verify"), event.OpsHandlerFunc(ops.BasicAuthVerify))
 
+	// Signed claims: sign with an Ed25519 key from the secret store,
+	// publish its public half, check a token against a key set. The same
+	// secret splice as the ops above; they live in this package because
+	// sign reads a node setting (--jwt-sign-max-ttl). See jwt_ops.go.
+	jwtD, jwtDepsErr := newJWTDeps(conf)
+	if jwtDepsErr != nil {
+		cancel()
+		return ctx, nil, jwtDepsErr
+	}
+	pu.Handle([]byte("txco://jwt/sign"), jwtHandler(jwtD, "txco://jwt/sign", jwtSign, jwtSignDefaultInto))
+	pu.Handle([]byte("txco://jwt/jwks"), jwtHandler(jwtD, "txco://jwt/jwks", jwtJWKS, jwtJWKSDefaultInto))
+	pu.Handle([]byte("txco://jwt/verify"), jwtHandler(jwtD, "txco://jwt/verify", jwtVerify, jwtVerifyDefaultInto))
+
 	// Envelope-shape core ops. `txco://copy` is the path→path
 	// primitive that closes the "txcl SET RHS is literal-only" gap
 	// (same reason `txco://route` exists in Go). `txco://web-render`

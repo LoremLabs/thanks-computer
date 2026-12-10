@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/loremlabs/thanks-computer/chassis/auth"
@@ -213,5 +214,29 @@ func TestValidateCapabilitiesWhitelist(t *testing.T) {
 	bad := []string{"opstack:*:read", "made:*:up"}
 	if err := ValidateCapabilities(bad); !errors.Is(err, ErrUnknownCapability) {
 		t.Errorf("expected ErrUnknownCapability for unknown; got %v", err)
+	}
+}
+
+// TestOwnerCapabilitiesAreKnown — everything a tenant's owner holds can be
+// named where a capability list is validated (an invitation, a platform
+// token's txco_caps). Three of the owner's families were once missing from
+// KnownCapabilities, so an owner could not hand on what it held.
+func TestOwnerCapabilitiesAreKnown(t *testing.T) {
+	owner := auth.TenantOwnerCaps()
+	if err := ValidateCapabilities(owner); err != nil {
+		t.Fatalf("an owner capability is not in KnownCapabilities: %v", err)
+	}
+	parsed, err := ParseCapabilities(strings.Join(owner, ","))
+	if err != nil || len(parsed) != len(owner) {
+		t.Fatalf("ParseCapabilities(owner) = %v err=%v", parsed, err)
+	}
+	// And the narrower forms the admin handlers check.
+	for _, c := range []string{"stack:*:read", "kv:*:read", "kv:*:write", "inspect:*:read"} {
+		if !KnownCapabilities[c] {
+			t.Errorf("%s is checked by a handler and missing from KnownCapabilities", c)
+		}
+		if !Covers(owner, c) {
+			t.Errorf("an owner does not cover %s", c)
+		}
 	}
 }

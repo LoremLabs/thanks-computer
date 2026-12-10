@@ -30,6 +30,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/filecas"
 	chnotebook "github.com/loremlabs/thanks-computer/chassis/notebook"
 	"github.com/loremlabs/thanks-computer/chassis/ocitoken"
+	"github.com/loremlabs/thanks-computer/chassis/oidc"
 	"github.com/loremlabs/thanks-computer/chassis/processor"
 	"github.com/loremlabs/thanks-computer/chassis/room"
 	"github.com/loremlabs/thanks-computer/chassis/server/admin/ui"
@@ -140,16 +141,20 @@ type Controller struct {
 	devEnrollSecret  string
 	devEnrollAutoGen bool
 
-	// oauthIssuer / oauthAudience / oauthJWKS configure POST
-	// /auth/oauth/enroll (cloud OIDC-bootstrap enrollment). Empty issuer
-	// ⇒ the endpoint is disabled (open-core default: no external issuer
-	// is trusted until an operator opts in; the hosted product seeds the
-	// canonical issuer at the service layer). oauthJWKS is an
-	// auto-refreshing cached key set resolved from the issuer's discovery
-	// doc — see resolveOAuthIssuer.
+	// oauthIssuer / oauthAudience are the issuer for people, from the
+	// --cloud-oauth-issuer / --cloud-oauth-audience settings, for POST
+	// /auth/oauth/enroll (cloud OIDC-bootstrap enrollment). Empty in
+	// open-core: no external issuer is trusted until an operator opts in;
+	// the hosted product seeds the canonical issuer at the service layer.
+	// Platform issuers are rows, not fields (oauth_verify.go). oauthKeys
+	// pins the people issuer's key set so nothing is fetched; only tests
+	// set it. oauthVerifier checks tokens from both kinds, built on first
+	// use by idTokens.
 	oauthIssuer   string
 	oauthAudience string
-	oauthJWKS     jwk.Set
+	oauthKeys     jwk.Set
+	oauthOnce     sync.Once
+	oauthVerifier *oidc.Verifier
 
 	// registrySigner mints package-registry tokens for POST
 	// /v1/tenants/{t}/registry/token; nil ⇒ the endpoint answers 404 (the
@@ -305,12 +310,13 @@ func (c *Controller) Start() {
 	r.Handle("/auth/invitations/consume",
 		throttled(http.HandlerFunc(c.handleConsumeInvitation))).Methods(http.MethodPost)
 	// Cloud OIDC-bootstrap enrollment — a third unsigned credential-mint
-	// sibling, registered only when an issuer is configured (open-core
-	// default is disabled; the hosted product seeds the issuer). Shares
-	// the same per-IP throttle as the two above.
+	// sibling. Always registered, because an operator can list a platform
+	// issuer while the chassis runs; the handler answers 404 until some
+	// issuer is trusted (open-core default: none). Shares the same per-IP
+	// throttle as the two above.
+	r.Handle("/auth/oauth/enroll",
+		throttled(http.HandlerFunc(c.handleOAuthEnroll))).Methods(http.MethodPost)
 	if c.oauthIssuer != "" {
-		r.Handle("/auth/oauth/enroll",
-			throttled(http.HandlerFunc(c.handleOAuthEnroll))).Methods(http.MethodPost)
 		// Signing back in after an admin-UI sign-out: clears the actor's
 		// re-auth marker and nothing else (oauth_reauth.go).
 		r.Handle("/auth/oauth/reauth",
@@ -422,6 +428,11 @@ func (c *Controller) Start() {
 	// (`txco <name> ...` → POST /v1/cli) and the server runs the registered
 	// command for args[0]. Unknown commands 404 (open core registers none);
 	// known commands require super-admin. Overlays register commands via clicmd.
+	// Platform issuers: who else may sign the id_tokens enroll accepts.
+	// super_admin; see issuer_endpoints.go.
+	protected.HandleFunc("/v1/issuers", c.handleListIssuers).Methods(http.MethodGet)
+	protected.HandleFunc("/v1/issuers", c.handleCreateIssuer).Methods(http.MethodPost)
+	protected.HandleFunc("/v1/issuers/set", c.handleSetIssuer).Methods(http.MethodPost)
 	protected.HandleFunc("/v1/cli", c.handleCLIExec).Methods(http.MethodPost)
 	protected.HandleFunc("/v1/cli", c.handleCLIList).Methods(http.MethodGet)
 	// Demo execution-hop endpoints — registered only under --demo-mode

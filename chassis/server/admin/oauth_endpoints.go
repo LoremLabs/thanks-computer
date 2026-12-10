@@ -57,7 +57,7 @@ var oauthSlugRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 // (first enroll: the user names it via a 409+suggestion round-trip) → enroll
 // the key as a tenant_owner actor → return the chassis profile fields.
 func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
-	if c.oauthIssuer == "" {
+	if !c.oauthEnabled(r.Context()) {
 		writeJSONError(w, http.StatusNotFound, "not_found", map[string]any{
 			"hint": "cloud OAuth enrollment is not enabled on this chassis",
 		})
@@ -72,15 +72,17 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The id_token is the credential. Verify signature + iss + exp (+ aud)
-	// against the configured issuer's JWKS. NEVER log the raw token.
-	sub, err := c.verifyOAuthIDToken(r.Context(), req.IDToken)
+	// The id_token is the credential. Verify signature + iss + exp + aud
+	// against the keys of the trusted issuer it names. NEVER log the raw
+	// token.
+	idt, err := c.verifyOAuthIDToken(r.Context(), req.IDToken)
 	if err != nil {
 		writeJSONError(w, http.StatusUnauthorized, "invalid_token", map[string]any{
 			"hint": "id_token failed verification",
 		})
 		return
 	}
+	sub := idt.Subject
 
 	pubKey, err := decodeEd25519PubKey(req.PublicKey)
 	if err != nil {
@@ -90,14 +92,44 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	issuer := c.oauthIssuer
+	// The issuer the token named, not a setting: (issuer, sub) is the
+	// identity, so one issuer's subjects never reach another's tenants.
+	issuer := idt.Issuer
+
+	// A person's key becomes its tenant's owner. A platform's token says
+	// what its key gets, and must first pass the checks in
+	// oauth_platform.go.
+	grant := enrollGrant{Caps: auth.TenantOwnerCaps(), Label: req.Label}
+	var platform *platformToken
+	if idt.Platform != nil {
+		pt, refusal := c.checkPlatformToken(idt, pubKey, req.Label)
+		if refusal != nil {
+			refusal.write(w)
+			return
+		}
+		platform, grant = pt, pt.grant
+	}
+	// spend marks a platform's token used. Each path calls it once, last.
+	spend := func() bool {
+		if platform == nil {
+			return true
+		}
+		if refusal := c.spendPlatformToken(r.Context(), idt, platform); refusal != nil {
+			refusal.write(w)
+			return false
+		}
+		return true
+	}
 
 	tenantID, err := c.registry.LookupOIDCSubject(r.Context(), issuer, sub)
 	switch {
 	case err == nil:
 		// Returning identity (same machine or a new key): enroll into the
 		// existing tenant. Any tenant_slug in the request is ignored.
-		c.oauthEnrollIntoTenant(w, r, tenantID, sub, pubKey, req.Label)
+		if !spend() {
+			return
+		}
+		c.oauthEnrollIntoTenant(w, r, tenantID, idt, pubKey, grant)
 		return
 	case errors.Is(err, registry.ErrNotFound):
 		// First enroll — fall through to slug selection.
@@ -106,19 +138,38 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// First enroll: the user names their space.
+	// First enroll. A platform creates a tenant only inside its quota.
+	if idt.Platform != nil {
+		if refusal := c.platformQuota(r.Context(), idt.Platform); refusal != nil {
+			refusal.write(w)
+			return
+		}
+	}
+
+	// The user names their space.
 	slug := strings.ToLower(strings.TrimSpace(req.TenantSlug))
 	if slug == "" {
 		writeJSONError(w, http.StatusConflict, "tenant_slug_required", map[string]any{
-			"suggested_tenant_slug": c.freeSlugSuggestion(r.Context(), suggestSlug(sub)),
+			"suggested_tenant_slug": c.slugSuggestion(r.Context(), idt, suggestSlug(sub)),
 		})
 		return
 	}
 	if tenants.ReservedSlug(slug) || !oauthSlugRe.MatchString(slug) {
 		writeJSONError(w, http.StatusConflict, "tenant_slug_invalid", map[string]any{
 			"slug":                  slug,
-			"suggested_tenant_slug": c.freeSlugSuggestion(r.Context(), suggestSlug(sub)),
+			"suggested_tenant_slug": c.slugSuggestion(r.Context(), idt, suggestSlug(sub)),
 			"hint":                  "slug must be a lowercase DNS label (a-z, 0-9, hyphen), not _-prefixed",
+		})
+		return
+	}
+	// A platform's tenants are recognizable as its own, and it cannot take a
+	// name a person would want: every slug carries the issuer's prefix.
+	if is := idt.Platform; is != nil && (!strings.HasPrefix(slug, is.SlugPrefix) || len(slug) == len(is.SlugPrefix)) {
+		writeJSONError(w, http.StatusConflict, "tenant_slug_invalid", map[string]any{
+			"slug":                  slug,
+			"slug_prefix":           is.SlugPrefix,
+			"suggested_tenant_slug": c.slugSuggestion(r.Context(), idt, slug),
+			"hint":                  "a tenant this issuer creates must have a slug that starts with its prefix",
 		})
 		return
 	}
@@ -127,7 +178,7 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 	if tenants.PlatformSlug(slug) {
 		writeJSONError(w, http.StatusConflict, "tenant_slug_reserved", map[string]any{
 			"slug":                  slug,
-			"suggested_tenant_slug": c.freeSlugSuggestion(r.Context(), suggestSlug(sub)),
+			"suggested_tenant_slug": c.slugSuggestion(r.Context(), idt, suggestSlug(sub)),
 			"hint":                  "that name is reserved",
 		})
 		return
@@ -135,7 +186,7 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 	if _, err := c.tenants.LookupBySlug(r.Context(), slug); err == nil {
 		writeJSONError(w, http.StatusConflict, "tenant_slug_taken", map[string]any{
 			"slug":                  slug,
-			"suggested_tenant_slug": c.freeSlugSuggestion(r.Context(), slug),
+			"suggested_tenant_slug": c.slugSuggestion(r.Context(), idt, slug),
 		})
 		return
 	} else if !errors.Is(err, tenants.ErrNotFound) {
@@ -150,6 +201,11 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 	// learns about the tenant, and replicas 404 its hostnames (the data-plane
 	// resolver JOINs tenant_hostnames → tenants). Fleet-disabled (--feed-sink=nop)
 	// degrades to a plain tx create with no event, same as handleCreateTenant.
+	// Every refusal the caller could fix is behind us: spend the token.
+	if !spend() {
+		return
+	}
+
 	newTenantID := "tnt_" + hxid.NewTimeSort().String()
 	t := tenants.Tenant{TenantID: newTenantID, Slug: slug, CreatedAt: time.Now().UTC()}
 
@@ -182,6 +238,13 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if err := c.tenants.CreateTx(r.Context(), tx, t); err != nil {
+		// The lookup above races a concurrent create; the UNIQUE backstop
+		// on tenants.slug catches the loser. The same 409 the lookup
+		// gives, as handleCreateTenant answers, not a 500.
+		if c.dia().IsUniqueViolationGeneric(err) {
+			writeJSONError(w, http.StatusConflict, "tenant_slug_taken", map[string]any{"slug": slug})
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "create_tenant", map[string]any{"err": err.Error()})
 		return
 	}
@@ -208,7 +271,7 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 			// Enroll into the tenant it created (ours becomes an orphan slug,
 			// acceptable for v1).
 			if existing, lerr := c.registry.LookupOIDCSubject(r.Context(), issuer, sub); lerr == nil {
-				c.oauthEnrollIntoTenant(w, r, existing, sub, pubKey, req.Label)
+				c.oauthEnrollIntoTenant(w, r, existing, idt, pubKey, grant)
 				return
 			}
 		}
@@ -216,14 +279,19 @@ func (c *Controller) handleOAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c.oauthEnrollIntoTenant(w, r, newTenantID, sub, pubKey, req.Label)
+	c.oauthEnrollIntoTenant(w, r, newTenantID, idt, pubKey, grant)
 }
 
 // oauthEnrollIntoTenant enrolls (or idempotently locates) the public key as an
-// actor in tenantID, grants the tenant_owner membership, and writes the
+// actor in tenantID, grants it a membership with grant's capabilities (the
+// tenant owner's, unless a platform's token named fewer), and writes the
 // response. Shared by the first-enroll and returning-identity paths.
-func (c *Controller) oauthEnrollIntoTenant(w http.ResponseWriter, r *http.Request, tenantID, sub string, pubKey ed25519.PublicKey, label string) {
-	caps := auth.TenantOwnerCaps()
+//
+// The membership is an upsert: a key that is already a member gets these
+// capabilities in place of the ones it had, and a revoked membership comes
+// back. That is intended. The token is the authority for what its key holds.
+func (c *Controller) oauthEnrollIntoTenant(w http.ResponseWriter, r *http.Request, tenantID string, idt *verifiedIDToken, pubKey ed25519.PublicKey, grant enrollGrant) {
+	caps, label, sub := grant.Caps, grant.Label, idt.Subject
 
 	slug := ""
 	if t, err := c.tenants.Lookup(r.Context(), tenantID); err == nil && t != nil {
@@ -300,6 +368,7 @@ func (c *Controller) oauthEnrollIntoTenant(w http.ResponseWriter, r *http.Reques
 
 	// id_token is intentionally NOT logged (bearer secret).
 	c.pu.Logger.Info("oauth-enrolled actor",
+		zap.String("issuer", idt.Issuer),
 		zap.String("subject", sub),
 		zap.String("actor_id", actorID),
 		zap.String("key_id", keyID),

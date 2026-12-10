@@ -64,7 +64,7 @@ type Config struct {
 	AuthMode                     string   `id:"auth-mode" default:"both" desc:"Admin API authentication mode: {basic, signed, both} (both)"`
 	AdminAllowOpen               bool     `id:"admin-allow-open" default:"false" desc:"Allow the admin API to run WITHOUT authentication (grants admin:all to any caller) when no --admin-user/--admin-pass are set and --auth-mode is basic/both. Off by default → fail closed. Implied true when --env starts with 'dev' (local convenience). NEVER enable in a network-reachable production environment. (false)"`
 	AuthDevEnrollSecret          string   `id:"auth-dev-enroll-secret" default:"" desc:"When set on a non-prod chassis, enables POST /auth/dev/enroll. NEVER set this in production."`
-	CloudOAuthIssuer             string   `id:"cloud-oauth-issuer" default:"" desc:"OIDC issuer URL whose id_tokens this chassis trusts for POST /auth/oauth/enroll; its discovery doc resolves the JWKS (oidc-provider /jwks fallback). Empty (default) disables the endpoint — open-core trusts no external issuer until an operator opts in."`
+	CloudOAuthIssuer             string   `id:"cloud-oauth-issuer" default:"" desc:"OIDC issuer URL whose id_tokens this chassis trusts for POST /auth/oauth/enroll; its discovery doc resolves the JWKS (oidc-provider /jwks fallback). This is the issuer for people; a platform's issuer is added with txco admin issuer add. Empty (default) trusts no issuer for people, and with no platform issuer either the endpoint answers 404 — open-core trusts no external issuer until an operator opts in."`
 	CloudOAuthAudience           string   `id:"cloud-oauth-audience" default:"" desc:"When set, the id_token aud must contain this value (the OAuth client_id). Empty skips the aud check."`
 	CloudChassisURL              string   `id:"cloud-chassis-url" default:"" desc:"Public admin BASE URL echoed to OAuth-enrolled clients in chassis_url (written to the CLI profile). Empty defaults to the request scheme+host."`
 	RegistryTokenKeyPath         string   `id:"registry-token-key" default:"" desc:"Path to the PEM ECDSA P-256 private key (PKCS#8 or SEC1) that signs package-registry tokens (POST /v1/tenants/{t}/registry/token). The endpoint is enabled only when the key, the certificate, --registry-token-issuer and --registry-token-service are all set. Empty (default) disables it."`
@@ -251,6 +251,7 @@ type Config struct {
 	WebSearchConcurrency         int      `id:"web-search-concurrency" default:"16" desc:"txco://web/search requests in flight on this node, across tenants; a call waits for a slot until its deadline (16)."`
 	WebSearchTenantConcurrency   int      `id:"web-search-tenant-concurrency" default:"4" desc:"txco://web/search calls one tenant may have in flight on this node; one more fails at once with txco_web_busy (4)."`
 	WebSearchRatePerMin          int      `id:"web-search-rate-per-min" default:"60" desc:"txco://web/search calls one tenant may start per minute on this node; more fail with txco_web_rate_limited. 0 = unlimited (60)."`
+	JWTSignMaxTTL                string   `id:"jwt-sign-max-ttl" default:"1h" desc:"Longest a token txco://jwt/sign makes may live; a WITH ttl over it fails with txco_jwt_ttl_too_long. A signed token is a bearer credential, so keep this short. (1h)"`
 	WebFeed                      bool     `id:"web-feed" default:"true" desc:"Serve txco://web/feed. Off, the op answers txco_feed_disabled and fetches nothing. (true)"`
 	WebFeedTimeout               string   `id:"web-feed-timeout" default:"5s" desc:"Ceiling on one txco://web/feed call: the fetch (dial, TLS, redirects, headers, body) and the read together; the op's own deadline can only shorten it (5s)."`
 	WebFeedMaxBytes              int      `id:"web-feed-max-bytes" default:"3145728" desc:"Largest document txco://web/feed downloads; a longer body fails with txco_feed_response_too_large and nothing is read (3145728, 3MiB)."`
@@ -795,6 +796,9 @@ func Load() (Config, error) {
 	}
 	if config.WebSearchConcurrency <= 0 || config.WebSearchTenantConcurrency <= 0 || config.WebSearchRatePerMin < 0 {
 		log.Fatalf("--web-search-concurrency and -tenant-concurrency must be positive, and -rate-per-min not negative")
+	}
+	if d, err := time.ParseDuration(config.JWTSignMaxTTL); err != nil || d <= 0 {
+		log.Fatalf("unable to parse --jwt-sign-max-ttl %q (want a positive duration)", config.JWTSignMaxTTL)
 	}
 	if d, err := time.ParseDuration(config.WebFeedTimeout); err != nil || d <= 0 {
 		log.Fatalf("unable to parse --web-feed-timeout %q (want a positive duration)", config.WebFeedTimeout)

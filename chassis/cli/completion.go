@@ -263,10 +263,20 @@ var adminTenantChildren = []node{
 	{Name: "limits", Desc: "Set a tenant's admission limits", Flags: []string{"rate", "burst", "concurrency", "addr", "target", "user", "pass", "profile", "yes"}},
 }
 
+// adminIssuerChildren mirrors runAdminIssuer in chassis/cli/admin_issuer.go.
+var adminIssuerChildren = []node{
+	{Name: "list", Desc: "The token issuers trusted for enrollment", Aliases: []string{"ls"}, Flags: []string{"json", "addr", "target", "user", "pass", "profile"}},
+	{Name: "add", Desc: "Trust a platform's token issuer", Flags: []string{"audience", "prefix", "quota", "token-seconds", "key-claim", "jwks-uri", "addr", "target", "user", "pass", "profile", "yes"}},
+	{Name: "set", Desc: "Change a platform issuer's settings", Flags: []string{"audience", "prefix", "quota", "token-seconds", "key-claim", "jwks-uri", "addr", "target", "user", "pass", "profile", "yes"}},
+	{Name: "disable", Desc: "Stop trusting a platform issuer's tokens", Flags: []string{"addr", "target", "user", "pass", "profile", "yes"}},
+	{Name: "enable", Desc: "Trust a disabled platform issuer again", Flags: []string{"addr", "target", "user", "pass", "profile", "yes"}},
+}
+
 // adminChildren mirrors the Dispatch switch in chassis/cli/admin.go:runAdmin.
 var adminChildren = []node{
 	{Name: "resync", Desc: "Re-emit a tenant's control-plane state to the fleet"},
 	{Name: "tenant", Desc: "A tenant's admission: show, suspend/resume, limits", Children: adminTenantChildren},
+	{Name: "issuer", Desc: "Platform token issuers trusted for enrollment", Aliases: []string{"issuers"}, Children: adminIssuerChildren},
 }
 
 // cliCommandTree is the authoritative root. Every non-hidden top-level

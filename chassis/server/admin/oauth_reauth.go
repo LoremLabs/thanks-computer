@@ -61,13 +61,17 @@ func (c *Controller) handleOAuthReauth(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body", map[string]any{"err": err.Error()})
 		return
 	}
-	sub, err := c.verifyOAuthIDToken(r.Context(), req.IDToken)
-	if err != nil {
+	// Signing back in is a person's: the marker it clears is set by an
+	// admin-UI sign-out. A platform's token is not a login, so it is
+	// refused as any other untrusted token is.
+	idt, err := c.verifyOAuthIDToken(r.Context(), req.IDToken)
+	if err != nil || idt.Platform != nil {
 		writeJSONError(w, http.StatusUnauthorized, "invalid_token", map[string]any{
 			"hint": "id_token failed verification",
 		})
 		return
 	}
+	sub := idt.Subject
 	pubKey, err := decodeEd25519PubKey(req.PublicKey)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid public key", map[string]any{

@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -44,9 +46,16 @@ func TestOpenIdentityDB(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("create on the opened store: %v", err)
 	}
+	// Head is the number of migrations shipped, read from the tree so this
+	// does not go stale each time one is added (it sat at "8" through two).
+	shipped, err := fs.ReadDir(dbschemas.FS, "schema/sqlite/auth")
+	if err != nil {
+		t.Fatalf("read migrations: %v", err)
+	}
+	head := strconv.Itoa(len(shipped))
 	var changeset string
-	if err := db.QueryRow(`SELECT val FROM varvals WHERE var = 'txco-db-changeset-auth'`).Scan(&changeset); err != nil || changeset != "8" {
-		t.Errorf("changeset = %q err=%v", changeset, err)
+	if err := db.QueryRow(`SELECT val FROM varvals WHERE var = 'txco-db-changeset-auth'`).Scan(&changeset); err != nil || changeset != head {
+		t.Errorf("changeset = %q err=%v, want %s", changeset, err, head)
 	}
 	_ = db.Close()
 

@@ -42,7 +42,27 @@ const MaxTokenBytes = 16 << 10
 type Trust struct {
 	Issuer    string
 	Audiences []string
+
+	// JWKSURI, when set, is where the issuer's keys are, and no discovery
+	// document is read. It is an operator's to set, like Issuer.
+	JWKSURI string
+	// LegacyJWKS falls back to <issuer>/jwks when discovery fails, for an
+	// issuer that serves its keys there and no discovery document.
+	LegacyJWKS bool
+	// AnyAudience accepts a token whatever its aud. It exists for the one
+	// operator setting that may name an issuer and no audience
+	// (--cloud-oauth-issuer); a list of issuers never sets it.
+	AnyAudience bool
+	// Keys, when set, is the issuer's key set, and nothing is fetched.
+	Keys jwk.Set
 }
+
+// Lookup resolves an issuer when a token names it: the Trust to verify the
+// token under, or false for an issuer that is not trusted. issuer arrives
+// with no trailing slash and comes from an unverified token, so a Lookup
+// only ever selects among issuers an operator listed. An error means the
+// list could not be read, and the token is refused.
+type Lookup func(ctx context.Context, issuer string) (Trust, bool, error)
 
 // ParseTrust reads `ISSUER=AUD[|AUD…]` entries, as a node flag carries
 // them (`https://auth.ident.agency=pause`). Blank entries are skipped. An
@@ -83,6 +103,12 @@ func ParseTrust(entries []string) ([]Trust, error) {
 	}
 	return out, nil
 }
+
+// NormalizeIssuer is the check an operator-supplied issuer must pass before
+// it is trusted: a URL with no query, fragment or credentials, over https,
+// or over http only on a loopback address. It returns the issuer with no
+// trailing slash, which is the form a Trust and a Lookup carry.
+func NormalizeIssuer(raw string) (string, error) { return normalizeIssuer(raw) }
 
 func normalizeIssuer(raw string) (string, error) {
 	iss := strings.TrimRight(strings.TrimSpace(raw), "/")
@@ -133,16 +159,28 @@ var (
 // and fetched again (at most once a minute) when a token names a key id
 // the cached set lacks, which is what a key rotation looks like.
 type Verifier struct {
-	ctx     context.Context
-	hc      *http.Client
-	cache   *jwk.Cache
+	ctx   context.Context
+	hc    *http.Client
+	cache *jwk.Cache
+	now   func() time.Time
+
+	// lookup, when set, resolves issuers at verification time; issuers then
+	// holds only the key state of the ones seen. Otherwise issuers is the
+	// fixed list from NewVerifier.
+	lookup Lookup
+
+	mu      sync.Mutex // guards issuers when lookup is set
 	issuers map[string]*issuer
-	now     func() time.Time
 }
 
+// issuer is one trusted issuer as a token is verified under it: the Trust
+// in force, and the key state, which outlives a change of audiences.
 type issuer struct {
 	trust Trust
+	keys  *keyState
+}
 
+type keyState struct {
 	mu          sync.Mutex
 	jwksURI     string // "" until discovered
 	set         jwk.Set
@@ -169,42 +207,103 @@ func NewVerifier(ctx context.Context, trusts []Trust, hc *http.Client) *Verifier
 		issuers: map[string]*issuer{}, now: time.Now,
 	}
 	for _, t := range trusts {
-		v.issuers[t.Issuer] = &issuer{trust: t}
+		v.issuers[t.Issuer] = &issuer{trust: t, keys: &keyState{}}
 	}
 	return v
 }
 
-// Trusts reports how many issuers the verifier accepts; 0 means it
-// refuses everything.
-func (v *Verifier) Trusts() int { return len(v.issuers) }
+// NewLookupVerifier verifies tokens from whichever issuers lookup trusts
+// at the moment a token arrives, so the list can change while the node
+// runs. Key sets are cached per issuer as for NewVerifier, and fetched
+// again when an issuer's key source changes.
+func NewLookupVerifier(ctx context.Context, lookup Lookup, hc *http.Client) *Verifier {
+	v := NewVerifier(ctx, nil, hc)
+	v.lookup = lookup
+	return v
+}
+
+// Trusts reports how many issuers a NewVerifier verifier accepts; 0 means
+// it refuses everything. A NewLookupVerifier verifier reports 0: its list
+// is its Lookup's to count.
+func (v *Verifier) Trusts() int {
+	if v.lookup != nil {
+		return 0
+	}
+	return len(v.issuers)
+}
+
+// resolve returns the issuer entry a token naming iss is verified under.
+func (v *Verifier) resolve(ctx context.Context, iss string) (*issuer, error) {
+	key := strings.TrimRight(iss, "/")
+	if v.lookup == nil {
+		e, ok := v.issuers[key]
+		if !ok {
+			return nil, ErrUntrustedIssuer
+		}
+		return e, nil
+	}
+	t, ok, err := v.lookup(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("%w: issuer list unavailable", ErrKeys)
+	}
+	if !ok {
+		return nil, ErrUntrustedIssuer
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	cur, seen := v.issuers[t.Issuer]
+	if seen && cur.trust.JWKSURI == t.JWKSURI && cur.trust.LegacyJWKS == t.LegacyJWKS && cur.trust.Keys == t.Keys {
+		// The same key source: keep its fetched keys, under the audiences
+		// the list names now.
+		e := &issuer{trust: t, keys: cur.keys}
+		v.issuers[t.Issuer] = e
+		return e, nil
+	}
+	e := &issuer{trust: t, keys: &keyState{}}
+	v.issuers[t.Issuer] = e
+	return e, nil
+}
 
 // Verify checks raw and returns its claims. Every failure wraps one of the
 // Err values above.
 func (v *Verifier) Verify(ctx context.Context, raw string) (Claims, error) {
+	c, _, err := v.VerifyToken(ctx, raw)
+	return c, err
+}
+
+// VerifyToken is Verify for a caller that also acts on the token's other
+// claims, and it returns the verified token beside them. Nothing in the
+// token is to be trusted when err is not nil. A caller that logs or stores
+// anything from the token answers for what is in it: an id_token may carry
+// personal data, which is why Claims leaves it out.
+func (v *Verifier) VerifyToken(ctx context.Context, raw string) (Claims, jwt.Token, error) {
 	if raw == "" || len(raw) > MaxTokenBytes {
-		return Claims{}, ErrMalformed
+		return Claims{}, nil, ErrMalformed
 	}
 	// Read iss and kid unverified, only to pick the issuer and key: nothing
 	// is trusted until the signature checks.
 	peek, err := jwt.ParseInsecure([]byte(raw))
 	if err != nil {
-		return Claims{}, ErrMalformed
+		return Claims{}, nil, ErrMalformed
 	}
-	iss, ok := v.issuers[strings.TrimRight(peek.Issuer(), "/")]
-	if !ok || peek.Issuer() != iss.trust.Issuer {
-		return Claims{}, ErrUntrustedIssuer
+	iss, err := v.resolve(ctx, peek.Issuer())
+	if err != nil {
+		return Claims{}, nil, err
+	}
+	if peek.Issuer() != iss.trust.Issuer {
+		return Claims{}, nil, ErrUntrustedIssuer
 	}
 	msg, err := jws.Parse([]byte(raw))
 	if err != nil || len(msg.Signatures()) != 1 {
-		return Claims{}, ErrMalformed
+		return Claims{}, nil, ErrMalformed
 	}
 	kid := msg.Signatures()[0].ProtectedHeaders().KeyID()
 	if kid == "" {
-		return Claims{}, fmt.Errorf("%w: no kid", ErrInvalid)
+		return Claims{}, nil, fmt.Errorf("%w: no kid", ErrInvalid)
 	}
 	set, err := v.keys(ctx, iss, kid)
 	if err != nil {
-		return Claims{}, err
+		return Claims{}, nil, err
 	}
 	tok, err := jwt.Parse([]byte(raw),
 		jwt.WithContext(ctx),
@@ -219,7 +318,7 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Claims, error) {
 	if err != nil {
 		// jwx names the failed check ("exp" not satisfied, could not
 		// verify message…), never the token's content.
-		return Claims{}, fmt.Errorf("%w: %s", ErrInvalid, err.Error())
+		return Claims{}, nil, fmt.Errorf("%w: %s", ErrInvalid, err.Error())
 	}
 	aud := ""
 	for _, want := range iss.trust.Audiences {
@@ -229,22 +328,32 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Claims, error) {
 			}
 		}
 	}
-	if aud == "" {
-		return Claims{}, ErrAudience
+	if aud == "" && !iss.trust.AnyAudience {
+		return Claims{}, nil, ErrAudience
 	}
-	return Claims{Issuer: iss.trust.Issuer, Subject: tok.Subject(), Audience: aud, Expiry: tok.Expiration()}, nil
+	return Claims{Issuer: iss.trust.Issuer, Subject: tok.Subject(), Audience: aud, Expiry: tok.Expiration()}, tok, nil
 }
 
 // keys returns iss's key set, discovering it on first use and refreshing
 // it once when kid is missing from it.
 func (v *Verifier) keys(ctx context.Context, iss *issuer, kid string) (jwk.Set, error) {
-	iss.mu.Lock()
-	defer iss.mu.Unlock()
-	if iss.set == nil {
-		if !iss.triedAt.IsZero() && v.now().Sub(iss.triedAt) < retryAfter {
+	if iss.trust.Keys != nil {
+		return iss.trust.Keys, nil
+	}
+	ks := iss.keys
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if ks.set == nil {
+		if !ks.triedAt.IsZero() && v.now().Sub(ks.triedAt) < retryAfter {
 			return nil, fmt.Errorf("%w: discovery failed recently", ErrKeys)
 		}
-		uri, err := DiscoverJWKS(ctx, v.hc, iss.trust.Issuer)
+		uri, err := iss.trust.JWKSURI, error(nil)
+		if uri == "" {
+			uri, err = DiscoverJWKS(ctx, v.hc, iss.trust.Issuer)
+			if err != nil && iss.trust.LegacyJWKS {
+				uri, err = iss.trust.Issuer+"/jwks", nil
+			}
+		}
 		if err == nil {
 			err = v.cache.Register(uri, jwk.WithHTTPClient(v.hc), jwk.WithMinRefreshInterval(15*time.Minute))
 		}
@@ -254,18 +363,32 @@ func (v *Verifier) keys(ctx context.Context, iss *issuer, kid string) (jwk.Set, 
 			_, err = v.cache.Refresh(ctx, uri)
 		}
 		if err != nil {
-			iss.triedAt = v.now()
+			ks.triedAt = v.now()
 			return nil, fmt.Errorf("%w: %s", ErrKeys, err.Error())
 		}
-		iss.jwksURI, iss.set, iss.refreshedAt = uri, jwk.NewCachedSet(v.cache, uri), v.now()
+		ks.jwksURI, ks.set, ks.refreshedAt = uri, jwk.NewCachedSet(v.cache, uri), v.now()
 	}
-	if _, ok := iss.set.LookupKeyID(kid); !ok && v.now().Sub(iss.refreshedAt) >= retryAfter {
-		iss.refreshedAt = v.now()
+	if _, ok := ks.set.LookupKeyID(kid); !ok && v.now().Sub(ks.refreshedAt) >= retryAfter {
+		ks.refreshedAt = v.now()
 		// A failed refresh leaves the cached set; the signature check then
 		// fails on the unknown kid, which is the right answer.
-		_, _ = v.cache.Refresh(ctx, iss.jwksURI)
+		_, _ = v.cache.Refresh(ctx, ks.jwksURI)
 	}
-	return iss.set, nil
+	return ks.set, nil
+}
+
+// CheckJWKSURI is the rule a key-set address must pass, whether an operator
+// gave it or a discovery document did: https, or http on a loopback address
+// when the issuer itself is an http one.
+func CheckJWKSURI(issuer, uri string) error {
+	u, err := url.Parse(uri)
+	if err != nil || u.Host == "" {
+		return errors.New("no usable jwks_uri")
+	}
+	if u.Scheme != "https" && (u.Scheme != "http" || !strings.HasPrefix(issuer, "http://") || !isLoopback(u.Hostname())) {
+		return fmt.Errorf("jwks_uri %s is not https", uri)
+	}
+	return nil
 }
 
 // DiscoverJWKS reads issuer's discovery document for its jwks_uri. The
@@ -298,12 +421,8 @@ func DiscoverJWKS(ctx context.Context, hc *http.Client, issuer string) (string, 
 	if strings.TrimRight(doc.Issuer, "/") != strings.TrimRight(issuer, "/") {
 		return "", fmt.Errorf("discovery: document names issuer %q", doc.Issuer)
 	}
-	u, err := url.Parse(doc.JwksURI)
-	if err != nil || u.Host == "" {
-		return "", errors.New("discovery: no usable jwks_uri")
-	}
-	if u.Scheme != "https" && (u.Scheme != "http" || !strings.HasPrefix(issuer, "http://") || !isLoopback(u.Hostname())) {
-		return "", fmt.Errorf("discovery: jwks_uri %s is not https", doc.JwksURI)
+	if err := CheckJWKSURI(issuer, doc.JwksURI); err != nil {
+		return "", fmt.Errorf("discovery: %w", err)
 	}
 	return doc.JwksURI, nil
 }

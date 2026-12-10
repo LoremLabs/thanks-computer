@@ -146,6 +146,16 @@ chassis as `{commands: [{name, summary}]}`, to a super-admin; the tenant's own
 are at `GET /v1/tenants/{t}/cli`. The `txco` help menu shows them from a
 cache it refreshes at sign-in, on `whoami`, and after such a command runs.
 
+Platform issuers are super-admin too: `GET /v1/issuers` lists the token
+issuers `POST /auth/oauth/enroll` trusts, `POST /v1/issuers` adds one, and
+`POST /v1/issuers/set` changes one, each naming it by `issuer` in the body.
+A platform issuer signs tokens for its own subjects; a subject's first enroll
+creates a tenant whose slug starts with the issuer's `slug_prefix`, up to its
+`tenant_quota`. The issuer for people is the `--cloud-oauth-issuer` setting:
+the list shows it with `source: "settings"` and these routes refuse to change
+it. The CLI is `txco admin issuer list|add|set|disable|enable`. See
+[platform-issuers.md](./platform-issuers.md).
+
 And: `POST /v1/fleet/resync`, `GET·PUT /v1/dns/config`, and the delegated-zone
 CRUD under `/v1/tenants/{t}/dns/zones` (`GET·POST`, `DELETE·PATCH /{origin}`
 — PATCH sets `answer_mode` / `stack_fallback`, see [dns.md](./protocols/dns.md)).

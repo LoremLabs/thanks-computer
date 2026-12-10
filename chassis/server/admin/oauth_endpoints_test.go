@@ -65,7 +65,7 @@ func wireOAuth(t *testing.T, c *Controller) jwk.Key {
 
 	c.oauthIssuer = testOAuthIssuer
 	c.oauthAudience = testOAuthAud
-	c.oauthJWKS = set
+	c.oauthKeys = set
 	return priv
 }
 

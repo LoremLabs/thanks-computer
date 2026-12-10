@@ -255,4 +255,21 @@ CREATE TABLE oidc_subjects (
 	created_at TEXT NOT NULL,
 	PRIMARY KEY (issuer, subject)
 );
+CREATE TABLE oauth_issuers (
+	issuer            TEXT PRIMARY KEY,
+	audience          TEXT NOT NULL,
+	jwks_uri          TEXT NOT NULL DEFAULT '',
+	slug_prefix       TEXT NOT NULL,
+	tenant_quota      INTEGER NOT NULL DEFAULT 0,
+	max_token_seconds INTEGER NOT NULL DEFAULT 300,
+	require_key_claim INTEGER NOT NULL DEFAULT 1,
+	enabled           INTEGER NOT NULL DEFAULT 1,
+	created_at        TEXT NOT NULL
+);
+CREATE TABLE oauth_token_uses (
+	issuer     TEXT NOT NULL,
+	jti        TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	PRIMARY KEY (issuer, jti)
+);
 `

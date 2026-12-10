@@ -123,6 +123,12 @@ func OAuthEnroll(opts OAuthEnrollOptions) (*OAuthEnrollResult, error) {
 			// substitute a different name than the user asked for.
 			if explicitSlug {
 				ek.CleanupOnFailure()
+				// A platform's tenants carry its prefix; say which, since
+				// "not available" would send the caller hunting for a free
+				// name when the name was never the problem.
+				if prefix, _ := he.Detail["slug_prefix"].(string); prefix != "" {
+					return nil, fmt.Errorf("tenant slug %q must start with %q, the prefix of the issuer that signed the token (try --tenant %s)", slug, prefix, suggested)
+				}
 				return nil, fmt.Errorf("tenant slug %q is not available (%s) — choose another with --tenant", slug, he.Code)
 			}
 			if attempt >= 25 {
