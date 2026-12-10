@@ -190,6 +190,21 @@ func looksLikeURL(v string) bool {
 }
 
 func resolveTarget(dir, targetName, addr, user, pass, profile string) client.Target {
+	target, _ := resolveTargetConfigured(dir, targetName, addr, user, pass, profile)
+	return target
+}
+
+// defaultChassisAddr is where a chassis is assumed to be when nothing says
+// otherwise: the address `txco dev` and a bare `txco serve` listen on. A
+// variable so a test can point it at a port nothing listens on.
+var defaultChassisAddr = "http://localhost:8081"
+
+// resolveTargetConfigured is resolveTarget, and also reports whether the
+// address was configured anywhere (a flag, the environment, txco.yaml, a
+// profile) rather than being the defaultChassisAddr guess. A caller that only
+// asks a chassis on the off chance (forwardToServer) uses it to tell "your
+// chassis is down" from "you have no chassis".
+func resolveTargetConfigured(dir, targetName, addr, user, pass, profile string) (client.Target, bool) {
 	// --target may be a raw admin URL rather than a NAME — treat it like an
 	// explicit --addr so `txco apply --target http://host:8081` works without a
 	// txco.yaml. A bare name ("staging"/"cloud") falls through to be resolved
@@ -239,12 +254,15 @@ func resolveTarget(dir, targetName, addr, user, pass, profile string) client.Tar
 	//      Only when --profile wasn't given separately.
 	//   2. else the --profile / active profile's chassis_url.
 	signProfile := profile
-	if !explicitAddr && !t.ChassisExplicit {
+	configured := explicitAddr || t.ChassisExplicit
+	if !configured {
 		if u := auth.ProfileChassisURL(targetName); targetName != "" && profile == "" && u != "" {
 			target.Addr = u
 			signProfile = targetName
+			configured = true
 		} else if u := auth.ProfileChassisURL(profile); u != "" {
 			target.Addr = u
+			configured = true
 		}
 	}
 
@@ -252,7 +270,7 @@ func resolveTarget(dir, targetName, addr, user, pass, profile string) client.Tar
 		target.Auth = s
 	}
 
-	return target
+	return target, configured
 }
 
 // resolveTenant is a thin pass-through to auth.ResolveTenant. The
@@ -389,7 +407,7 @@ func resolveFullTarget(dir, targetName string) ResolvedTarget {
 func resolveFullTargetFromConfig(cfg *workspaceConfig, targetName string) ResolvedTarget {
 	out := ResolvedTarget{
 		Name:    "dev",
-		Chassis: "http://localhost:8081",
+		Chassis: defaultChassisAddr,
 		Mock:    "allow",
 	}
 

@@ -29,8 +29,11 @@ import (
 //   idempotency_key (req) — dedup + cancel handle, scoped per tenant. Re-running
 //                           with the same key while PENDING reschedules in place;
 //                           a fired key is spent.
-//   schedule_at     (req unless cancel) — RFC3339 (e.g. 2026-06-29T18:42:00Z);
-//                           the event never fires before this instant.
+//   schedule_at     — RFC3339 (e.g. 2026-06-29T18:42:00Z); the event never
+//                           fires before this instant.
+//   schedule_in     — instead of schedule_at: seconds from now, a number
+//                           0 or more (one of the two is required, unless
+//                           cancel).
 //   payload         — JSON object stamped onto _txc.scheduled.payload at fire.
 //   cancel          — when true, delete the pending event for idempotency_key.
 //   promptly        — when true and schedule_at is already due, wake this
@@ -43,6 +46,34 @@ import (
 // Output (under the `_schedule` private key, dropped from the web projection):
 // {id, scheduled_at} on enqueue, {cancelled:bool} on cancel, {error} on failure
 // (txco_schedule_disabled… when this node has no store to write to).
+
+// scheduleTime is when an event is put for: schedule_at, or schedule_in
+// seconds after now. The string is why not, when there is no time.
+func scheduleTime(meta []byte, now time.Time) (time.Time, string) {
+	atStr := gjson.GetBytes(meta, "schedule_at").String()
+	in := gjson.GetBytes(meta, "schedule_in")
+	switch {
+	case atStr != "" && in.Exists():
+		return time.Time{}, "schedule: give `schedule_at` or `schedule_in`, not both"
+	case in.Exists():
+		secs := in.Float()
+		if in.Type != gjson.Number || secs < 0 || secs > maxScheduleIn.Seconds() {
+			return time.Time{}, "schedule: `schedule_in` must be seconds from now: a number, 0 or more"
+		}
+		return now.Add(time.Duration(secs * float64(time.Second))), ""
+	case atStr == "":
+		return time.Time{}, "schedule: missing `schedule_at` (or `schedule_in`)"
+	}
+	at, err := time.Parse(time.RFC3339, atStr)
+	if err != nil {
+		return time.Time{}, "schedule: `schedule_at` must be RFC3339 (e.g. 2026-06-29T18:42:00Z): " + err.Error()
+	}
+	return at, ""
+}
+
+// maxScheduleIn bounds schedule_in, so a mistaken number can't overflow a
+// time: a century.
+const maxScheduleIn = 100 * 365 * 24 * time.Hour
 
 func scheduleErr(msg string) event.Payload {
 	raw, _ := sjson.Set(`{}`, "_schedule.error", msg)
@@ -82,14 +113,8 @@ func scheduleOp(ctx context.Context, store *scheduled.Store, wake chan<- struct{
 		return event.Payload{Raw: raw, Type: event.JSON}, nil
 	}
 
-	atStr := gjson.GetBytes(meta, "schedule_at").String()
-	if atStr == "" {
-		e := "schedule: missing `schedule_at`"
-		return scheduleErr(e), errors.New(e)
-	}
-	at, perr := time.Parse(time.RFC3339, atStr)
-	if perr != nil {
-		e := "schedule: `schedule_at` must be RFC3339 (e.g. 2026-06-29T18:42:00Z): " + perr.Error()
+	at, e := scheduleTime(meta, time.Now())
+	if e != "" {
 		return scheduleErr(e), errors.New(e)
 	}
 

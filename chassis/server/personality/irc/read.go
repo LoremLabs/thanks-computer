@@ -24,6 +24,7 @@ const nsRead = "irc.read"
 
 type readDoc struct {
 	At time.Time `json:"at"`
+	Ms int64     `json:"ms"` // At in Unix milliseconds, for rules to compare (NOTIFY's at_ms)
 }
 
 func readKey(account, id string) string { return account + "." + id }
@@ -64,7 +65,7 @@ func (s *server) advanceMark(ctx context.Context, tenant, account, id string, at
 		if readable && !at.After(cur.At) {
 			return cur.At, false, nil
 		}
-		next, _ := json.Marshal(readDoc{At: at})
+		next, _ := json.Marshal(readDoc{At: at, Ms: at.UnixMilli()})
 		swapped, _, err := s.kv.CAS(ctx, tenant, nsRead, key, !found, raw, next, 0)
 		if err != nil {
 			return time.Time{}, false, err

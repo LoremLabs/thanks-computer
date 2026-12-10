@@ -92,8 +92,8 @@ under `@irc.res.*`.
 |---|---|---|---|
 | `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in) | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `JOIN` | `channel`, `room` (whether a [room](#rooms) has the name), `account`, `nick`; of a room, also `private`, `member`, `invited`, `owner` (each true or false), `members` (its members, invitations and open links), and for someone not yet a member `rooms` (how many rooms they own or are in) | `action = "allow"`; `reason` is shown on a refusal (`474`) | refused (`474`) |
-| `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `room`, `private` (true in a private room), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
-| `PRIVMSG`, `NOTICE` to a nick (a [direct message](#direct-messages)) | `target` (the recipient's account), `direct` (true), `first` (true on the pair's first message), `text`, `action`, `account`, `nick` | `action = "allow"`; `action = "deny"`, `reason` → `FAIL PRIVMSG MESSAGE_REFUSED` | refused: `401 … :Direct messages are off` |
+| `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `room`, `private` (true in a private room), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404`; `action = "shadow"` → [echoed to its sender only](#shadowing-a-message) | sent |
+| `PRIVMSG`, `NOTICE` to a nick (a [direct message](#direct-messages)) | `target` (the recipient's account), `direct` (true), `first` (true on the pair's first message), `text`, `action`, `account`, `nick` | `action = "allow"`; `action = "deny"`, `reason` → `FAIL PRIVMSG MESSAGE_REFUSED`; `action = "shadow"` → [echoed to its sender only](#shadowing-a-message) | refused: `401 … :Direct messages are off` |
 | `TOPIC` (a change) | `channel`, `topic` (empty to clear it), `room`, `private`, `owner` (whether the account owns the room), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `ROOM` with `verb = "CREATE"` (`ROOM CREATE <#name> <public\|private>`) | `channel` (the name), `kind` (`public` or `private`), `owned` (rooms the account owns), `rooms` (rooms it owns or is in), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`FAIL ROOM NOT_ALLOWED`) | refused |
 | `ROOM` with `verb = "DELETE"` | `channel`, `owner`, `member` (whether the account owns or is in the room), `private`, `members`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
@@ -104,6 +104,7 @@ under `@irc.res.*`.
 | `MODE` (a change to a room, by a member) | `channel`, `mode` (`+i`, `-i`, `+b` or `-b`), `target` (for a ban), `room` (true), `private`, `owner`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `REDACT` ([deleting a message](#deleting-a-message)) | `channel`, `room`, `private`, `owner` (whether the account owns the room); or, of a direct message, `target` (the other account) and `direct` (true); and `author` (who wrote the message), `own` (whether that is the account asking), `age` (seconds since it was said), `account`, `nick`. Never the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL REDACT REDACT_FORBIDDEN`) | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
+| `NOTIFY` (see "Telling people who aren't on", below) | `kind` (`direct` or `mention`), `target` (whom it's for), `account` and `nick` (who wrote), `text` (as a person reads it: no formatting codes, a `/me` unwrapped), `action`, `msgid`, `at_ms` (when it was stored, Unix ms), `conv` (the conversation or channel's id), `read_key` (`target`'s read marker, in `irc.read`); for a direct message `first`, for a mention `channel`, `room` and `private` | none: it runs after the fact | — |
 
 A JOIN of several channels is one run per channel. **A JOIN fails closed**,
 like a sign-in: without `allow` it is refused, so a network has exactly the
@@ -196,7 +197,47 @@ there is none). A marker only moves forward: an older time is answered with
 the one that stands. When it moves, every connection of the account that
 asked for read markers is told, on every node. A JOIN brings the channel's
 marker before the end of its names. Markers are the tenant's, in KV
-(`irc.read`), one write per move.
+(`irc.read`, key `<account>.<id>`, value `{at, ms}`: `ms` is `at` in Unix
+milliseconds, for rules), one write per move.
+
+**Telling people who aren't on.** After a direct message or a channel line
+is stored and delivered, each account it was for that has no connection
+anywhere on the network is a `NOTIFY` run of its own, so the stack can tell
+them another way, such as by email. A direct message is for its recipient.
+A channel line (a `PRIVMSG`, never a `NOTICE`) is for each account it names
+the way a client marks a mention (the nick as a whole word, in any case)
+that may read the channel: a room's members, or, in one of the network's own
+channels, any account with a nick. So nobody outside a private room learns
+of it. A line starts at most 5 runs, and a speaker naming themselves none.
+Nothing waits for a `NOTIFY` run, and what it says changes nothing. To tell
+someone only if it is still unread later, a rule can `txco://schedule` the
+run's facts (`schedule_in`) and then compare the marker at `read_key` (its
+`ms`, absent until one is set) with `at_ms`.
+
+## Shadowing a message
+
+A stack can answer a `PRIVMSG` or `NOTICE` with `@irc.res.action = "shadow"`:
+to its sender the message was sent, and nobody else ever has it. It is for a
+stack's own rate limits, where a refusal would tell a flooder exactly how fast
+it may go.
+
+```txcl
+# ._over was worked out in an earlier scope, from a counter in KV.
+WHEN @irc.cmd in ["PRIVMSG", "NOTICE"] && ._over == true
+  EMIT @irc.res.action = "shadow"
+```
+
+- **The sender is echoed**, on the connection that sent it, if it asked for
+  `echo-message`: the same line any message of its own comes back as, with a
+  time and a msgid.
+- **Nothing is kept or sent on.** There is no log entry, so no history (the
+  sender's own included, once it reconnects), no relay frame, and for a
+  direct message no conversation: the pair still hasn't spoken. A flood that
+  is shadowed fills no storage.
+- **The msgid names nothing.** It is unlike a kept message's, so `REDACT` of
+  it is `UNKNOWN_MSGID`.
+- **The sender's other connections don't see it**, as they would a message
+  that was sent.
 
 ## Deleting a message
 

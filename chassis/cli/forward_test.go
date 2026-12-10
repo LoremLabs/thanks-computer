@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -169,6 +170,49 @@ func TestForwardToServerBothUnsupportedFallsThrough(t *testing.T) {
 	status, ok := forwardToServer("nope", []string{"--addr", srv.URL, "--tenant", "acme"}, &out, &errb)
 	if ok || status != 0 {
 		t.Fatalf("status=%d ok=%v, want 0/false (fall through to unknown-subcommand)", status, ok)
+	}
+}
+
+// closedAddr is a local address nothing listens on: a connection to it is
+// refused at once.
+func closedAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return "http://" + addr
+}
+
+// noChassis is a machine with no chassis: none configured, and none listening
+// on the default address. Without it a test of that case dials localhost:8081
+// and passes or fails by whether a dev chassis happens to be running there.
+func noChassis(t *testing.T) {
+	t.Helper()
+	t.Setenv("TXCO_ADMIN_ADDR", "")
+	was := defaultChassisAddr
+	defaultChassisAddr = closedAddr(t)
+	t.Cleanup(func() { defaultChassisAddr = was })
+}
+
+// TestForwardToServerNoChassis: with no chassis configured and none on the
+// default address there is nothing to ask, so the caller reports an unknown
+// subcommand. A chassis someone did name, and which is down, is an error.
+func TestForwardToServerNoChassis(t *testing.T) {
+	t.Setenv("TXCO_HOME", t.TempDir())
+	noChassis(t)
+
+	var out, errb bytes.Buffer
+	status, ok := forwardToServer("nope", nil, &out, &errb)
+	if ok || status != 0 || errb.Len() != 0 {
+		t.Fatalf("no chassis: status=%d ok=%v stderr=%q, want 0/false and silence", status, ok, errb.String())
+	}
+
+	status, ok = forwardToServer("nope", []string{"--addr", closedAddr(t)}, &out, &errb)
+	if !ok || status != 1 || !strings.Contains(errb.String(), "can't connect to chassis") {
+		t.Fatalf("named chassis down: status=%d ok=%v stderr=%q, want 1/true and the connection error", status, ok, errb.String())
 	}
 }
 

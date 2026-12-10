@@ -70,6 +70,7 @@ func TestFindPluginPrefersPluginsDir(t *testing.T) {
 func TestExecPluginUnknownFallsThrough(t *testing.T) {
 	t.Setenv("TXCO_HOME", t.TempDir()) // empty plugins dir
 	t.Setenv("PATH", t.TempDir())      // empty PATH
+	noChassis(t)                       // and no chassis to forward it to
 	var out, errb bytes.Buffer
 	status, ok := Dispatch([]string{"txco", "definitelynotaplugin"}, &out, &errb)
 	if !ok || status != 2 {

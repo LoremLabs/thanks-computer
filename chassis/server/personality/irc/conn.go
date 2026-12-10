@@ -868,6 +868,10 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 	if notice {
 		typ = typeNotice
 	}
+	if v.action == "shadow" {
+		c.shadow(typ, ch.name, ch.chanID, text) // sent, as far as the sender can tell (shadow.go)
+		return nil
+	}
 	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.rc.RID})
 	var gen int64 // a room's log is written only at its generation (rooms.go)
 	if ch.room {
@@ -892,6 +896,9 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 	}
 	ch.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typ, Data: data})
 	c.net.publishSaid(ch.folded, res, typ, data)
+	if !notice {
+		c.notifyLine(ch, res.Generation, private, msgid(ch.chanID, res.Generation, res.Seq), res.At, text, action)
+	}
 	// Fan-out is work outside the run: about a fuel per 20 deliveries.
 	c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
 	return nil
@@ -957,6 +964,15 @@ func (c *client) sayTo(cmd, target, text string) error {
 	}
 	switch v.action {
 	case "allow":
+	case "shadow":
+		// Sent, as far as the sender can tell (shadow.go): before the
+		// conversation is opened, so the other side has nothing of it.
+		typ := typePrivmsg
+		if notice {
+			typ = typeNotice
+		}
+		c.shadow(typ, peer, convoID(c.account, peer), text)
+		return nil
 	case "deny":
 		failed("MESSAGE_REFUSED", target, "Message refused"+v.reasonSuffix())
 		return nil
@@ -989,6 +1005,9 @@ func (c *client) sayTo(cmd, target, text string) error {
 	}
 	cv.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typ, Data: data})
 	c.net.publishDM(cv, res, typ, data)
+	if !notice {
+		c.notifyDirect(peer, cv.id, msgid(cv.id, res.Generation, res.Seq), res.At, text, action, first)
+	}
 	c.rc.AddFuel(1)
 	return nil
 }

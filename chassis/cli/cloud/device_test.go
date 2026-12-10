@@ -198,10 +198,13 @@ func TestPrintDevicePrompt(t *testing.T) {
 	}
 	var out bytes.Buffer
 	printDevicePrompt(&out, &da)
+	// What the prompt has to carry, whatever its wording: the link that
+	// already holds the code, the code on a line of its own to compare, what
+	// to do with it, and how long it lasts.
 	for _, want := range []string{
 		"https://cloud.example/device?user_code=BCDF-GHJK",
 		"\n  BCDF-GHJK\n",
-		"Go to https://cloud.example/device and enter the code",
+		"Check that it shows this code",
 		"good for 10 minutes",
 	} {
 		if !strings.Contains(out.String(), want) {
@@ -213,8 +216,17 @@ func TestPrintDevicePrompt(t *testing.T) {
 	da.VerificationURIComplete = ""
 	out.Reset()
 	printDevicePrompt(&out, &da)
-	if !strings.Contains(out.String(), "Enter this code") || strings.Contains(out.String(), "user_code=") {
-		t.Errorf("bare-address prompt:\n%s", out.String())
+	for _, want := range []string{
+		"https://cloud.example/device\n",
+		"\n  BCDF-GHJK\n",
+		"Enter this code",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("bare-address prompt is missing %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "user_code=") {
+		t.Errorf("bare-address prompt carries the code in a link:\n%s", out.String())
 	}
 }
 

@@ -11,9 +11,20 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
+// needFTS5 skips a test of full-text search in a test binary whose SQLite
+// has no FTS5, which is any built without `-tags sqlite_fts5` (a bare
+// `go test ./...`). Everything else about a dataset is tested either way.
+func needFTS5(t *testing.T) {
+	t.Helper()
+	if !HasFTS5() {
+		t.Skip("SQLite was built without FTS5: run with -tags sqlite_fts5 (make test does)")
+	}
+}
+
 // buildFixture writes a small dataset artifact (books table + FTS5 index)
 // with the PLAIN driver and returns its path. The restricted driver could
 // never build it — that asymmetry is itself part of what these tests pin.
+// The index is left out when this binary's SQLite has no FTS5 (needFTS5).
 func buildFixture(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -25,10 +36,14 @@ func buildFixture(t *testing.T) string {
 	defer db.Close()
 	stmts := []string{
 		`CREATE TABLE books (isbn13 TEXT PRIMARY KEY, title TEXT, author TEXT, work_id TEXT)`,
-		`CREATE VIRTUAL TABLE books_fts USING fts5(title, author, content=books)`,
 		`INSERT INTO books VALUES ('9780000000001', 'Angels with Dirty Faces', 'Jonathan Wilson', 'W1')`,
 		`INSERT INTO books VALUES ('9780000000002', 'A Farewell to Arms', 'Ernest Hemingway', 'W2')`,
-		`INSERT INTO books_fts (rowid, title, author) SELECT rowid, title, author FROM books`,
+	}
+	if HasFTS5() {
+		stmts = append(stmts,
+			`CREATE VIRTUAL TABLE books_fts USING fts5(title, author, content=books)`,
+			`INSERT INTO books_fts (rowid, title, author) SELECT rowid, title, author FROM books`,
+		)
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
@@ -123,12 +138,6 @@ func TestAuthorizerDenialMatrix(t *testing.T) {
 	if title != "A Farewell to Arms" {
 		t.Fatalf("wrong row: %q", title)
 	}
-	if err := db.QueryRow(`SELECT title FROM books_fts WHERE books_fts MATCH ?`, "angels").Scan(&title); err != nil {
-		t.Fatalf("fts5 match failed: %v", err)
-	}
-	if title != "Angels with Dirty Faces" {
-		t.Fatalf("wrong fts row: %q", title)
-	}
 	// Recursive CTE — the sqliteRecursive allowance.
 	var n int
 	if err := db.QueryRow(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 5) SELECT count(*) FROM c`).Scan(&n); err != nil {
@@ -136,6 +145,26 @@ func TestAuthorizerDenialMatrix(t *testing.T) {
 	}
 	if n != 5 {
 		t.Fatalf("recursive CTE wrong result: %d", n)
+	}
+}
+
+// TestAuthorizerAllowsFullText: a MATCH query reads through the restricted
+// driver — FTS5 issues PRAGMA data_version itself, the one pragma besides
+// integrity_check the authorizer lets by.
+func TestAuthorizerAllowsFullText(t *testing.T) {
+	needFTS5(t)
+	db, err := sql.Open(DriverName, DSN(buildFixture(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var title string
+	if err := db.QueryRow(`SELECT title FROM books_fts WHERE books_fts MATCH ?`, "angels").Scan(&title); err != nil {
+		t.Fatalf("fts5 match failed: %v", err)
+	}
+	if title != "Angels with Dirty Faces" {
+		t.Fatalf("wrong fts row: %q", title)
 	}
 }
 

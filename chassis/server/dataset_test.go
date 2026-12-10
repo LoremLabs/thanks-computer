@@ -33,19 +33,26 @@ type dsTestEnv struct {
 func newDsTestEnv(t *testing.T, manifest string) *dsTestEnv {
 	t.Helper()
 
-	// Build the artifact: books table + FTS5 index.
+	// Build the artifact: books table + FTS5 index. The index is left out
+	// when this test binary's SQLite has no FTS5 (built without
+	// `-tags sqlite_fts5`); only the full-text test needs it, and it skips.
 	p := filepath.Join(t.TempDir(), "books.sqlite")
 	fdb, err := sql.Open("sqlite3", "file:"+p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{
+	stmts := []string{
 		`CREATE TABLE books (isbn13 TEXT PRIMARY KEY, title TEXT, author TEXT)`,
-		`CREATE VIRTUAL TABLE books_fts USING fts5(title, author, content=books)`,
 		`INSERT INTO books VALUES ('9780000000001','Angels with Dirty Faces','Jonathan Wilson')`,
 		`INSERT INTO books VALUES ('9780000000002','A Farewell to Arms','Ernest Hemingway')`,
-		`INSERT INTO books_fts (rowid, title, author) SELECT rowid, title, author FROM books`,
-	} {
+	}
+	if dataset.HasFTS5() {
+		stmts = append(stmts,
+			`CREATE VIRTUAL TABLE books_fts USING fts5(title, author, content=books)`,
+			`INSERT INTO books_fts (rowid, title, author) SELECT rowid, title, author FROM books`,
+		)
+	}
+	for _, s := range stmts {
 		if _, err := fdb.Exec(s); err != nil {
 			t.Fatalf("fixture %q: %v", s, err)
 		}
@@ -132,12 +139,6 @@ func TestDatasetOpEndToEnd(t *testing.T) {
 		t.Fatalf("by_isbn count/truncated: %s", raw)
 	}
 
-	// FTS5 MATCH through the op (the motivating use case).
-	raw = env.query(`{"dataset":"books","query":"search","args":["angels"]}`)
-	if got := gjson.Get(raw, "_dataset.rows.0.title").String(); got != "Angels with Dirty Faces" {
-		t.Fatalf("fts search: %s", raw)
-	}
-
 	// Manifest max_rows caps below the node default and marks truncation.
 	raw = env.query(`{"dataset":"books","query":"all_books"}`)
 	if gjson.Get(raw, "_dataset.count").Int() != 1 || !gjson.Get(raw, "_dataset.truncated").Bool() {
@@ -155,6 +156,20 @@ func TestDatasetOpEndToEnd(t *testing.T) {
 	raw = env.query(`{"dataset":"books","query":"by_isbn","args":["9780000000001"],"into":"_hits"}`)
 	if got := gjson.Get(raw, "_hits.rows.0.title").String(); got != "Angels with Dirty Faces" {
 		t.Fatalf("into: %s", raw)
+	}
+}
+
+// TestDatasetOpFullText: an FTS5 MATCH through the op (the motivating use
+// case). Needs a SQLite with FTS5, which is a build with `-tags sqlite_fts5`.
+func TestDatasetOpFullText(t *testing.T) {
+	if !dataset.HasFTS5() {
+		t.Skip("SQLite was built without FTS5: run with -tags sqlite_fts5 (make test does)")
+	}
+	env := newDsTestEnv(t, dsTestManifest)
+
+	raw := env.query(`{"dataset":"books","query":"search","args":["angels"]}`)
+	if got := gjson.Get(raw, "_dataset.rows.0.title").String(); got != "Angels with Dirty Faces" {
+		t.Fatalf("fts search: %s", raw)
 	}
 }
 

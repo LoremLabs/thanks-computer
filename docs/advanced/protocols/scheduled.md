@@ -20,6 +20,9 @@ EXEC "txco://schedule" WITH
   payload         = .job                            # any JSON object
 ```
 
+- **`schedule_in`** instead of `schedule_at`: seconds from now, a number 0
+  or more (`schedule_in = 300` is five minutes from now). One of the two, not
+  both.
 - **`idempotency_key`** is scoped to the tenant. Re-running with the same key
   while the event is still pending **reschedules in place** (new time/payload) —
   no duplicate. Once it has fired, the key is spent.

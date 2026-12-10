@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/loremlabs/thanks-computer/chassis/cli/banner"
@@ -68,7 +69,9 @@ func splitForwardFlags(args []string) (globals map[string]string, rest []string)
 // of the argv is forwarded. We never probe or list — one best-effort request.
 //
 // ok=false means "fall through to the unknown-subcommand error":
-//   - no chassis target is configured (nothing to ask), or
+//   - no chassis is configured and none is listening on the default local
+//     address (nothing to ask: a mistyped command on a machine with no chassis
+//     is an unknown subcommand, not a connection problem), or
 //   - the server returned 404 (it doesn't implement this command — the graceful
 //     "not the right thing" path, e.g. open core).
 //
@@ -86,9 +89,9 @@ func forwardToServer(name string, args []string, stdout, stderr io.Writer) (stat
 	if addr == "" {
 		addr = globals["url"]
 	}
-	target := resolveTarget(globals["dir"], globals["target"], addr, globals["user"], globals["pass"], globals["profile"])
+	target, configured := resolveTargetConfigured(globals["dir"], globals["target"], addr, globals["user"], globals["pass"], globals["profile"])
 	if target.Addr == "" {
-		return 0, false // not logged in / no chassis configured
+		return 0, false // no chassis to ask
 	}
 	// Follow the same tenant the chassis URL + signature do, so a self-serve
 	// verb runs under the caller's tenant (mirrors runClientCmd).
@@ -145,6 +148,10 @@ func forwardToServer(name string, args []string, stdout, stderr io.Writer) (stat
 		}
 		cancel()
 		if err != nil {
+			if first && !configured && errors.Is(err, syscall.ECONNREFUSED) {
+				// Nobody named a chassis and the default address has none.
+				return 0, false
+			}
 			if first && !tenantMode && target.Tenant != "" && errors.Is(err, client.ErrCommandForbidden) {
 				forbidden = err
 				tenantMode = true // an operator's command → try the tenant's own
