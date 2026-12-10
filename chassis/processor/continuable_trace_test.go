@@ -163,13 +163,26 @@ func TestContinuablePromotedCallIsTraced(t *testing.T) {
 	if render.Name == "" {
 		t.Fatalf("the resumed scope is missing: %+v", resume.Steps)
 	}
-	if !(think.StartedAt < after.StartedAt && after.StartedAt < render.StartedAt) {
+	thinkAt, afterAt, renderAt := traceTime(t, think.StartedAt), traceTime(t, after.StartedAt), traceTime(t, render.StartedAt)
+	if !(thinkAt.Before(afterAt) && afterAt.Before(renderAt)) {
 		t.Errorf("out of order: think %s, after %s, render %s", think.StartedAt, after.StartedAt, render.StartedAt)
 	}
 	// The trace spans the work, not just what came after it.
-	if !(resume.StartedAt <= think.StartedAt) {
+	if traceTime(t, resume.StartedAt).After(thinkAt) {
 		t.Errorf("trace starts at %s, after the op's first step at %s", resume.StartedAt, think.StartedAt)
 	}
+}
+
+// traceTime parses a trace timestamp. They are compared as times, never as
+// text: RFC3339Nano drops trailing zeros, so "…01.37Z" sorts after
+// "…01.370182Z", though it is the earlier time.
+func traceTime(t *testing.T, s string) time.Time {
+	t.Helper()
+	at, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t.Fatalf("trace time %q: %v", s, err)
+	}
+	return at
 }
 
 // A call that beats the timer has its steps on the request's own trace, and
