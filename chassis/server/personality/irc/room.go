@@ -125,7 +125,7 @@ func (c *client) roomCreate(m ircmsg.Message) error {
 		return nil
 	}
 	owned, rooms := roomCounts(views)
-	if rooms >= maxRooms {
+	if rooms >= c.srv.cfg.limits.rooms {
 		c.fail("ROOM", "TOO_MANY_ROOMS", "CREATE", "You're in as many rooms as you can be")
 		return nil
 	}
@@ -296,10 +296,10 @@ func (c *client) roomLink(name string) error {
 	busy := func() { c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "LINK", doc.Name, "No link made; try again") }
 	open := doc.openLinks(c.srv.now())
 	switch {
-	case open >= maxLinks:
+	case open >= c.srv.cfg.limits.links:
 		c.fail("ROOM", "TOO_MANY_LINKS", "LINK", doc.Name, "This room has as many open links as it can; ROOM REVOKE closes yours")
 		return nil
-	case doc.people() >= maxRoomPeople:
+	case doc.people() >= c.srv.cfg.limits.people:
 		c.fail("ROOM", "ROOM_FULL", "LINK", doc.Name, "This room is full")
 		return nil
 	}
@@ -420,7 +420,7 @@ func (c *client) joinRoom(doc roomDoc) error {
 	case doc.private() && !invited:
 		refused(errNotInvited)
 		return nil
-	case !invited && doc.people() >= maxRoomPeople:
+	case !invited && doc.people() >= c.srv.cfg.limits.people:
 		refused(errRoomFull)
 		return nil
 	}
@@ -437,7 +437,7 @@ func (c *client) joinRoom(doc roomDoc) error {
 			return nil
 		}
 		_, rooms := roomCounts(views)
-		if rooms >= maxRooms {
+		if rooms >= c.srv.cfg.limits.rooms {
 			c.numeric("405", name, "You have joined too many channels")
 			return nil
 		}
@@ -556,7 +556,7 @@ func (c *client) inviteCmd(m ircmsg.Message) error {
 		c.numeric("401", nick, "No such nick")
 		return nil
 	}
-	if doc.people() >= maxRoomPeople && !doc.invited(target) {
+	if doc.people() >= c.srv.cfg.limits.people && !doc.invited(target) {
 		c.fail("INVITE", "ROOM_FULL", doc.Name, "This room is full")
 		return nil
 	}
@@ -774,6 +774,8 @@ func (c *client) roomMode(ch *channel, m ircmsg.Message) error {
 		c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
 	case errors.Is(err, errRoomGone):
 		c.numeric("442", ch.name, "You're not on that channel")
+	case errors.Is(err, errManyBans):
+		c.numeric("478", ch.name, "b", "The room's ban list is full")
 	default:
 		c.log.Warn("irc: changing a room's mode", zap.String("err", err.Error()))
 		busy()

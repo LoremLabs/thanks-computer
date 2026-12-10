@@ -60,6 +60,7 @@ type settings struct {
 	historyTTL      time.Duration // how long a channel keeps what was said
 	fillWait        time.Duration // how long an early message waits for the one before it
 	maxLogins       int           // failed sign-ins before the connection is closed
+	limits          limits        // the caps on rooms: failsafes (rooms.go)
 
 	// With a relay (cluster.go).
 	leaseTTL    time.Duration // how long this node's lease outlives its last renewal
@@ -84,6 +85,7 @@ func parseSettings(conf config.Config) (settings, error) {
 		sendQ:           conf.IRCSendQ,
 		fillWait:        200 * time.Millisecond,
 		maxLogins:       3,
+		limits:          defaultLimits,
 	}
 	var err error
 	for _, d := range []struct {

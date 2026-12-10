@@ -91,7 +91,7 @@ under `@irc.res.*`.
 | `@irc.cmd` | Facts | Verdict | Without a verdict |
 |---|---|---|---|
 | `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in) | `action = "allow"`; `reason` is shown on a refusal | refused |
-| `JOIN` | `channel`, `room` (whether a [room](#rooms) has the name), `account`, `nick`; of a room, also `private`, `member`, `invited`, `owner` (each true or false), `members` (its members and invitations), and for someone not yet a member `rooms` (how many rooms they are in) | `action = "allow"`; `reason` is shown on a refusal (`474`) | refused (`474`) |
+| `JOIN` | `channel`, `room` (whether a [room](#rooms) has the name), `account`, `nick`; of a room, also `private`, `member`, `invited`, `owner` (each true or false), `members` (its members, invitations and open links), and for someone not yet a member `rooms` (how many rooms they own or are in) | `action = "allow"`; `reason` is shown on a refusal (`474`) | refused (`474`) |
 | `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `room`, `private` (true in a private room), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404` | sent |
 | `PRIVMSG`, `NOTICE` to a nick (a [direct message](#direct-messages)) | `target` (the recipient's account), `direct` (true), `first` (true on the pair's first message), `text`, `action`, `account`, `nick` | `action = "allow"`; `action = "deny"`, `reason` → `FAIL PRIVMSG MESSAGE_REFUSED` | refused: `401 … :Direct messages are off` |
 | `TOPIC` (a change) | `channel`, `topic` (empty to clear it), `room`, `private`, `owner` (whether the account owns the room), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
@@ -301,8 +301,9 @@ that each need `allow` (see [Events](#events)).
   token is 128 random bits in lowercase base32, said once, to that
   connection only. It is in no run's facts and no log, and the chassis keeps
   only its SHA-256. A link brings one person in, for 7 days, and counts
-  among the room's people while it is open. A room has at most 20 open
-  (`FAIL ROOM TOO_MANY_LINKS`).
+  among the room's people while it is open. How many may be open is the
+  stack's to say, from the run's `links`; past the chassis's failsafe it is
+  `FAIL ROOM TOO_MANY_LINKS`.
 - **`ROOM REDEEM <token>`**, by anyone signed in, uses a link up: the
   account is invited as if by whoever made it (`INVITE` to its connections,
   then `ROOM REDEEMED <room> <who invited> <mode>`), and `JOIN` goes in. A
@@ -348,15 +349,21 @@ that each need `allow` (see [Events](#events)).
 - **A deleted room's name can be claimed again at once.** A node that missed
   the deletion can't write into the new room: every write to a room's log
   names the log's generation, which a deletion ends.
-- **Limits the chassis keeps**, whatever the stack says: 100 members,
-  invitations and open links in a room; 20 open links; 19 rooms an account
-  owns or is in (`CHANLIMIT` is 20, and one is the network's channel); 50
-  pending invitations an account is shown; 1,000 public rooms in `LIST`.
+- **Limits are the stack's.** Its runs are told how many there are:
+  `owned` and `rooms` at `ROOM CREATE`, `rooms` and `members` at a `JOIN`
+  into a room, `members` at `INVITE`, and `members` and `links` at `ROOM
+  LINK`. The chassis keeps only failsafes, far past any network's policy:
+  1,000 rooms an account owns or is in (`CHANLIMIT` is 1,001, with the
+  network's channel); 2,000 members, invitations and open links in a room,
+  of which at most 1,000 open links; 2,000 bans in a room (`478` past it);
+  1,000 pending invitations an account is shown, the newest; 1,000 public
+  rooms in `LIST`.
 
 ```txcl
-# Anyone may make a room, but not one of the network's names; its owner
-# invites, removes and bans people, makes links, sets its topic and its
-# mode; only the operator deletes rooms.
+# Anyone may make a room, up to 10 of their own, but not one of the
+# network's names; its owner invites, removes and bans people, makes up to
+# 20 links at once, sets its topic and its mode; only the operator deletes
+# rooms.
 WHEN @irc.cmd == "ROOM" && @irc.verb == "CREATE" && @irc.owned < 10 && @irc.channel !~ /^#(lobby|help|ops)$/
   EMIT @irc.res.action = "allow"
 WHEN @irc.cmd == "ROOM" && @irc.verb == "DELETE" && @irc.account == "operator"
@@ -365,7 +372,7 @@ WHEN @irc.cmd == "JOIN" && @irc.room == true
   EMIT @irc.res.action = "allow"
 WHEN (@irc.cmd == "INVITE" || @irc.cmd == "KICK" || @irc.cmd == "MODE") && @irc.owner == true
   EMIT @irc.res.action = "allow"
-WHEN @irc.cmd == "ROOM" && @irc.verb == "LINK" && @irc.owner == true
+WHEN @irc.cmd == "ROOM" && @irc.verb == "LINK" && @irc.owner == true && @irc.links < 20
   EMIT @irc.res.action = "allow"
 WHEN @irc.cmd == "TOPIC" && @irc.room == true && @irc.owner == true
   EMIT @irc.res.action = "allow"

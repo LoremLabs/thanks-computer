@@ -108,6 +108,7 @@ func newHarness(t *testing.T, tune func(*settings)) *harness {
 	cfg := settings{
 		pingInterval: time.Minute, pingTimeout: time.Minute, registerTimeout: time.Minute,
 		sendQ: 256, historyTTL: time.Hour, fillWait: 50 * time.Millisecond, maxLogins: 3,
+		limits: defaultLimits,
 	}
 	if tune != nil {
 		tune(&cfg)

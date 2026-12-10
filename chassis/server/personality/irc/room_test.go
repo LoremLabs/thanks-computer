@@ -648,7 +648,7 @@ func (c *testClient) linkOf(room string, now func() time.Time) string {
 // the room closes them. A token is said once, and is in no run and no
 // log.
 func TestInvitationLinks(t *testing.T) {
-	h := newHarness(t, nil)
+	h := newHarness(t, func(s *settings) { s.limits.links = 5 })
 	var skew atomic.Int64
 	h.srv.now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
 	h.setRules(roomRules)
@@ -722,16 +722,16 @@ func TestInvitationLinks(t *testing.T) {
 		t.Fatalf("after a ban: %+v", d.Links)
 	}
 
-	// At most 20 open at once.
+	// At most the failsafe's links open at once (lowered here to 5).
 	alice.send("ROOM REVOKE " + room)
 	alice.expect("ROOM REVOKED " + room)
-	for range maxLinks {
+	for range h.cfg.limits.links {
 		alice.linkOf(room, h.srv.now)
 	}
 	alice.send("ROOM LINK " + room)
 	alice.expect("FAIL ROOM TOO_MANY_LINKS LINK " + room)
 	alice.send("ROOM REVOKE " + room)
-	alice.expect("ROOM REVOKED " + room + " 20")
+	alice.expect("ROOM REVOKED " + room + " 5")
 
 	// Deleted, its room takes its links with it; made again, the name
 	// has none.

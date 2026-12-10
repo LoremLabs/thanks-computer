@@ -61,20 +61,17 @@ import (
 //
 // The stack decides policy: who may make a room, invite, remove or ban
 // people, make links, set a topic, switch a room's mode or delete it, and
-// how many may be in one. Each of those runs must return allow.
-// Membership the server enforces itself, within caps of its own.
+// how many rooms, people and links there may be: the runs' facts say how
+// many there are (owned, rooms, members, links). Each of those runs must
+// return allow. Membership the server enforces itself, and its own caps
+// (limits) are only failsafes, far past any network's policy.
 
 const (
 	modePublic  = "public"
 	modePrivate = "private"
 
-	maxRoomPeople = 100                // a room's members, invitations and open links
-	maxRooms      = maxChannels - 1    // the rooms an account owns or is in: #lobby is the other channel
-	maxInvited    = 50                 // the pending invitations an account's index keeps
-	maxDirectory  = 1000               // the public rooms LIST can show
-	maxLinks      = 20                 // a room's open invitation links
-	linkTTL       = 7 * 24 * time.Hour // how long a link stays open
-	kickLen       = 255                // KICKLEN
+	linkTTL = 7 * 24 * time.Hour // how long a link stays open
+	kickLen = 255                // KICKLEN
 
 	// mendAfter is how old an index entry must be before a read may drop
 	// it for want of a record: it is written first, and its record may
@@ -95,6 +92,7 @@ var (
 	errContention = errors.New("irc: a record kept changing")
 	errBadLink    = errors.New("irc: the link was used, revoked or has expired")
 	errManyLinks  = errors.New("irc: the room has as many open links as it can")
+	errManyBans   = errors.New("irc: the room has as many bans as it can")
 )
 
 // Room roles, as an index and ROOM LIST name them.
@@ -197,6 +195,25 @@ func (d *roomDoc) openLinks(now time.Time) int {
 	}
 	return n
 }
+
+// limits are the server's own caps on rooms. They are failsafes, not
+// policy, which is the stack's: each is far past what a network would
+// allow, and bounds what one record holds (a member is about 100 bytes, a
+// link about 180), or what one command reads.
+type limits struct {
+	rooms     int // rooms an account owns or is in; CHANLIMIT is one more, for #lobby
+	people    int // a room's members, invitations and open links
+	links     int // a room's open invitation links
+	bans      int // a room's bans
+	invited   int // pending invitations an account's index keeps; past it, the oldest go
+	directory int // public rooms, which LIST reads every record of
+}
+
+var defaultLimits = limits{rooms: 1000, people: 2000, links: 1000, bans: 2000, invited: 1000, directory: 1000}
+
+// channels is how many channels a connection may be in (CHANLIMIT): its
+// rooms, and #lobby.
+func (l limits) channels() int { return l.rooms + 1 }
 
 type roomEntry struct {
 	R  string    `json:"r"` // owner, member or invited
@@ -371,9 +388,9 @@ func (n *network) setRoomEntry(ctx context.Context, account, folded, role string
 				inv = append(inv, f)
 			}
 		}
-		if len(inv) > maxInvited {
+		if max := n.srv.cfg.limits.invited; len(inv) > max {
 			sort.Slice(inv, func(i, j int) bool { return d.Rooms[inv[i]].At.Before(d.Rooms[inv[j]].At) })
-			for _, f := range inv[:len(inv)-maxInvited] {
+			for _, f := range inv[:len(inv)-max] {
 				delete(d.Rooms, f)
 			}
 		}
@@ -405,7 +422,7 @@ func (n *network) list(ctx context.Context, folded string, public bool) {
 			return errUnchanged
 		case !public:
 			delete(d.Rooms, folded)
-		case len(d.Rooms) >= maxDirectory:
+		case len(d.Rooms) >= n.srv.cfg.limits.directory:
 			return errRoomFull
 		default:
 			d.Rooms[folded] = now
@@ -442,29 +459,30 @@ func (n *network) publicRooms(ctx context.Context) ([]roomDoc, error) {
 }
 
 // rooms reads the records of the rooms named (by folded name), in name
-// order; a record missing or unreadable is a zero roomDoc.
+// order, as many at a time as the KV reads at once; a record missing or
+// unreadable is a zero roomDoc.
 func (n *network) rooms(ctx context.Context, names map[string]time.Time) ([]roomDoc, error) {
 	sorted := make([]string, 0, len(names))
 	for f := range names {
 		sorted = append(sorted, f)
 	}
 	sort.Strings(sorted)
-	if len(sorted) == 0 {
-		return nil, nil
-	}
-	refs := make([]kvstore.Ref, len(sorted))
-	for i, f := range sorted {
-		refs[i] = kvstore.Ref{Namespace: clusterNS, Key: roomKey(f)}
-	}
-	hits, err := n.srv.kv.GetMany(ctx, n.tenant, refs)
-	if err != nil {
-		return nil, err
-	}
 	out := make([]roomDoc, len(sorted))
-	for i, f := range sorted {
-		var d roomDoc
-		if hits[i].Found && json.Unmarshal(hits[i].Value, &d) == nil && d.Name == f {
-			out[i] = d
+	for start := 0; start < len(sorted); start += kvstore.MaxBatchItems {
+		chunk := sorted[start:min(start+kvstore.MaxBatchItems, len(sorted))]
+		refs := make([]kvstore.Ref, len(chunk))
+		for i, f := range chunk {
+			refs[i] = kvstore.Ref{Namespace: clusterNS, Key: roomKey(f)}
+		}
+		hits, err := n.srv.kv.GetMany(ctx, n.tenant, refs)
+		if err != nil {
+			return nil, err
+		}
+		for i, f := range chunk {
+			var d roomDoc
+			if hits[i].Found && json.Unmarshal(hits[i].Value, &d) == nil && d.Name == f {
+				out[start+i] = d
+			}
 		}
 	}
 	return out, nil
@@ -646,7 +664,7 @@ func (n *network) enter(ctx context.Context, folded, account string, gen int64) 
 			return errBanned
 		case d.private() && !invited:
 			return errNotInvited
-		case !invited && d.people() >= maxRoomPeople:
+		case !invited && d.people() >= n.srv.cfg.limits.people:
 			return errRoomFull
 		}
 		delete(d.Invited, account)
@@ -668,7 +686,7 @@ func (n *network) invite(ctx context.Context, folded, account, by string, gen in
 			return errUnchanged
 		case d.banned(account):
 			return errBanned
-		case d.people() >= maxRoomPeople:
+		case d.people() >= n.srv.cfg.limits.people:
 			return errRoomFull
 		}
 		d.Invited[account] = roomInvite{By: by, At: now}
@@ -728,8 +746,9 @@ func (n *network) removeMember(ctx context.Context, folded, account, by, reason 
 // setMode makes the room at generation gen public or private, and tells
 // its members; already so, nothing happens.
 func (n *network) setMode(ctx context.Context, folded, by, mode string, gen int64) error {
-	changed := false
+	var changed bool
 	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		changed = false // a retry starts again
 		if d.mode() == mode {
 			return errUnchanged
 		}
@@ -754,8 +773,12 @@ func (n *network) ban(ctx context.Context, folded, target, by string, gen int64)
 	var changed, member, invited bool
 	now := n.srv.now().UTC()
 	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
-		if d.banned(target) {
+		changed, member, invited = false, false, false // a retry starts again
+		switch {
+		case d.banned(target):
 			return errUnchanged
+		case len(d.Banned) >= n.srv.cfg.limits.bans:
+			return errManyBans
 		}
 		_, member = d.Members[target]
 		_, invited = d.Invited[target]
@@ -779,8 +802,9 @@ func (n *network) ban(ctx context.Context, folded, target, by string, gen int64)
 
 // unban lets target join the room again; not banned, nothing happens.
 func (n *network) unban(ctx context.Context, folded, target, by string, gen int64) error {
-	changed := false
+	var changed bool
 	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		changed = false // a retry starts again
 		if !d.banned(target) {
 			return errUnchanged
 		}
@@ -886,9 +910,9 @@ func (n *network) makeLink(ctx context.Context, folded, by string, gen int64) (s
 		switch {
 		case !d.member(by):
 			return errNotMember
-		case len(d.Links) >= maxLinks:
+		case len(d.Links) >= n.srv.cfg.limits.links:
 			return errManyLinks
-		case d.people() >= maxRoomPeople:
+		case d.people() >= n.srv.cfg.limits.people:
 			return errRoomFull
 		}
 		d.Links[hash] = roomLink{By: by, At: now, Expires: expires}

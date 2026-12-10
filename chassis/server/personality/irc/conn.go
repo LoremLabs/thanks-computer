@@ -33,8 +33,6 @@ const (
 	maxBody = 512
 	// maxSASL bounds a decoded SASL response: an id_token and two nicks.
 	maxSASL = oidc.MaxTokenBytes + 64
-	// maxChannels a connection may be in (CHANLIMIT).
-	maxChannels = 20
 	// maxJoinTargets per JOIN (TARGMAX).
 	maxJoinTargets = 10
 	// historyMax is the most lines one CHATHISTORY returns (CHATHISTORY=).
@@ -532,7 +530,7 @@ func (c *client) tryRegister() error {
 	c.numeric("004", c.host, "thanks-computer", "i", "bimnt")
 	c.numeric("005",
 		"NETWORK="+network, "CASEMAPPING=ascii", "CHANTYPES=#", "NICKLEN="+strconv.Itoa(nickLen),
-		"CHANNELLEN="+strconv.Itoa(channelLen), "CHANLIMIT=#:"+strconv.Itoa(maxChannels), "TOPICLEN="+strconv.Itoa(topicLen),
+		"CHANNELLEN="+strconv.Itoa(channelLen), "CHANLIMIT=#:"+strconv.Itoa(c.srv.cfg.limits.channels()), "TOPICLEN="+strconv.Itoa(topicLen),
 		"PREFIX=(ov)@+", "CHANMODES=b,,,imnt", "TARGMAX=PRIVMSG:1,NOTICE:1,KICK:1,JOIN:"+strconv.Itoa(maxJoinTargets),
 		"CHATHISTORY="+strconv.Itoa(historyMax), "MSGREFTYPES=msgid,timestamp", "UTF8ONLY",
 		"are supported by this server")
@@ -569,7 +567,7 @@ func (c *client) joinCmd(m ircmsg.Message) error {
 		if ch, _ := c.joined(name); ch != nil {
 			continue
 		}
-		if len(c.liveChannels()) >= maxChannels {
+		if len(c.liveChannels()) >= c.srv.cfg.limits.channels() {
 			c.numeric("405", name, "You have joined too many channels")
 			continue
 		}
