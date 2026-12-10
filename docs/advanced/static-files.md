@@ -114,6 +114,19 @@ requests.
   `--filecas-max-file-bytes` (10 MiB) is served without being cached. A single
   very large asset still belongs on a CDN.
 
+## A suspended tenant
+
+A tenant that is suspended, disabled or out of credit is refused on its files as
+on its rules: `402` or `403`, with the reason in `x-txc-deny-reason`. That holds
+for every path static would answer on the tenant's hostname, a conditional
+request and the default `favicon.ico` included, and no bytes are read. Static
+answers before the request reaches the tenant's stack, so it asks the same
+admission check itself.
+
+Two things are not applied to files: a tenant's rate and concurrency limits
+count only the requests that reach its stack, and a file served is not metered
+against the tenant's usage.
+
 :::warning
 A request path with **any segment that starts with `_`** is never served over
 HTTP — it's treated as private (e.g. `FILES/_mail/` email templates: readable by

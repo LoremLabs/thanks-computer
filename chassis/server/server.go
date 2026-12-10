@@ -826,7 +826,20 @@ func awaitTerminalState(ctx context.Context, runs *continuation.Runs, runID, sta
 // request with no method (an internal caller) counts as GET. A path with a
 // "_"-prefixed segment is private unless its layer marks it public; Lookup
 // enforces that, and falls through on a private path without leaking it.
-func staticResultBody(ctx context.Context, ix *static.Index, fcas filecas.Store, in []byte) string {
+//
+// Admission: static answers at scope 50, before route@100 hands the request to
+// its tenant, and the processor checks admission only at that handoff. So
+// whenever static is about to answer a request routed to a tenant, it asks
+// adm first, and a denied tenant gets the same transport-neutral denial the
+// handoff would have given it (402 or 403, with its reason) instead of the
+// file. Without this a suspended or out-of-credit tenant's FILES/ kept
+// answering 200 while its rules answered 402 (seen on the hosted fleet
+// 2026-12-10). The check is on every answer static gives for that hostname,
+// the chassis-wide and embedded layers included, and before any bytes are
+// read. Requests static passes through are left to the handoff. Only the
+// suspend/disable decision is applied here; a tenant's rate and concurrency
+// limits still count only the requests that reach its stack. adm may be nil.
+func staticResultBody(ctx context.Context, ix *static.Index, fcas filecas.Store, adm admission.Provider, in []byte) string {
 	if m := gjson.GetBytes(in, "_txc.web.req.method").String(); m != "" && m != http.MethodGet && m != http.MethodHead {
 		return "{}"
 	}
@@ -855,6 +868,15 @@ func staticResultBody(ctx context.Context, ix *static.Index, fcas filecas.Store,
 	halt := func(env string) string {
 		env, _ = sjson.Set(env, "_txc.halt", true)
 		return env
+	}
+
+	// A denied tenant gets its denial, not the file (see the doc comment).
+	// MarkDenied names the tenant, so the usage record of the refusal is the
+	// tenant's own, at no fuel, as a refusal at the handoff is.
+	if (r.Found || r.Owned) && adm != nil && tenant != "" {
+		if d := adm.Decide(tenant); !d.Admit {
+			return halt(admission.MarkDenied("{}", d, tenant))
+		}
 	}
 
 	// Cache policy: HTML is the entry point that references content-hashed assets, so
@@ -2015,7 +2037,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	}
 	pu.Handle([]byte("txco://static"), event.OpsHandlerFunc(
 		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
-			return event.Payload{Raw: staticResultBody(ctx, staticIndex, staticStore, in), Type: event.JSON}, nil
+			return event.Payload{Raw: staticResultBody(ctx, staticIndex, staticStore, pu.Admission, in), Type: event.JSON}, nil
 		}))
 
 	// `txco://read-file` reads the routed stack's static FILES/ assets into

@@ -207,7 +207,7 @@ func TestStaticResultBodyMarkdown(t *testing.T) {
 	}
 
 	// Routed into the inlet: / is index.md, never web's index.html.
-	env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/", "web/_markdown", "acme", ""))
+	env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/", "web/_markdown", "acme", ""))
 	if body(t, env) != "# Home" {
 		t.Fatalf("inlet /: %s", env)
 	}
@@ -218,28 +218,28 @@ func TestStaticResultBodyMarkdown(t *testing.T) {
 		t.Fatalf("cache-control = %q", cc)
 	}
 	etag := gjson.Get(env, "_txc.web.res.headers.etag.0").String()
-	if c := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/", "web/_markdown", "acme", etag)); gjson.Get(c, "_txc.web.res.status").Int() != 304 {
+	if c := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/", "web/_markdown", "acme", etag)); gjson.Get(c, "_txc.web.res.status").Int() != 304 {
 		t.Fatalf("want 304: %s", c)
 	}
 	// An inlet miss falls through to its ops.
-	if env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/nope", "web/_markdown", "acme", "")); env != "{}" {
+	if env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/nope", "web/_markdown", "acme", "")); env != "{}" {
 		t.Fatalf("inlet miss: %s", env)
 	}
 
 	// On web: /about.md (which web lacks) is the inlet's, whatever Accept says.
-	if env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/about.md", "web", "acme", "")); body(t, env) != "# About" {
+	if env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/about.md", "web", "acme", "")); body(t, env) != "# About" {
 		t.Fatalf("direct /about.md: %s", env)
 	}
 	// web's own file wins.
-	if env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/own.md", "web", "acme", "")); body(t, env) != "# web's own" {
+	if env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/own.md", "web", "acme", "")); body(t, env) != "# web's own" {
 		t.Fatalf("/own.md: %s", env)
 	}
 	// /about stays web's: a miss there (no about.html) is not the markdown.
-	if env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/about", "web", "acme", "")); env != "{}" {
+	if env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/about", "web", "acme", "")); env != "{}" {
 		t.Fatalf("/about on web: %s", env)
 	}
 	// Unrouted requests never reach an inlet.
-	if env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/about.md", "", "acme", "")); env != "{}" {
+	if env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/about.md", "", "acme", "")); env != "{}" {
 		t.Fatalf("unrouted /about.md: %s", env)
 	}
 }

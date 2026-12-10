@@ -142,7 +142,7 @@ func TestStaticResultBodyStoreFailureIs503(t *testing.T) {
 	tr := &captureTracer{}
 	ctx := trace.WithContext(context.Background(), tr)
 	start := time.Now()
-	env := staticResultBody(ctx, ix, boundedReads{Store: s, budget: 20 * time.Millisecond}, reqInTenant(t, "/app.js", "web", "acme", ""))
+	env := staticResultBody(ctx, ix, boundedReads{Store: s, budget: 20 * time.Millisecond}, nil, reqInTenant(t, "/app.js", "web", "acme", ""))
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("took %s", took)
 	}
@@ -169,7 +169,7 @@ func TestStaticResultBodyStoreFailureIs503(t *testing.T) {
 
 	// A plain store error, no timeout: the same answer.
 	s = &scriptedStore{steps: []func(context.Context) ([]byte, error){fails(errors.New("bucket unreachable"))}}
-	env = staticResultBody(context.Background(), ix, boundedReads{Store: s, budget: time.Second}, reqInTenant(t, "/app.js", "web", "acme", ""))
+	env = staticResultBody(context.Background(), ix, boundedReads{Store: s, budget: time.Second}, nil, reqInTenant(t, "/app.js", "web", "acme", ""))
 	if gjson.Get(env, "_txc.web.res.status").Int() != 503 || s.count() != 2 {
 		t.Fatalf("calls %d env %s", s.count(), env)
 	}
@@ -179,7 +179,7 @@ func TestStaticResultBodyStoreFailureIs503(t *testing.T) {
 func TestStaticResultBodyServesOnRetry(t *testing.T) {
 	ix, _ := staticCASIndex(t)
 	s := &scriptedStore{steps: []func(context.Context) ([]byte, error){hangs, serves("console.log(1)")}}
-	env := staticResultBody(context.Background(), ix, boundedReads{Store: s, budget: 20 * time.Millisecond}, reqInTenant(t, "/app.js", "web", "acme", ""))
+	env := staticResultBody(context.Background(), ix, boundedReads{Store: s, budget: 20 * time.Millisecond}, nil, reqInTenant(t, "/app.js", "web", "acme", ""))
 	if gjson.Get(env, "_txc.web.res.status").Int() != 200 || body(t, env) != "console.log(1)" || s.count() != 2 {
 		t.Fatalf("calls %d env %s", s.count(), env)
 	}

@@ -59,7 +59,7 @@ func TestStaticResultBodyLayeredAndETag(t *testing.T) {
 	mkfile(t, ws, "OPS/hello-world/FILES/robots.txt", "STACK")
 	ix := static.NewIndex(ws, zap.NewNop())
 
-	env := staticResultBody(context.Background(), ix, nil, reqIn(t, "/robots.txt", "hello-world", ""))
+	env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/robots.txt", "hello-world", ""))
 	if gjson.Get(env, "_txc.web.res.status").Int() != 200 || !gjson.Get(env, "_txc.halt").Bool() {
 		t.Fatalf("want 200+halt; env=%s", env)
 	}
@@ -72,7 +72,7 @@ func TestStaticResultBodyLayeredAndETag(t *testing.T) {
 	}
 
 	// Conditional GET with the matching ETag → 304, no body.
-	c := staticResultBody(context.Background(), ix, nil, reqIn(t, "/robots.txt", "hello-world", etag))
+	c := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/robots.txt", "hello-world", etag))
 	if gjson.Get(c, "_txc.web.res.status").Int() != 304 {
 		t.Fatalf("want 304; env=%s", c)
 	}
@@ -83,7 +83,7 @@ func TestStaticResultBodyLayeredAndETag(t *testing.T) {
 		t.Fatalf("304 must halt")
 	}
 
-	if body(t, staticResultBody(context.Background(), ix, nil, reqIn(t, "/robots.txt", "", ""))) != "CHASSIS" {
+	if body(t, staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/robots.txt", "", ""))) != "CHASSIS" {
 		t.Fatal("unrouted must fall back to chassis")
 	}
 }
@@ -95,7 +95,7 @@ func TestStaticResultBodyIfNoneMatchForms(t *testing.T) {
 	ws := t.TempDir()
 	mkfile(t, ws, "OPS/site/FILES/robots.txt", "User-agent: *")
 	ix := static.NewIndex(ws, zap.NewNop())
-	full := staticResultBody(context.Background(), ix, nil, reqIn(t, "/robots.txt", "site", ""))
+	full := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/robots.txt", "site", ""))
 	etag := gjson.Get(full, "_txc.web.res.headers.etag.0").String() // quoted
 	bare := etag[1 : len(etag)-1]
 
@@ -118,7 +118,7 @@ func TestStaticResultBodyIfNoneMatchForms(t *testing.T) {
 			for i, l := range c.lines {
 				in, _ = sjson.Set(in, "_txc.web.req.headers.If-None-Match."+string(rune('0'+i)), l)
 			}
-			env := staticResultBody(context.Background(), ix, nil, []byte(in))
+			env := staticResultBody(context.Background(), ix, nil, nil, []byte(in))
 			if got := gjson.Get(env, "_txc.web.res.status").Int(); got != c.want {
 				t.Fatalf("status=%d want %d; env=%s", got, c.want, env)
 			}
@@ -148,7 +148,7 @@ func TestStaticResultBodyMethods(t *testing.T) {
 		if c.method == "" {
 			in = reqIn(t, c.path, "site", "")
 		}
-		env := staticResultBody(context.Background(), ix, nil, in)
+		env := staticResultBody(context.Background(), ix, nil, nil, in)
 		if served := gjson.Get(env, "_txc.halt").Bool(); served != c.served {
 			t.Errorf("%s %s: served=%v want %v; env=%s", c.method, c.path, served, c.served, env)
 		}
@@ -166,7 +166,7 @@ func TestStaticResultBodyImmutableAndDotPath(t *testing.T) {
 	ix := static.NewIndex(ws, zap.NewNop())
 
 	cc := func(p string) string {
-		env := staticResultBody(context.Background(), ix, nil, reqIn(t, p, "site", ""))
+		env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, p, "site", ""))
 		return gjson.Get(env, "_txc.web.res.headers.cache-control.0").String()
 	}
 	if got := cc("/app/immutable/x.js"); got != "public, max-age=31536000, immutable" {
@@ -175,7 +175,7 @@ func TestStaticResultBodyImmutableAndDotPath(t *testing.T) {
 	if got := cc("/app/immutable/page.html"); got != "max-age=0, must-revalidate" {
 		t.Errorf("html under an immutable prefix cache-control=%q", got)
 	}
-	if env := staticResultBody(context.Background(), ix, nil, reqIn(t, "/.env", "site", "")); env != "{}" {
+	if env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/.env", "site", "")); env != "{}" {
 		t.Errorf("/.env: want a fall-through, got %s", env)
 	}
 }
@@ -188,19 +188,19 @@ func TestStaticResultBodyCachePolicy(t *testing.T) {
 	mkfile(t, ws, "OPS/site/FILES/robots.txt", "User-agent: *")
 	ix := static.NewIndex(ws, zap.NewNop())
 
-	html := staticResultBody(context.Background(), ix, nil, reqIn(t, "/index.html", "site", ""))
+	html := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/index.html", "site", ""))
 	if cc := gjson.Get(html, "_txc.web.res.headers.cache-control.0").String(); cc != "max-age=0, must-revalidate" {
 		t.Fatalf("html cache-control=%q want max-age=0, must-revalidate; env=%s", cc, html)
 	}
 
-	asset := staticResultBody(context.Background(), ix, nil, reqIn(t, "/robots.txt", "site", ""))
+	asset := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/robots.txt", "site", ""))
 	if cc := gjson.Get(asset, "_txc.web.res.headers.cache-control.0").String(); cc != "public, max-age=3600" {
 		t.Fatalf("asset cache-control=%q want public, max-age=3600; env=%s", cc, asset)
 	}
 
 	// A conditional GET of the HTML → 304 that carries the same (revalidate) policy.
 	etag := gjson.Get(html, "_txc.web.res.headers.etag.0").String()
-	c := staticResultBody(context.Background(), ix, nil, reqIn(t, "/index.html", "site", etag))
+	c := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/index.html", "site", etag))
 	if gjson.Get(c, "_txc.web.res.status").Int() != 304 {
 		t.Fatalf("want 304; env=%s", c)
 	}
@@ -216,7 +216,7 @@ func TestStaticResultBodyOwnedDir404(t *testing.T) {
 	mkfile(t, ws, "FILES/assets/app.css", "body{}")
 	ix := static.NewIndex(ws, zap.NewNop())
 
-	env := staticResultBody(context.Background(), ix, nil, reqIn(t, "/assets/missing.js", "", ""))
+	env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/assets/missing.js", "", ""))
 	if gjson.Get(env, "_txc.web.res.status").Int() != 404 {
 		t.Fatalf("owned miss must be 404; env=%s", env)
 	}
@@ -230,7 +230,7 @@ func TestStaticResultBodyOwnedDir404(t *testing.T) {
 
 // Embedded favicon with no workspace.
 func TestStaticResultBodyEmbeddedFavicon(t *testing.T) {
-	env := staticResultBody(context.Background(), static.NewIndex("", zap.NewNop()), nil, reqIn(t, "/favicon.ico", "", ""))
+	env := staticResultBody(context.Background(), static.NewIndex("", zap.NewNop()), nil, nil, reqIn(t, "/favicon.ico", "", ""))
 	if gjson.Get(env, "_txc.web.res.status").Int() != 200 {
 		t.Fatalf("want 200; env=%s", env)
 	}
@@ -242,14 +242,14 @@ func TestStaticResultBodyEmbeddedFavicon(t *testing.T) {
 // Missing top-level path (no owning dir) passes through unchanged.
 func TestStaticResultBodyMissIsPassthrough(t *testing.T) {
 	ix := static.NewIndex(t.TempDir(), zap.NewNop())
-	if env := staticResultBody(context.Background(), ix, nil, reqIn(t, "/robots.txt", "", "")); env != "{}" {
+	if env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/robots.txt", "", "")); env != "{}" {
 		t.Fatalf("miss must be {}; got %s", env)
 	}
 }
 
 func TestStaticResultBodyTraversalRejected(t *testing.T) {
 	ix := static.NewIndex(t.TempDir(), zap.NewNop())
-	if env := staticResultBody(context.Background(), ix, nil, reqIn(t, "/../server.go", "", "")); env != "{}" {
+	if env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/../server.go", "", "")); env != "{}" {
 		t.Fatalf("traversal must miss; got %s", env)
 	}
 }
@@ -263,14 +263,14 @@ func TestStaticResultBodyUnderscorePrivate(t *testing.T) {
 	mkfile(t, ws, "FILES/pub/_inner/x.txt", "nested secret")
 	ix := static.NewIndex(ws, zap.NewNop())
 
-	if env := staticResultBody(context.Background(), ix, nil, reqIn(t, "/_mail/welcome.html", "", "")); env != "{}" {
+	if env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/_mail/welcome.html", "", "")); env != "{}" {
 		t.Fatalf("_-prefixed must fall through {}, got %s", env)
 	}
-	if env := staticResultBody(context.Background(), ix, nil, reqIn(t, "/pub/_inner/x.txt", "", "")); env != "{}" {
+	if env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/pub/_inner/x.txt", "", "")); env != "{}" {
 		t.Fatalf("nested _-segment must fall through {}, got %s", env)
 	}
 	// Path normalization (/pub/../_mail/...) resolves before the check.
-	if env := staticResultBody(context.Background(), ix, nil, reqIn(t, "/pub/../_mail/welcome.html", "", "")); env != "{}" {
+	if env := staticResultBody(context.Background(), ix, nil, nil, reqIn(t, "/pub/../_mail/welcome.html", "", "")); env != "{}" {
 		t.Fatalf("normalized _-segment must fall through {}, got %s", env)
 	}
 }
@@ -332,7 +332,7 @@ func TestStaticResultBodyTenantCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/index.html", "web", "acme", ""))
+	env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/index.html", "web", "acme", ""))
 	if gjson.Get(env, "_txc.web.res.status").Int() != 200 || !gjson.Get(env, "_txc.halt").Bool() {
 		t.Fatalf("want 200+halt; env=%s", env)
 	}
@@ -348,21 +348,21 @@ func TestStaticResultBodyTenantCAS(t *testing.T) {
 	}
 
 	// Conditional GET by the content hash → 304.
-	c := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/index.html", "web", "acme", etag))
+	c := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/index.html", "web", "acme", etag))
 	if gjson.Get(c, "_txc.web.res.status").Int() != 304 {
 		t.Fatalf("want 304; env=%s", c)
 	}
 
 	// Unknown tenant must not resolve (isolation).
-	if env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/index.html", "web", "other", "")); env != "{}" {
+	if env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/index.html", "web", "other", "")); env != "{}" {
 		t.Fatalf("unknown tenant must miss; got %s", env)
 	}
 	// Indexed file with bytes absent from the CAS → fall through {} (no 500).
-	if env := staticResultBody(ctx, ix, fcas, reqInTenant(t, "/orphan.html", "web", "acme", "")); env != "{}" {
+	if env := staticResultBody(ctx, ix, fcas, nil, reqInTenant(t, "/orphan.html", "web", "acme", "")); env != "{}" {
 		t.Fatalf("CAS miss must fall through {}; got %s", env)
 	}
 	// Nil store → tenant entry falls through {} (open-core embedder).
-	if env := staticResultBody(ctx, ix, nil, reqInTenant(t, "/index.html", "web", "acme", "")); env != "{}" {
+	if env := staticResultBody(ctx, ix, nil, nil, reqInTenant(t, "/index.html", "web", "acme", "")); env != "{}" {
 		t.Fatalf("nil fcas must fall through {}; got %s", env)
 	}
 }
