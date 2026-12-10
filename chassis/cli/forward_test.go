@@ -70,6 +70,12 @@ func TestForwardToServerPollLoop(t *testing.T) {
 
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			// The command-list fetch that follows a success (servercmds.go):
+			// this chassis has none.
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		var req struct {
 			Args   []string `json:"args"`
 			Cursor string   `json:"cursor"`
@@ -112,6 +118,12 @@ func TestForwardToServerTenantFallback(t *testing.T) {
 
 	var adminHits, tenantHits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			// The command-list fetch that follows a success (servercmds.go):
+			// this chassis has none.
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		switch r.URL.Path {
 		case "/v1/cli":
 			adminHits++
@@ -166,7 +178,13 @@ func TestForwardToServerSingleShot(t *testing.T) {
 	t.Setenv("TXCO_HOME", t.TempDir())
 
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			// The command-list fetch that follows a success (servercmds.go):
+			// this chassis has none.
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		calls++
 		_ = json.NewEncoder(w).Encode(map[string]any{"stdout": "done\n", "exit": 0})
 	}))

@@ -149,3 +149,35 @@ func (c *Controller) handleTenantCLIExec(w http.ResponseWriter, r *http.Request)
 		AwaitCallback: res.AwaitCallback,
 	})
 }
+
+// cliListResponse is what GET /v1/cli and GET /v1/tenants/{tenant}/cli answer:
+// the commands this server runs for the caller, for the CLI's help menu.
+type cliListResponse struct {
+	Commands []clicmd.Info `json:"commands"`
+}
+
+// handleCLIList lists the super-admin commands (the ones POST /v1/cli runs),
+// to a super-admin only: an operator's verbs are not a tenant's to see.
+func (c *Controller) handleCLIList(w http.ResponseWriter, r *http.Request) {
+	if err := policy.RequireSuperAdmin(r.Context()); err != nil {
+		auth.WriteForbidden(w, signature.ErrCapabilityDenied)
+		return
+	}
+	writeJSON(w, http.StatusOK, cliListResponse{Commands: clicmd.List()})
+}
+
+// handleTenantCLIList lists the tenant-scoped commands (the ones
+// POST /v1/tenants/{tenant}/cli runs), behind the same membership gate as
+// running one.
+func (c *Controller) handleTenantCLIList(w http.ResponseWriter, r *http.Request) {
+	ac := auth.FromContext(r.Context())
+	if ac == nil || ac.TenantSlug == "" {
+		auth.WriteForbidden(w, signature.ErrCapabilityDenied)
+		return
+	}
+	if !ac.SuperAdmin && len(ac.Capabilities) == 0 {
+		auth.WriteForbidden(w, signature.ErrCapabilityDenied)
+		return
+	}
+	writeJSON(w, http.StatusOK, cliListResponse{Commands: clicmd.ListTenant()})
+}

@@ -149,7 +149,13 @@ func Dispatch(args []string, stdout, stderr io.Writer) (status int, ok bool) {
 		// Top-level convenience alias for `auth whoami` — confirm the
 		// chassis's view of the active identity. Users reflexively type
 		// `txco whoami`, so route it instead of erroring as unknown.
-		return auth.Dispatch(append([]string{"whoami"}, rest...), stdout, stderr), true
+		status := auth.Dispatch(append([]string{"whoami"}, rest...), stdout, stderr)
+		if status == 0 {
+			// The chassis answered: keep its command list for the help menu.
+			globals, _ := splitForwardFlags(rest)
+			refreshServerCmdsFor(globals, true)
+		}
+		return status, true
 	case "use":
 		// Top-level convenience alias for `auth profile use` — switch the
 		// active signing profile (e.g. `txco use dev`, `txco use cloud`).
@@ -177,7 +183,13 @@ func Dispatch(args []string, stdout, stderr io.Writer) (status int, ok bool) {
 		// session. Hand the cloud package our version so it can warn (warn-
 		// only) after login if this CLI is below the chassis's minimum.
 		cloud.ClientVersion = Build.Version
-		return cloud.Dispatch(append([]string{"login"}, rest...), stdout, stderr), true
+		status := cloud.Dispatch(append([]string{"login"}, rest...), stdout, stderr)
+		if status == 0 {
+			// Signed in, and the enrolled profile is now the active one: learn
+			// what this chassis adds, so the next bare `txco` lists it.
+			refreshServerCmdsFor(map[string]string{}, true)
+		}
+		return status, true
 	case "logout":
 		return cloud.Dispatch(append([]string{"logout"}, rest...), stdout, stderr), true
 	case "cloud":
@@ -422,6 +434,20 @@ func printUsage(w io.Writer) {
 			{"upgrade", muted("Upgrade the txco CLI binary (self-update, or brew/source guidance)")},
 			{"completion <shell>", muted("Emit a shell completion script (use ") + hint("`txco completion bash|zsh|fish`") + muted(" for install steps)")},
 		}},
+	}
+	// Commands the chassis itself adds (a product binary's, forwarded to it),
+	// from the cache a sign-in / whoami / forwarded command keeps. Named for
+	// the chassis a bare command reaches from here; absent when it adds none.
+	if host, cmds := menuServerCmds(); len(cmds) > 0 {
+		g := group{name: "From " + host}
+		for _, c := range cmds {
+			desc := muted(c.Summary)
+			if c.Operator {
+				desc = muted(c.Summary + " (operator)")
+			}
+			g.rows = append(g.rows, row{c.Name, desc})
+		}
+		groups = append(groups, g)
 	}
 	// Each category is a magenta header; its commands indent one level under it.
 	for _, g := range groups {

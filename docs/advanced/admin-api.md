@@ -140,8 +140,13 @@ Tenant-scoped, under `/v1/tenants/{tenant}`:
 | `GET /runs` | The tenant's runs in flight in this process (`run:*:read`): `{runs: [{rid, tenant, src, entry, stack, stage, started, age_ms, aborted_by}]}` ([abort.md](../abort.md)) |
 | `POST /runs/{rid}/abort` · `POST /stacks/{name}/abort` | End a run, or every live run of a stack (`run:*:abort`); body `{reason}`. Answers `{aborted, rid|stack, published}`; a rid not in flight is `404 run_not_live` on one chassis and `202` with `published: true` on a fleet, where every node applies the `run.abort` control event and the one that holds the run ends it |
 
-Also present: `POST /v1/cli` (the admin UI's command bridge),
-`POST /v1/fleet/resync`, `GET·PUT /v1/dns/config`, and the delegated-zone
+Also present: `POST /v1/cli` (the admin UI's command bridge) and
+`GET /v1/cli`, which lists the commands a product binary has added to this
+chassis as `{commands: [{name, summary}]}`, to a super-admin; the tenant's own
+are at `GET /v1/tenants/{t}/cli`. The `txco` help menu shows them from a
+cache it refreshes at sign-in, on `whoami`, and after such a command runs.
+
+And: `POST /v1/fleet/resync`, `GET·PUT /v1/dns/config`, and the delegated-zone
 CRUD under `/v1/tenants/{t}/dns/zones` (`GET·POST`, `DELETE·PATCH /{origin}`
 — PATCH sets `answer_mode` / `stack_fallback`, see [dns.md](./protocols/dns.md)).
 

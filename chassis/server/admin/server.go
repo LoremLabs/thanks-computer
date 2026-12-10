@@ -423,6 +423,7 @@ func (c *Controller) Start() {
 	// command for args[0]. Unknown commands 404 (open core registers none);
 	// known commands require super-admin. Overlays register commands via clicmd.
 	protected.HandleFunc("/v1/cli", c.handleCLIExec).Methods(http.MethodPost)
+	protected.HandleFunc("/v1/cli", c.handleCLIList).Methods(http.MethodGet)
 	// Demo execution-hop endpoints — registered only under --demo-mode
 	// (set by `txco demo`). Their presence is the signal the admin-ui's
 	// probeDemoMode uses to auto-route to #demo, so a plain chassis /
@@ -477,6 +478,7 @@ func (c *Controller) Start() {
 	// Membership-gated (not super-admin); the CLI forwards here after /v1/cli
 	// 404s. Open core registers no tenant commands, so this 404s cleanly.
 	tenantR.HandleFunc("/cli", c.handleTenantCLIExec).Methods(http.MethodPost)
+	tenantR.HandleFunc("/cli", c.handleTenantCLIList).Methods(http.MethodGet)
 	tenantR.HandleFunc("/ops", c.handleListOps).Methods(http.MethodGet)
 	// Per-tenant cron timezone (txco cron config show|set). Localizes the
 	// tenant's @cron.* wall-clock fields; @cron.bucket stays UTC.

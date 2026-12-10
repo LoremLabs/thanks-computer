@@ -125,6 +125,11 @@ func forwardToServer(name string, args []string, stdout, stderr io.Writer) (stat
 	tenantMode := false
 	cursor := ""
 	first := true
+	// forbidden holds the super-admin endpoint's refusal while the tenant
+	// endpoint is tried: `txco credit` is an operator's command there, and a
+	// tenant may have its own command of that name. If the tenant endpoint has
+	// none, the refusal is what the user sees.
+	var forbidden error
 	// Poll loop: a single request for the common case; a POLLABLE command
 	// (Result.PollAfterMs > 0) makes us print, wait, and re-run with the
 	// returned cursor, until it stops or the user interrupts (Ctrl-C kills the
@@ -140,10 +145,20 @@ func forwardToServer(name string, args []string, stdout, stderr io.Writer) (stat
 		}
 		cancel()
 		if err != nil {
+			if first && !tenantMode && target.Tenant != "" && errors.Is(err, client.ErrCommandForbidden) {
+				forbidden = err
+				tenantMode = true // an operator's command → try the tenant's own
+				continue
+			}
 			if first && errors.Is(err, client.ErrCommandUnsupported) {
 				if !tenantMode && target.Tenant != "" {
 					tenantMode = true // admin exec 404'd → try the tenant endpoint
 					continue
+				}
+				if forbidden != nil {
+					fmt.Fprintf(stderr, "txco: %v\n", forbidden)
+					fmt.Fprintf(stderr, "  `%s` is an operator's command on this chassis. Run `txco` to see the commands for your tenant.\n", name)
+					return 1, true
 				}
 				return 0, false // unsupported on the applicable endpoint(s) → graceful fall-through
 			}
@@ -166,6 +181,11 @@ func forwardToServer(name string, args []string, stdout, stderr io.Writer) (stat
 			return awaitCallback(lb, opened, stdout, stderr), true
 		}
 		if res.PollAfterMs <= 0 {
+			if res.Exit == 0 {
+				// The chassis just answered us, so its command list is cheap
+				// to keep current for the help menu. No-op while it is fresh.
+				refreshServerCmds(target, false)
+			}
 			return res.Exit, true
 		}
 		cursor = res.Cursor

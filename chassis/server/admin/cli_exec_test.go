@@ -108,3 +108,54 @@ func TestTenantCLIExec(t *testing.T) {
 		t.Errorf("unknown command status=%d, want 404", rr.Code)
 	}
 }
+
+// The two listings feed the CLI's help menu. Each sits behind the gate of the
+// endpoint that runs its commands: super-admin for /v1/cli, membership for
+// the tenant's.
+func TestCLIListings(t *testing.T) {
+	c := newTestController(t, config.Config{Personalities: "admin", AuthMode: "open"})
+	noop := func(context.Context, []string) (clicmd.Result, error) { return clicmd.Result{}, nil }
+	clicmd.Register("listop", noop, clicmd.Summary("An operator's verb"))
+	clicmd.RegisterTenant("listtenant", noop, clicmd.Summary("A tenant's verb"))
+
+	get := func(h http.HandlerFunc, ac *auth.Context) (*httptest.ResponseRecorder, map[string]string) {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil).WithContext(auth.WithContext(context.Background(), ac))
+		rr := httptest.NewRecorder()
+		h(rr, req)
+		got := map[string]string{}
+		if rr.Code == http.StatusOK {
+			var resp cliListResponse
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode: %v body=%s", err, rr.Body.String())
+			}
+			for _, in := range resp.Commands {
+				got[in.Name] = in.Summary
+			}
+		}
+		return rr, got
+	}
+	member := &auth.Context{Source: "signed", ActorID: "actor_m", TenantSlug: "acme", TenantID: "tnt_acme", Capabilities: []string{"ops:acme:read"}}
+	admin := &auth.Context{Source: "signed", SuperAdmin: true, TenantSlug: "acme", TenantID: "tnt_acme"}
+	nonMember := &auth.Context{Source: "signed", ActorID: "actor_x", TenantSlug: "acme", TenantID: "tnt_acme"}
+
+	// A member sees the tenant's commands and none of the operator's.
+	rr, got := get(c.handleTenantCLIList, member)
+	if rr.Code != http.StatusOK || got["listtenant"] != "A tenant's verb" {
+		t.Fatalf("member tenant list: status=%d got=%v", rr.Code, got)
+	}
+	if _, leaked := got["listop"]; leaked {
+		t.Errorf("the tenant list carries an operator's command: %v", got)
+	}
+	if rr, _ := get(c.handleTenantCLIList, nonMember); rr.Code != http.StatusForbidden {
+		t.Errorf("non-member tenant list status=%d, want 403", rr.Code)
+	}
+
+	// The operator's list is a super-admin's only.
+	if rr, _ := get(c.handleCLIList, member); rr.Code != http.StatusForbidden {
+		t.Errorf("member operator list status=%d, want 403", rr.Code)
+	}
+	rr, got = get(c.handleCLIList, admin)
+	if rr.Code != http.StatusOK || got["listop"] != "An operator's verb" {
+		t.Fatalf("super-admin operator list: status=%d got=%v", rr.Code, got)
+	}
+}

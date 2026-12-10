@@ -11,7 +11,11 @@
 // back to its unknown-subcommand error.
 package clicmd
 
-import "context"
+import (
+	"context"
+	"sort"
+	"strings"
+)
 
 // Result is a forwarded command's rendered output plus a process-style exit
 // code. The CLI prints Stdout/Stderr verbatim and exits with Exit.
@@ -55,11 +59,55 @@ type Handler func(ctx context.Context, args []string) (Result, error)
 
 var registry = map[string]Handler{}
 
+// Info describes a registered command for a client's help menu: its name and
+// the one-line summary it was registered with.
+type Info struct {
+	Name    string `json:"name"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// Option adjusts a registration. See Summary.
+type Option func(*Info)
+
+// Summary gives a command the one line a client prints beside it in its help
+// menu ("Show this tenant's credit balance, usage, or buy more"). A command
+// registered without one still runs, and is left out of the menu: that is how
+// an alias, or a verb not meant to be advertised, stays unlisted.
+func Summary(s string) Option {
+	return func(i *Info) { i.Summary = strings.TrimSpace(s) }
+}
+
+var (
+	infos       = map[string]Info{}
+	tenantInfos = map[string]Info{}
+)
+
+func describe(name string, opts []Option) Info {
+	i := Info{Name: name}
+	for _, o := range opts {
+		o(&i)
+	}
+	return i
+}
+
+func listed(m map[string]Info) []Info {
+	out := make([]Info, 0, len(m))
+	for _, i := range m {
+		out = append(out, i)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	return out
+}
+
 // Register adds a command handler. Called from a backend package's init();
 // the product binary activates it with a blank import. Last registration wins.
-func Register(name string, h Handler) {
+func Register(name string, h Handler, opts ...Option) {
 	registry[name] = h
+	infos[name] = describe(name, opts)
 }
+
+// List returns every super-admin command, by name.
+func List() []Info { return listed(infos) }
 
 // Lookup returns the handler for name, if registered.
 func Lookup(name string) (Handler, bool) {
@@ -81,7 +129,13 @@ var tenantRegistry = map[string]Handler{}
 
 // RegisterTenant adds a tenant-scoped command handler, activated by a blank
 // import like Register. Last registration wins. Open core registers none.
-func RegisterTenant(name string, h Handler) { tenantRegistry[name] = h }
+func RegisterTenant(name string, h Handler, opts ...Option) {
+	tenantRegistry[name] = h
+	tenantInfos[name] = describe(name, opts)
+}
+
+// ListTenant returns every tenant-scoped command, by name.
+func ListTenant() []Info { return listed(tenantInfos) }
 
 // LookupTenant returns the tenant-scoped handler for name, if registered.
 func LookupTenant(name string) (Handler, bool) {
