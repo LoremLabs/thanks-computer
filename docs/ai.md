@@ -173,6 +173,7 @@ op is dropped, as for any bad `WITH`.
 | `parallel` | `false` asks the model for at most one call per answer; absent leaves it to the model |
 | `repair` | `error_results`: see above |
 | `strict` | `off` (default), `prefer` or `require`: strict decoding, below |
+| `reasoning` | `none`, `minimal`, `low`, `medium` or `high`: how much a reasoning model thinks before it answers. Absent, nothing is sent and the model's default stands. Allowed with or without `tools` |
 | `into` | Where the answer lands; the default is the top level. Not under `_txc` and not `chat` |
 
 **Strict decoding.** With `strict = "prefer"` a provider that can (OpenAI)
@@ -194,6 +195,25 @@ decoding aid: validate the arguments with `txco://schema/check` either way.
 | `txco_chat_tools_unsupported` | The backend takes no tools, or cannot bound parallel calls when asked to. Refused before any secret is read or anything is sent |
 | `txco_chat_pending_tool_result` | The transcript has unanswered calls (`detail.ids`) |
 | `txco_chat_tool_invalid`, `txco_chat_tool_names` | A malformed definition or transcript, a choice naming no offered tool, `parallel` without `tools`, two definitions with one name. The author's; the op is dropped |
+| `txco_chat_provider_http` | The provider answered an error. `detail.status` is its HTTP status and `detail.body` what it said, cut at 2 KB; an answer about a key is replaced whole |
+
+**Reasoning models and tools.** Some models refuse a combination at their
+default setting, and the provider's answer says so in `detail.body`.
+OpenAI's GPT-6 family (`gpt-6-luna`, `gpt-6.2-sol`) is one: on the chat
+completions endpoint, which this backend speaks, a request that offers
+tools is answered HTTP 400 unless reasoning is off. Say so in the rule:
+
+```txcl
+WITH messages  = ._messages,
+     tools     = ._tools.tools,
+     model     = "gpt-6-luna",
+     reasoning = "none"
+EXEC "ai://chat"
+```
+
+With `provider = "openai"` the setting is sent as `reasoning_effort`, with
+`provider = "openrouter"` as `reasoning: {effort}`. A call without tools
+needs nothing: leave `reasoning` out and the model's default stands.
 
 The step's model facts record `tools_offered`, the `tool_calls` names and
 `finish`, never the arguments. Tool definitions are input tokens like any

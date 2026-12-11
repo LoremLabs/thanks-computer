@@ -260,3 +260,44 @@ func TestJSONModeIgnoresToolMessages(t *testing.T) {
 		t.Error("a user message mentioning JSON did not turn JSON mode on")
 	}
 }
+
+// The reasoning setting is written only when the request names one, in the
+// dialect's own spelling: OpenAI's top-level field, OpenRouter's object. A
+// body that never named one is unchanged, with or without tools.
+func TestBuildBodyReasoning(t *testing.T) {
+	plain := chat.Request{Messages: []chat.Message{{Role: "user", Content: "hi"}}}
+	for _, o := range []Options{{}, {Reasoning: ReasoningEffortField}, {Reasoning: ReasoningObject}} {
+		out := body(t, plain, o)
+		if _, has := out["reasoning_effort"]; has {
+			t.Errorf("reasoning_effort written for a request that named none (%+v)", o)
+		}
+		if _, has := out["reasoning"]; has {
+			t.Errorf("reasoning written for a request that named none (%+v)", o)
+		}
+	}
+
+	req := chat.Request{
+		Messages:  []chat.Message{{Role: "user", Content: "find it"}},
+		Tools:     []chat.Tool{searchTool},
+		Reasoning: "none",
+	}
+	out := body(t, req, Options{Reasoning: ReasoningEffortField})
+	if out["reasoning_effort"] != "none" {
+		t.Errorf("OpenAI: reasoning_effort = %v, want none", out["reasoning_effort"])
+	}
+	if _, has := out["reasoning"]; has {
+		t.Error("OpenAI: the object form was written too")
+	}
+	out = body(t, req, Options{Reasoning: ReasoningObject})
+	if obj, _ := out["reasoning"].(map[string]any); obj["effort"] != "none" {
+		t.Errorf("OpenRouter: reasoning = %v, want {effort: none}", out["reasoning"])
+	}
+	if _, has := out["reasoning_effort"]; has {
+		t.Error("OpenRouter: the top-level field was written too")
+	}
+	// A dialect that says nothing about reasoning sends nothing.
+	out = body(t, req, Options{})
+	if _, has := out["reasoning_effort"]; has {
+		t.Error("a dialect with no reasoning field wrote one")
+	}
+}

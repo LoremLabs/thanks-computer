@@ -71,7 +71,7 @@ func (b *backend) ToolFeatures() chat.ToolFeatures {
 
 // options: nothing beyond the shared shape except, when tools are offered,
 // the routing field that keeps the request on an upstream that takes them.
-var options = openaicompat.Options{RequireParameters: true}
+var options = openaicompat.Options{RequireParameters: true, Reasoning: openaicompat.ReasoningObject}
 
 // Run executes one chat completion against OpenRouter. Retries once on
 // transient errors (HTTP 5xx + network/timeout); does not retry on 4xx.

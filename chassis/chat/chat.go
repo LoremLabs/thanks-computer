@@ -154,6 +154,14 @@ type Request struct {
 	// its strict grammar. "prefer" falls back to ordinary decoding where
 	// strict cannot be honoured; "require" refuses the request instead.
 	Strict string `json:"strict,omitempty"`
+	// Reasoning is how much a reasoning model thinks before it answers:
+	// "none", "minimal", "low", "medium" or "high". Empty leaves it to the
+	// model's default, and nothing is sent. It exists because some models
+	// refuse a combination at their default: OpenAI's GPT-6 family answers
+	// a /v1/chat/completions request that offers function tools with HTTP
+	// 400 unless reasoning is "none". A backend whose provider has no such
+	// field ignores it.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 // Message is one turn in the conversation, in the chassis's neutral shape.

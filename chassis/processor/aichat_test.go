@@ -434,6 +434,53 @@ func TestExecAIProviderHTTPErrorSurfacesOnEnvelope(t *testing.T) {
 	if got := gjson.Get(pl.Raw, "chat.error.code").String(); got != chat.CodeProviderHTTP {
 		t.Errorf("error code = %q, want %q", got, chat.CodeProviderHTTP)
 	}
+	// The provider's own words: without them "HTTP 400" says nothing of why.
+	if got := gjson.Get(pl.Raw, "chat.error.detail.status").Int(); got != 503 {
+		t.Errorf("detail.status = %d, want 503", got)
+	}
+	if got := gjson.Get(pl.Raw, "chat.error.detail.body").String(); got != "upstream down" {
+		t.Errorf("detail.body = %q, want the provider's body", got)
+	}
+}
+
+// WITH reasoning reaches the backend as Request.Reasoning; absent, the
+// request names none; a word that is not one of the five is refused before
+// anything is sent.
+func TestExecAIReasoningWith(t *testing.T) {
+	for _, c := range []struct{ with, want string }{
+		{`{"prompt":"x","provider":"tb-reason","reasoning":"none"}`, "none"},
+		{`{"prompt":"x","provider":"tb-reason","reasoning":"high"}`, "high"},
+		{`{"prompt":"x","provider":"tb-reason"}`, ""},
+		{`{"prompt":"x","provider":"tb-reason","reasoning":null}`, ""},
+		{`{"prompt":"x","provider":"tb-reason","reasoning":""}`, ""},
+	} {
+		resetChatRegistry(t)
+		stub := &testBackend{required: []string{"OPENROUTER_KEY"}, resp: chat.Response{Provider: "tb-reason", Model: "m", Text: "ok"}}
+		withTestBackend(t, "tb-reason", stub)
+		pu, _ := newTestUnit(t)
+		pu.Conf.AIChatEnvFallback = true
+		t.Setenv("OPENROUTER_KEY", "k")
+		if _, err := pu.ExecAI(context.Background(), aiChatOp(c.with, `{}`)); err != nil {
+			t.Fatalf("%s: %v", c.with, err)
+		}
+		if stub.sawReq.Reasoning != c.want {
+			t.Errorf("%s: Reasoning = %q, want %q", c.with, stub.sawReq.Reasoning, c.want)
+		}
+	}
+
+	resetChatRegistry(t)
+	stub := &testBackend{required: []string{"OPENROUTER_KEY"}, resp: chat.Response{Provider: "tb-reason", Model: "m"}}
+	withTestBackend(t, "tb-reason", stub)
+	pu, _ := newTestUnit(t)
+	pu.Conf.AIChatEnvFallback = true
+	t.Setenv("OPENROUTER_KEY", "k")
+	pl, _ := pu.ExecAI(context.Background(), aiChatOp(`{"prompt":"x","provider":"tb-reason","reasoning":"lots"}`, `{}`))
+	if got := gjson.Get(pl.Raw, "chat.error.message").String(); !strings.Contains(got, "WITH reasoning is none, minimal, low, medium or high") {
+		t.Errorf("a bad reasoning word: error = %q", got)
+	}
+	if n := atomic.LoadInt32(&stub.calls); n != 0 {
+		t.Errorf("a bad reasoning word reached the backend (%d calls)", n)
+	}
 }
 
 // --- 12. 401 sanitized error reaches envelope ---

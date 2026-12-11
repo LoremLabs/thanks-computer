@@ -180,6 +180,7 @@ func (pu *Unit) ExecAI(ctx context.Context, op operation.Operation) (event.Paylo
 		ToolChoice: withCfg.toolChoice,
 		Parallel:   withCfg.parallel,
 		Strict:     withCfg.strict,
+		Reasoning:  withCfg.reasoning,
 	}
 
 	resp, runErr := backend.Run(ctx, req, &op.Secrets)
@@ -274,6 +275,7 @@ type chatWith struct {
 	toolChoice string // auto | none | required | <an offered tool's name>
 	parallel   *bool
 	strict     string // off | prefer | require
+	reasoning  string // "" (the model's default) | none | minimal | low | medium | high
 	repair     string // "" | error_results
 	into       string // where the answer lands; "" is the top level
 }
@@ -296,7 +298,8 @@ func decodeChatWith(meta string) (chatWith, error) {
 		"prompt", "system", "messages", "schema", "model",
 		"provider", "intent", "limits.timeout_ms", "limits.max_cost_usd",
 		"debug", "cache_key",
-		"tools", "tool_choice", "parallel", "strict", "repair", "into")
+		"tools", "tool_choice", "parallel", "strict", "repair", "into",
+		"reasoning")
 
 	if r := f[0]; r.Exists() {
 		out.prompt = r.String()
@@ -351,8 +354,22 @@ func decodeChatWith(meta string) (chatWith, error) {
 		}
 	}
 
-	if err := decodeChatToolsWith(f[11:], &out); err != nil {
+	if err := decodeChatToolsWith(f[11:17], &out); err != nil {
 		return out, err
+	}
+	// WITH reasoning: how much a reasoning model thinks. Absent, nothing
+	// is sent and the model's default stands. A null or an empty string is
+	// absent too: a rule passes a field that only some of its calls set
+	// (`reasoning = ._c.reasoning`), and a path that reads nothing must
+	// not refuse the call.
+	if r := f[17]; r.Exists() && r.Type != gjson.Null && r.String() != "" {
+		v := r.String()
+		switch v {
+		case "none", "minimal", "low", "medium", "high":
+			out.reasoning = v
+		default:
+			return out, &chat.InvalidWithError{Reason: "WITH reasoning is none, minimal, low, medium or high"}
+		}
 	}
 	return out, nil
 }
@@ -671,6 +688,9 @@ func stampChatOpDebug(raw string, cfg chatWith, req chat.Request, resp chat.Resp
 	// Tools, in the neutral shape the handler saw (the wire form is the
 	// backend's and never comes back here): the definitions offered, the
 	// choice asked, and how the answer ended.
+	if req.Reasoning != "" {
+		debugObj["reasoning_sent"] = req.Reasoning
+	}
 	if len(req.Tools) > 0 {
 		toolsBytes, _ := json.Marshal(req.Tools)
 		debugObj["tools_sent"] = json.RawMessage(toolsBytes)

@@ -150,6 +150,19 @@ func (e *ProviderHTTPError) Error() string {
 	return fmt.Sprintf("chat: provider returned HTTP %d", e.StatusCode)
 }
 func (e *ProviderHTTPError) Code() string { return CodeProviderHTTP }
+
+// ErrorDetail is what `chat.error.detail` carries: the status and what the
+// provider said. Without it a rule author sees "HTTP 400" and nothing of
+// why (an unsupported parameter, a model that refuses a combination). The
+// body is the backend's sanitized one: a key-related answer is replaced
+// whole, and a long one is cut (openaicompat.SanitizeBody).
+func (e *ProviderHTTPError) ErrorDetail() map[string]any {
+	d := map[string]any{"status": e.StatusCode}
+	if e.Body != "" {
+		d["body"] = e.Body
+	}
+	return d
+}
 func (e *ProviderHTTPError) AsJSON() string {
 	b, _ := json.Marshal(map[string]any{
 		"code":        CodeProviderHTTP,

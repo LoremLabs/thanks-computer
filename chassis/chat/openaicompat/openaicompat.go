@@ -40,7 +40,21 @@ type Options struct {
 	// `response_format: {type: json_schema, strict: true}`. Off, a schema
 	// call is JSON mode at most, as before.
 	JSONSchemaFormat bool
+	// Reasoning says how req.Reasoning is written, when the request sets
+	// it: ReasoningEffortField is OpenAI's top-level `reasoning_effort`,
+	// ReasoningObject is OpenRouter's `reasoning: {effort: ...}`. The zero
+	// value writes nothing.
+	Reasoning ReasoningWire
 }
+
+// ReasoningWire is how a dialect spells the reasoning setting.
+type ReasoningWire int
+
+const (
+	ReasoningOff ReasoningWire = iota
+	ReasoningEffortField
+	ReasoningObject
+)
 
 // BuildBody renders the request body for model. The outer object is a map,
 // so its keys marshal in alphabetical order: that is the order the backends
@@ -69,6 +83,16 @@ func BuildBody(req chat.Request, model string, o Options) ([]byte, error) {
 	}
 	if o.PromptCacheKey && req.CacheKey != "" {
 		outbound["prompt_cache_key"] = req.CacheKey
+	}
+	// Written only when the request says it, so a body that never named a
+	// reasoning setting is the body it always was.
+	if req.Reasoning != "" {
+		switch o.Reasoning {
+		case ReasoningEffortField:
+			outbound["reasoning_effort"] = req.Reasoning
+		case ReasoningObject:
+			outbound["reasoning"] = map[string]string{"effort": req.Reasoning}
+		}
 	}
 	if len(req.Tools) > 0 {
 		outbound["tools"] = wireTools(req.Tools, strictTools(req, o))

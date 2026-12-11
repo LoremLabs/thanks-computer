@@ -69,7 +69,7 @@ func (b *backend) ToolFeatures() chat.ToolFeatures {
 // options are the dialect fields OpenAI's endpoint takes beyond the shared
 // shape: JSON mode for a qualifying schema call, the prompt cache key, and
 // strict decoding of tool arguments and of a schema answer when asked.
-var options = openaicompat.Options{JSONMode: true, PromptCacheKey: true, ToolStrictField: true, JSONSchemaFormat: true}
+var options = openaicompat.Options{JSONMode: true, PromptCacheKey: true, ToolStrictField: true, JSONSchemaFormat: true, Reasoning: openaicompat.ReasoningEffortField}
 
 // Run executes one chat completion against OpenAI. Retries once on transient
 // errors (HTTP 5xx + network/timeout); does not retry on 4xx. The schema itself
