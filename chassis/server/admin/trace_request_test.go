@@ -676,7 +676,7 @@ func TestHandleTraceStepBody(t *testing.T) {
 	if w := body(folder, func(r *http.Request) *http.Request { return asTenant(r, "other") }); w.Code != http.StatusNotFound {
 		t.Errorf("other tenant: status %d", w.Code)
 	}
-	for _, ref := range []string{"..", ".", "../..", "../../../in.json", folder + "/../..", "missing", "/etc"} {
+	for _, ref := range []string{"..", ".", "/", "../..", "../../../in.json", folder + "/../..", "missing", "/etc"} {
 		if w := body(ref, asSuperAdmin); w.Code != http.StatusNotFound {
 			t.Errorf("ref %q: status %d", ref, w.Code)
 		}

@@ -572,3 +572,52 @@ func TestSanitizeNameNeutralizesDotSegments(t *testing.T) {
 		}
 	}
 }
+
+// A step's bodies are read from inside the trace's steps folder and nowhere
+// else: a ref names one folder there, and a link out of it is not followed.
+func TestStepBodyStaysInsideTheTrace(t *testing.T) {
+	dir := t.TempDir()
+	steps := filepath.Join(dir, "requests", "rid1", "steps")
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(steps, "0100-parse", "in.json"), `{"in":1}`)
+	write(filepath.Join(steps, "0100-parse", "out.json"), `{"out":1}`)
+
+	// Somewhere else on the disk, reachable only by a link.
+	outside := filepath.Join(dir, "outside")
+	write(filepath.Join(outside, "in.json"), `{"secret":1}`)
+	if err := os.Symlink(outside, filepath.Join(steps, "linked")); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	// A real step folder with one body linked out of it.
+	write(filepath.Join(steps, "0200-mixed", "in.json"), `{"in":2}`)
+	if err := os.Symlink(filepath.Join(outside, "in.json"), filepath.Join(steps, "0200-mixed", "out.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	rdr := &fileReader{dir: dir}
+	ctx := context.Background()
+
+	got, err := rdr.StepBody(ctx, "rid1", "0100-parse", "")
+	if err != nil || string(got.In) != `{"in":1}` || string(got.Out) != `{"out":1}` {
+		t.Fatalf("a step's own bodies: in %s, out %s, err %v", got.In, got.Out, err)
+	}
+
+	for _, ref := range []string{"", ".", "..", "/", "//", "../..", "0100-parse/", "0100-parse/..", "missing", "linked"} {
+		if got, err := rdr.StepBody(ctx, "rid1", ref, ""); err != ErrNotFound {
+			t.Errorf("ref %q: in %s, out %s, err %v; want ErrNotFound", ref, got.In, got.Out, err)
+		}
+	}
+
+	got, err = rdr.StepBody(ctx, "rid1", "0200-mixed", "")
+	if err != nil || string(got.In) != `{"in":2}` || got.Out != nil {
+		t.Errorf("a body linked out of its step: in %s, out %s, err %v; want the in and no out", got.In, got.Out, err)
+	}
+}

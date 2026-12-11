@@ -323,10 +323,11 @@ func fileBodiesLarge(stepDir string) bool {
 
 // StepBody reads one step's bodies. ref is the step's folder, and it is a
 // value that came through a browser: it must name one folder of this trace
-// and nothing else. A body that is not JSON reads as absent, as it does in a
-// document.
+// and nothing else. The read goes through an os.Root on the trace's steps
+// folder, so a link that leads out of it is refused too. A body that is not
+// JSON reads as absent, as it does in a document.
 func (fr *fileReader) StepBody(_ context.Context, rid, ref, tenant string) (StepBody, error) {
-	if !validRID.MatchString(rid) || ref == "" || ref == "." || ref == ".." || ref != filepath.Base(ref) {
+	if !validRID.MatchString(rid) || !filepath.IsLocal(ref) || ref == "." || ref != filepath.Base(ref) {
 		return StepBody{}, ErrNotFound
 	}
 	reqDir := filepath.Join(fr.dir, "requests", rid)
@@ -338,12 +339,16 @@ func (fr *fileReader) StepBody(_ context.Context, rid, ref, tenant string) (Step
 			return StepBody{}, ErrNotFound
 		}
 	}
-	stepDir := filepath.Join(reqDir, "steps", ref)
-	if fi, err := os.Stat(stepDir); err != nil || !fi.IsDir() {
+	steps, err := os.OpenRoot(filepath.Join(reqDir, "steps"))
+	if err != nil {
+		return StepBody{}, ErrNotFound
+	}
+	defer steps.Close()
+	if fi, err := steps.Stat(ref); err != nil || !fi.IsDir() {
 		return StepBody{}, ErrNotFound
 	}
 	read := func(name string) json.RawMessage {
-		b, err := os.ReadFile(filepath.Join(stepDir, name))
+		b, err := steps.ReadFile(filepath.Join(ref, name))
 		if err != nil || !json.Valid(b) {
 			return nil
 		}
