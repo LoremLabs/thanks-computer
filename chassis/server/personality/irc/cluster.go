@@ -360,6 +360,10 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 	if json.Unmarshal(b, &fr) != nil || fr.Inst == cl.inst || fr.Inst == "" {
 		return
 	}
+	// Before asking whether anyone here is on the network or in the
+	// channel: a share of a screen may be held here for someone whose IRC
+	// connection is on another node.
+	cl.srv.surfaceFrame(tenant, &fr)
 	n := cl.srv.existing(tenant)
 	if n == nil {
 		return // nobody here to tell
@@ -399,6 +403,7 @@ func (cl *cluster) missed() {
 	if last := cl.missedAt.Load(); now-last < int64(time.Second) || !cl.missedAt.CompareAndSwap(last, now) {
 		return
 	}
+	go cl.srv.watches.recheck(cl.srv) // a lost kick or end, for a share held here
 	for _, n := range cl.srv.activeNetworks() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -241,12 +241,99 @@ write per read whose deadline is `--websocket-write-timeout`, so a client
 too slow to drain is closed rather than buffered without limit. No credit
 protocol.
 
+**Around the binding's edges.** A frame the client sends right behind the
+message that binds, before it has seen `attached`, is the resource's, as
+it would have been a moment later: it never becomes a run of the stack.
+When a binding ends for any reason but a detach, the session stays
+attached until its socket has closed, so a frame still on its way in is
+dropped, not run. And a binding that something other than its session
+ends (an expiry, the resource's owner) is closed between writes, never
+during one: the client gets the exit frame and a `1000`, not a `1011`.
+
 **Node affinity.** The session runs on the node holding the socket, and the
 lease records that node id. `txco://websocket/send` to an attached session
 is refused with `txco_websocket_attached` (cross-node too) rather than
 racing the pump. Persistence, scrollback and reattach are the workspace's
 job (run `tmux new -A -s main`), never the chassis's. Secrets are refused on
 an attach: an interactive user can type a value back out.
+
+## Shared screens
+
+`txco://surface/redeem` and `txco://surface/attach` make a session one
+end of a **share**: one session publishes frames and others, each granted
+it, receive them. It is the attached-transport model with many receivers:
+the grant is made once, in runs of the stack, and after it the frames
+move through a hub (`chassis/surface`) with no run, nothing stored and
+nothing traced. The hub never looks inside a frame.
+
+Who may publish or watch is the IRC personality's to say: a member of a
+room, allowed by the tenant's rules, is given a one-use ticket there
+([`SURFACE`](./irc.md#sharing-a-screen)). Without that personality on the
+node both ops refuse (`txco_surface_disabled`).
+
+```txcl
+# the stack's web rules: the ticket is the upgrade's Authorization header
+WHEN @websocket.upgrade == true && @web.req.url.path == "/surface"
+  EXEC "txco://surface/redeem"
+  WITH ticket = @web.req.headers.Authorization.0, into = "._surface"
+
+# a later scope: take only a connection whose ticket granted something
+WHEN @websocket.upgrade == true && ._surface.granted == true
+  EXEC "txco://websocket/accept"
+
+# <stack>/_websocket: the first message binds the session
+WHEN @websocket.phase == "message"
+  EXEC "txco://surface/attach"
+```
+
+| Op | Where | Returns (at `into`, default `_surface`) |
+|---|---|---|
+| `txco://surface/redeem` WITH `ticket` (the token, or `Bearer <token>`) | the upgrade request's run | `granted`, `verb` (`share` or `watch`), `room`, `account`, `of` (whose screen, to watch). The ticket is spent, and what it granted is held for that session id for 30 seconds |
+| `txco://surface/attach` (no arguments) | the session's first message run | `attached`, `verb`, `room`, `account`, `of`. The session is bound, and no later message makes a run |
+
+Two steps because the upgrade's run has the headers and only a message
+run can bind. The ticket travels in a header, whose value no trace keeps,
+and as a WITH value, which no trace records; `attach` takes nothing from
+the client or the stack. Errors land at `<into>.error.{code, message}`:
+`txco_surface_refused` (a ticket that grants nothing, whatever was wrong
+with it), `_not_upgrade`, `_not_session_run`, `_no_grant`,
+`_already_attached`, `_not_sharing`, `_full`, `_too_many`, `_busy`,
+`_disabled`.
+
+**Frames.** The chassis says `{"type":"attached"}` first, as for any
+attachment. Then:
+
+| Direction | Binary frame | Text frame |
+|---|---|---|
+| publisher → chassis | one frame for the watchers, passed on as it is (≤ 256 KiB) | `{"type":"hb"}`, which only counts as activity |
+| chassis → publisher | — | `{"type":"watchers","nicks":[…]}` first and on every change; `{"type":"keyframe"}` when a watcher needs a whole frame (at most one a second) |
+| watcher → chassis | dropped | `{"type":"keyframe"}` (it missed a frame), `{"type":"hb"}` |
+| chassis → watcher | the publisher's frames, in order | `{"type":"resync"}`: it fell behind, and what was queued for it was dropped |
+
+Either end closes with `{"type":"exit","code":0,"reason":…}` and `1000`:
+`ended` (the publisher stopped), `kicked` (no longer in the room),
+`replaced` (the account started another share to the room), `lost` (the
+publisher's node went away), `full`, `too fast`, `frame too large`.
+
+**Nobody waits for a watcher.** Each has a queue of 64 frames or 1 MiB;
+past it the queue is dropped and the watcher told to resync. A publisher
+may send 256 KiB a second on average (1 MiB at once), a share has at most
+32 watchers, and an account at most 4 shares on a node. A publisher is
+told who is watching, so it can send nothing while nobody is.
+
+**Usage.** A bound session writes a billable usage event a minute, and
+one as it ends, with `src = "surface"`, `stack = <app>/surface/<verb>`
+and the bytes it moved, priced per MiB as a TCP stream's are. One that
+moved nothing writes none.
+
+**Several nodes** is `--surface-relay`, which names a registered relay
+backend (the hosted build: `nats`) and needs a shared `--kvstore`
+(redis), where the directory of shares is (namespace `_txc.surface`). A
+watcher's node tells the publisher's which of its accounts are watching,
+every 15 seconds, and is sent frames, addressed to it alone, only while
+it is listed; frames are numbered per node, so a lost one is noticed and
+answered with a resync. Without the flag a share is watched only through
+the node holding its publisher's session.
 
 ## Deployment
 

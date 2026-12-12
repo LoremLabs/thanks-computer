@@ -14,7 +14,7 @@ written at info level:
 |---|---|
 | `rid` | The request id, the same one its [trace](./trace.md) has |
 | `tenant` | The tenant the request was routed to |
-| `src` | The inlet: `http`, `tcp`, `cron`, … — or `compute` / `workspace` for the extra records below |
+| `src` | The inlet: `http`, `tcp`, `cron`, `compute`, `workspace`, or `surface` |
 | `stack` | The stack the request ran, or the entry stage when nothing routed it |
 | `duration_ms` | Wall-clock time |
 | `status` | `ok` or `error` |

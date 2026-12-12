@@ -103,6 +103,7 @@ under `@irc.res.*`.
 | `KICK` (from a room, by a member) | `channel`, `target`, `reason`, `room` (true), `private`, `owner`, `invited` (the target is only invited: the invitation is withdrawn), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `MODE` (a change to a room, by a member) | `channel`, `mode` (`+i`, `-i`, `+b` or `-b`), `target` (for a ban), `room` (true), `private`, `owner`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `REDACT` ([deleting a message](#deleting-a-message)) | `channel`, `room`, `private`, `owner` (whether the account owns the room); or, of a direct message, `target` (the other account) and `direct` (true); and `author` (who wrote the message), `own` (whether that is the account asking), `age` (seconds since it was said), `account`, `nick`. Never the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL REDACT REDACT_FORBIDDEN`) | refused |
+| `SURFACE` ([sharing a screen](#sharing-a-screen), by a member of a room) | `verb` (`share` or `watch`), `channel`, `room` (true), `private`, `owner`, `target` (whose screen: the account itself to share), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
 | `NOTIFY` (see "Telling people who aren't on", below) | `kind` (`direct` or `mention`), `target` (whom it's for), `account` and `nick` (who wrote), `text` (as a person reads it: no formatting codes, a `/me` unwrapped), `action`, `msgid`, `at_ms` (when it was stored, Unix ms), `conv` (the conversation or channel's id), `read_key` (`target`'s read marker, in `irc.read`); for a direct message `first`, for a mention `channel`, `room` and `private` | none: it runs after the fact | — |
 
@@ -418,6 +419,40 @@ WHEN @irc.cmd == "ROOM" && @irc.verb == "LINK" && @irc.owner == true && @irc.lin
 WHEN @irc.cmd == "TOPIC" && @irc.room == true && @irc.owner == true
   EMIT @irc.res.action = "allow"
 ```
+
+## Sharing a screen
+
+A member of a room can share a screen with it, and another member watch it
+(pause's `/share` and `/watch`). The screen never goes through IRC, which
+would run the stack for every frame, store it and trace it. IRC's part is
+to say who may, since a connection here is already signed in and only it
+can ask the tenant's rules:
+
+```
+SURFACE SHARE <room>           → SURFACE TICKET <room> share <nick> <token> <seconds>
+SURFACE WATCH <room> <nick>    → SURFACE TICKET <room> watch <nick> <token> <seconds>
+```
+
+The account must be a member of the room, which must have a record (a
+network channel such as `#lobby` has none); to watch, `<nick>` must be a
+member who is sharing there. Then the stack is asked (`@irc.cmd ==
+"SURFACE"`, above) and must answer `allow`: which rooms a screen may be
+shared in is the stack's to say (`@irc.private`). A refusal is
+`FAIL SURFACE <code> <verb> [<room>] :why`: `NOT_MEMBER`, `NO_SUCH_ROOM`,
+`NOT_SHARING` (also for someone who isn't in the room: it doesn't say who
+is), `NOT_ALLOWED`, `UNAVAILABLE` (nothing on this node relays screens).
+`SURFACE` in ISUPPORT says the command is there.
+
+The ticket is 128 random bits, kept only as its hash, good once and for a
+minute, and names the room's generation, so one for a room since deleted
+grants nothing in a room made again under its name. The client presents it
+when it opens the WebSocket the frames go over, where
+[`txco://surface/redeem`](./websocket.md#shared-screens) spends it;
+membership is read again then. From there the grant is watched: the
+moment its account is removed from the room, leaves it or is banned, or
+the room is deleted, that end of the share is closed, on whichever node
+holds it — told by the room's log, and by a re-read of the room's record
+every 15 seconds in case the relay lost that.
 
 ## Several nodes
 

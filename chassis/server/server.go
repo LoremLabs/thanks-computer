@@ -121,6 +121,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/storeseed/kvseed"
 	"github.com/loremlabs/thanks-computer/chassis/storeseed/srcseed"
 	"github.com/loremlabs/thanks-computer/chassis/storeseed/vecseed"
+	"github.com/loremlabs/thanks-computer/chassis/surface"
 	"github.com/loremlabs/thanks-computer/chassis/telemetry"
 	_ "github.com/loremlabs/thanks-computer/chassis/telemetry/log"  // registers the "log" telemetry exporter
 	_ "github.com/loremlabs/thanks-computer/chassis/telemetry/otlp" // registers the "otlp" telemetry exporter
@@ -2830,6 +2831,40 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 			}))
 	}
 
+	// Shared screens (txco://surface/{redeem,attach}): a WebSocket session
+	// becomes one end of a share, and its frames then move through the hub
+	// with no run. Always built, like the attachment registry it binds
+	// into: the ops refuse in-band until a personality that grants shares
+	// (irc) installs itself in the hub. See chassis/server/surface_ops.go.
+	pu.Surface = surface.New(kvstore.New(kv, 0, 0), resolveUsageNodeID(conf.Fqdn), surface.Limits{}, logger)
+	// Between nodes (--surface-relay): the directory of shares is in the
+	// shared KV store and the frames ride the named relay backend. As for
+	// --websocket-relay, a node-local store makes the flag a
+	// misconfiguration, and the boot fails rather than serve a node that
+	// can't find a share another node publishes.
+	if conf.SurfaceRelay != "" {
+		if !kvShared {
+			cancel()
+			return ctx, nil, fmt.Errorf("--surface-relay=%s needs a shared --kvstore (redis); the directory of shares cannot live in a node-local store", conf.SurfaceRelay)
+		}
+		if rerr := pu.Surface.OpenRelay(conf.SurfaceRelay); rerr != nil {
+			cancel()
+			return ctx, nil, fmt.Errorf("surface relay %q: %w", conf.SurfaceRelay, rerr)
+		}
+		logger.Info("surface relay enabled", zap.String("relay", conf.SurfaceRelay))
+	}
+	surfaceD := surfaceDeps{hub: pu.Surface, reg: pu.Attachments, usage: pu.Usage, node: resolveUsageNodeID(conf.Fqdn), log: logger}
+	for name, fn := range map[string]func(context.Context, surfaceDeps, []byte) (event.Payload, error){
+		"txco://surface/redeem": surfaceRedeem,
+		"txco://surface/attach": surfaceAttach,
+	} {
+		fn := fn
+		pu.Handle([]byte(name), event.OpsHandlerFunc(
+			func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
+				return fn(ctx, surfaceD, in)
+			}))
+	}
+
 	// start controllers
 	adminCtrl := admin.NewController(ctx, pu)
 	// Wire the artifact store into the admin controller so its
@@ -3545,6 +3580,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 			}(c)
 		}
 		wg.Wait()
+		pu.Surface.Close() // after the sessions that held its ends
 		close(bus)
 		// Wait for in-flight request goroutines spawned from the bus
 		// loop. Without this, their tracer.End calls race against

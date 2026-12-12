@@ -39,6 +39,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/oidc"
 	"github.com/loremlabs/thanks-computer/chassis/processor"
 	"github.com/loremlabs/thanks-computer/chassis/server/personality/tcp"
+	"github.com/loremlabs/thanks-computer/chassis/surface"
 )
 
 // Name is the handler's name: `;handler=irc`, `@src == "irc"`, and the
@@ -70,6 +71,8 @@ type settings struct {
 	settle      time.Duration // when presence is read a second time after activating
 	snapTTL     time.Duration // how long a snapshot outlives its last write
 	snapEvery   time.Duration // how often an unchanged snapshot is rewritten
+
+	surfaceRecheck time.Duration // how often a shared room's members are re-read (surface.go); 0: the default
 }
 
 // clusterDefaults are the relay settings a node runs with.
@@ -126,6 +129,11 @@ type server struct {
 	start  time.Time
 	cl     *cluster // nil: this node is the whole network
 
+	// Sharing a screen with a room (surface.go): the hub the frames move
+	// through, nil where there is none, and the grants being watched.
+	surf    *surface.Hub
+	watches surfaceWatches
+
 	// draining: the node is stopping, and says nothing more about who
 	// leaves it, to its own clients or the other nodes. Each of them may be
 	// back through another node before anyone needs to know.
@@ -180,6 +188,12 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 	}
 	// The verifier's background key refreshes live as long as the node.
 	s := newServer(log, cfg, env, oidc.NewVerifier(context.Background(), trusts, nil))
+	if pu.Surface != nil {
+		// This node's IRC is what grants shares of a screen, and says when a
+		// grant ends. Installed before any connection is taken.
+		s.surf = pu.Surface
+		pu.Surface.SetGrants(surfaceGrants{s})
+	}
 	if open != nil {
 		cl, err := newCluster(s, open, env.NodeID, env.KV)
 		if err != nil {

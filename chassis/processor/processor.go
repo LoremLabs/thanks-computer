@@ -47,6 +47,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/registry"
 	"github.com/loremlabs/thanks-computer/chassis/resonator"
 	"github.com/loremlabs/thanks-computer/chassis/secrets"
+	"github.com/loremlabs/thanks-computer/chassis/surface"
 	"github.com/loremlabs/thanks-computer/chassis/tenants"
 	"github.com/loremlabs/thanks-computer/chassis/trace"
 	"github.com/loremlabs/thanks-computer/chassis/txcguard"
@@ -180,6 +181,12 @@ type Unit struct {
 	// and `/connect` ops create bindings here; the websocket personality
 	// pumps them. nil-safe: both fail in-band when unset.
 	Attachments *attach.Registry
+
+	// Surface is the hub of shared screens (chassis/surface): sessions the
+	// `txco://surface/attach` op binds to a share publish or receive its
+	// frames through it, with no run per frame. The IRC personality tells
+	// it who may. nil-safe: the ops fail in-band when unset.
+	Surface *surface.Hub
 
 	// Usage is the usage sink. nil-safe. When set, each compute or
 	// workspace invocation emits a usage event (src="compute" /

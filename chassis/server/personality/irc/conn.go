@@ -275,6 +275,8 @@ func (c *client) handle(m ircmsg.Message) error {
 		c.markreadCmd(m)
 	case "ROOM":
 		return c.roomCmd(m)
+	case "SURFACE":
+		return c.surfaceCmd(m)
 	case "INVITE":
 		return c.inviteCmd(m)
 	case "KICK":
@@ -536,7 +538,12 @@ func (c *client) tryRegister() error {
 		"are supported by this server")
 	// ROOMS: rooms people make (ROOM CREATE), public and private, so a
 	// client can tell before asking.
-	c.numeric("005", "KICKLEN="+strconv.Itoa(kickLen), "ROOMS=public,private", "are supported by this server")
+	// SURFACE: a screen can be shared with a room (SURFACE SHARE, surface.go).
+	extra := []string{"KICKLEN=" + strconv.Itoa(kickLen), "ROOMS=public,private"}
+	if c.srv.surf != nil {
+		extra = append(extra, "SURFACE")
+	}
+	c.numeric("005", append(extra, "are supported by this server")...)
 	c.numeric("422", "There is no message of the day")
 	return nil
 }

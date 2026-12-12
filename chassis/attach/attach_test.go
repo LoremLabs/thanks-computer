@@ -2,6 +2,7 @@ package attach
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -87,5 +88,40 @@ func TestRegistryServiceKind(t *testing.T) {
 	}
 	if att.Reason() != "test" {
 		t.Errorf("reason = %q", att.Reason())
+	}
+}
+
+// TestRegistryEndedAttachments: an attachment closed before it is bound is
+// refused, since nothing would ever find it to pump or remove it; and one
+// closed while bound, which Lookup no longer shows, is still removed by
+// UnbindIf, once.
+func TestRegistryEndedAttachments(t *testing.T) {
+	reg := NewRegistry()
+	mk := func() *Attachment {
+		return New(context.Background(), Params{ID: "a", Tenant: "acme", SessionID: "ws_1", Kind: KindService})
+	}
+	dead := mk()
+	dead.Close("gone before bind")
+	if err := reg.Bind(dead); !errors.Is(err, ErrEnded) {
+		t.Fatalf("Bind of a closed attachment = %v, want ErrEnded", err)
+	}
+
+	a := mk()
+	if err := reg.Bind(a); err != nil {
+		t.Fatal(err)
+	}
+	a.Close("ended from outside")
+	if _, ok := reg.Lookup("acme", "ws_1"); ok {
+		t.Fatal("Lookup shows a closed attachment")
+	}
+	other := mk()
+	if reg.UnbindIf(other) {
+		t.Fatal("UnbindIf removed an attachment that wasn't the one bound")
+	}
+	if !reg.UnbindIf(a) {
+		t.Fatal("UnbindIf left the closed attachment bound")
+	}
+	if reg.UnbindIf(a) {
+		t.Fatal("UnbindIf removed it twice")
 	}
 }

@@ -64,6 +64,13 @@ func (c *stubConn) Control(_ context.Context, typ string, _ []byte) error {
 func (c *stubConn) Wait() (int, error) { <-c.closed; return c.exit, nil }
 func (c *stubConn) Close() error       { c.once.Do(func() { close(c.closed) }); return nil }
 
+// got is the controls delivered so far.
+func (c *stubConn) got() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.controls...)
+}
+
 func (c *stubConn) wrote() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -128,9 +135,9 @@ func TestAttachPumpsBothWays(t *testing.T) {
 	writeBinary(t, c, "keystroke")
 	// Control: resize.
 	writeText(t, c, `{"type":"resize","cols":100,"rows":30}`)
-	waitFor(t, "stdin+resize delivered", func() bool { return conn.wrote() == "keystroke" && len(conn.controls) == 1 })
-	if conn.controls[0] != "resize" {
-		t.Errorf("control = %v, want resize", conn.controls)
+	waitFor(t, "stdin+resize delivered", func() bool { return conn.wrote() == "keystroke" && len(conn.got()) == 1 })
+	if got := conn.got(); got[0] != "resize" {
+		t.Errorf("control = %v, want resize", got)
 	}
 
 	// Process exits → exit frame, socket closes 1000.
@@ -269,4 +276,229 @@ func TestConnectPumpsServiceConn(t *testing.T) {
 		t.Fatalf("exit frame = %q", got)
 	}
 	expectClose(t, c, websocket.StatusNormalClosure)
+}
+
+// frameConn is a controllable attach.FrameConn: each frame fed to it is one
+// message out, text or binary, and a control named "refuse" is refused.
+type frameConn struct {
+	*stubConn
+	frames chan frame
+	reason string
+}
+
+type frame struct {
+	text bool
+	data []byte
+}
+
+func newFrameConn() *frameConn {
+	return &frameConn{stubConn: newStubConn(), frames: make(chan frame, 8)}
+}
+
+func (c *frameConn) Read([]byte) (int, error) {
+	panic("the pump read a FrameConn as a stream")
+}
+
+func (c *frameConn) ReadFrame() (bool, []byte, error) {
+	select {
+	case f := <-c.frames:
+		return f.text, f.data, nil
+	case <-c.closed:
+		return false, nil, io.EOF
+	}
+}
+
+func (c *frameConn) Control(ctx context.Context, typ string, raw []byte) error {
+	if typ == "refuse" {
+		return errors.New(`no "refuse" here`)
+	}
+	return c.stubConn.Control(ctx, typ, raw)
+}
+
+func (c *frameConn) ExitReason() string { return c.reason }
+
+// attached dials, sends the message that binds conn, and reads the ack.
+func attached(t *testing.T, h *harness, reg *attach.Registry) (*websocket.Conn, *attach.Attachment) {
+	t.Helper()
+	c := h.dial(t)
+	t.Cleanup(func() { _ = c.CloseNow() })
+	c.SetReadLimit(1 << 20)
+	writeText(t, c, `{"type":"attach"}`)
+	if got := readText(t, c); got != `{"type":"attached"}` {
+		t.Fatalf("first frame = %q, want the attached ack", got)
+	}
+	att, ok := reg.Lookup("acme", firstSID(h))
+	if !ok {
+		t.Fatal("acked with nothing bound")
+	}
+	return c, att
+}
+
+// TestFrameConnSendsWholeMessages: a FrameConn's frames go out one message
+// each, as they are: a binary one far past the stream reader's 32 KiB in
+// one piece, and a text one as text.
+func TestFrameConnSendsWholeMessages(t *testing.T) {
+	conn := newFrameConn()
+	h, reg := attachHarness(t, conn)
+	c, _ := attached(t, h, reg)
+
+	big := strings.Repeat("0123456789", 10*1024) // 100 KiB
+	conn.frames <- frame{data: []byte(big)}
+	if got := readBinary(t, c); got != big {
+		t.Fatalf("a %d-byte frame arrived as %d bytes", len(big), len(got))
+	}
+	conn.frames <- frame{text: true, data: []byte(`{"type":"watchers","nicks":["pat"]}`)}
+	if got := readText(t, c); got != `{"type":"watchers","nicks":["pat"]}` {
+		t.Fatalf("text frame = %q", got)
+	}
+}
+
+// TestOversizeFrameEndsTheBinding: a frame over the session's message
+// limit can't be sent. The binding ends with an exit frame and a normal
+// close, and nothing is left in the registry; it used to stop pumping and
+// say nothing.
+func TestOversizeFrameEndsTheBinding(t *testing.T) {
+	conn := newFrameConn()
+	h, reg := attachHarness(t, conn)
+	c, att := attached(t, h, reg)
+
+	conn.frames <- frame{data: make([]byte, 262144+1)}
+	if got := readText(t, c); got != `{"type":"exit","code":0}` {
+		t.Fatalf("after an oversize frame: %q", got)
+	}
+	expectClose(t, c, websocket.StatusNormalClosure)
+	if att.Reason() != "frame too large" {
+		t.Errorf("reason = %q", att.Reason())
+	}
+	// The pump unbinds before it says exit, so by now the registry has let go.
+	if reg.UnbindIf(att) {
+		t.Error("the ended attachment was still in the registry")
+	}
+}
+
+// TestClosedFromOutsideExitsCleanly: an attachment its owner ends while
+// frames are flowing gets the exit frame, with the resource's reason, and
+// a normal close: never 1011, which is what cancelling a write under way
+// used to produce. The registry lets go of it though it was closed first,
+// and nothing the client sends as it ends becomes a run.
+func TestClosedFromOutsideExitsCleanly(t *testing.T) {
+	for range 20 { // the close lands at a different point in the write each time
+		conn := newFrameConn()
+		conn.reason = "kicked"
+		h, reg := attachHarness(t, conn)
+		c, att := attached(t, h, reg)
+
+		stop := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case conn.frames <- frame{data: make([]byte, 64*1024)}:
+				case <-stop:
+					return
+				}
+			}
+		}()
+		// The client is sending all the while, and goes on until its socket
+		// closes: what arrives after the binding ended is dropped.
+		go func() {
+			for c.Write(context.Background(), websocket.MessageBinary, []byte("typed-after-the-end")) == nil {
+			}
+		}()
+		time.Sleep(time.Duration(1+time.Now().UnixNano()%5) * time.Millisecond)
+		att.Close("kicked")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		var last string
+		var cerr error
+		for {
+			typ, data, err := c.Read(ctx)
+			if err != nil {
+				cerr = err
+				break
+			}
+			if typ == websocket.MessageText {
+				last = string(data)
+			}
+		}
+		cancel()
+		close(stop)
+		if last != `{"type":"exit","code":0,"reason":"kicked"}` {
+			t.Fatalf("last text frame = %q", last)
+		}
+		if got := websocket.CloseStatus(cerr); got != websocket.StatusNormalClosure {
+			t.Fatalf("closed with %v (%v), want 1000", got, cerr)
+		}
+		// Closed before the pump got to it, which Lookup hides: the registry
+		// must let go of it all the same.
+		if reg.UnbindIf(att) {
+			t.Fatal("the ended attachment was still in the registry")
+		}
+		// One run, for the message that bound: none for a frame that came
+		// in between the binding ending and the socket closing.
+		time.Sleep(20 * time.Millisecond)
+		if n := len(h.envelopes()); n != 1 {
+			t.Fatalf("%d runs, want 1: a frame sent to an ended binding became a run", n)
+		}
+	}
+}
+
+// TestControlsAreTheResources: any control but detach is the resource's to
+// take or refuse, and a refusal is one error frame of valid JSON whatever
+// the message holds.
+func TestControlsAreTheResources(t *testing.T) {
+	conn := newFrameConn()
+	h, reg := attachHarness(t, conn)
+	c, _ := attached(t, h, reg)
+
+	writeText(t, c, `{"type":"keyframe"}`)
+	waitFor(t, "control delivered", func() bool {
+		got := conn.got()
+		return len(got) == 1 && got[0] == "keyframe"
+	})
+	writeText(t, c, `{"type":"refuse"}`)
+	got := readText(t, c)
+	if !gjson.Valid(got) || gjson.Get(got, "type").String() != "error" || gjson.Get(got, "error").String() != `no "refuse" here` {
+		t.Fatalf("refused control = %q", got)
+	}
+}
+
+// TestFramesQueuedBehindTheAttachReachTheResource: a client that sends
+// frames right behind the message that binds, without waiting for the ack,
+// has them queued for the stack. They go to the resource: the stack runs
+// once, for the binding message, and never sees a frame's bytes.
+func TestFramesQueuedBehindTheAttachReachTheResource(t *testing.T) {
+	conn := newFrameConn()
+	h, _ := attachHarness(t, conn)
+	// Hold the binding run until the frames behind it are queued.
+	release := make(chan struct{})
+	h.mu.Lock()
+	bind := h.reply
+	h.mu.Unlock()
+	h.setReply(func(env *event.Envelope) event.Payload {
+		<-release
+		return bind(env)
+	})
+	c := h.dial(t)
+	defer c.CloseNow()
+	writeText(t, c, `{"type":"attach"}`)
+	writeBinary(t, c, "secret-frame-1")
+	writeBinary(t, c, "secret-frame-2")
+	time.Sleep(50 * time.Millisecond) // let the reader queue them
+	close(release)
+
+	if got := readText(t, c); got != `{"type":"attached"}` {
+		t.Fatalf("first frame = %q", got)
+	}
+	waitFor(t, "queued frames delivered", func() bool { return conn.wrote() == "secret-frame-1secret-frame-2" })
+	writeBinary(t, c, "after")
+	waitFor(t, "later frame delivered", func() bool { return strings.HasSuffix(conn.wrote(), "after") })
+	envs := h.envelopes()
+	if len(envs) != 1 {
+		t.Fatalf("%d runs, want 1", len(envs))
+	}
+	for _, env := range envs {
+		if strings.Contains(env.Payload.Raw, "c2VjcmV0") { // base64("secret")
+			t.Fatalf("a frame's bytes reached a run: %s", env.Payload.Raw)
+		}
+	}
 }

@@ -262,23 +262,29 @@ func (c *client) roomChange(verb, name string) error {
 // roomOf reads the live room name, for verb, which c must be a member of.
 // false means it was answered.
 func (c *client) roomOf(verb, name string) (roomDoc, bool) {
+	return c.roomFor("ROOM", verb, name)
+}
+
+// roomFor is roomOf for a verb of the command cmd, which is what a
+// refusal is a FAIL of.
+func (c *client) roomFor(cmd, verb, name string) (roomDoc, bool) {
 	echo := name
 	if !validChannel(echo) {
 		echo = "*"
 	}
 	if !validChannel(name) {
-		c.fail("ROOM", "NO_SUCH_ROOM", verb, echo, "No such room")
+		c.fail(cmd, "NO_SUCH_ROOM", verb, echo, "No such room")
 		return roomDoc{}, false
 	}
 	doc, found, err := c.net.room(c.ctx, fold(name))
 	switch {
 	case err != nil:
 		c.log.Warn("irc: reading a room", zap.String("err", err.Error()))
-		c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", verb, echo, "Nothing changed; try again")
+		c.fail(cmd, "TEMPORARILY_UNAVAILABLE", verb, echo, "Nothing changed; try again")
 	case !found || !doc.live():
-		c.fail("ROOM", "NO_SUCH_ROOM", verb, echo, "No such room")
+		c.fail(cmd, "NO_SUCH_ROOM", verb, echo, "No such room")
 	case !doc.member(c.account):
-		c.fail("ROOM", "NOT_MEMBER", verb, doc.Name, "You aren't in that room")
+		c.fail(cmd, "NOT_MEMBER", verb, doc.Name, "You aren't in that room")
 	default:
 		return doc, true
 	}

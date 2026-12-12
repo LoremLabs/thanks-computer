@@ -35,6 +35,7 @@ import (
 const (
 	KindPTY     = "pty"
 	KindService = "service"
+	KindSurface = "surface" // one end of a shared screen (chassis/surface)
 )
 
 // Control message types a client may send on the text channel; the
@@ -50,6 +51,7 @@ const (
 var (
 	ErrAlreadyBound = errors.New("attach: session already has an attachment")
 	ErrNotBound     = errors.New("attach: session has no attachment")
+	ErrEnded        = errors.New("attach: the attachment has already ended")
 )
 
 // Conn is one live resource bound to one external transport. Read is
@@ -60,6 +62,22 @@ type Conn interface {
 	io.ReadWriteCloser
 	Control(ctx context.Context, typ string, raw []byte) error
 	Wait() (exit int, err error)
+}
+
+// FrameConn is a Conn whose output is messages, not a stream of bytes:
+// the pump sends what each ReadFrame returns as one message, text or
+// binary, whole, and never calls Read. A resource that has things to say
+// beside its bytes (a status, as text) or whose bytes come in units that
+// must not be split or joined is one. The data is the pump's to keep.
+type FrameConn interface {
+	Conn
+	ReadFrame() (text bool, data []byte, err error)
+}
+
+// ExitReasoner is a Conn that can say why it ended, in a word a client
+// can act on. The pump adds it to the exit frame; "" adds nothing.
+type ExitReasoner interface {
+	ExitReason() string
 }
 
 // Params are the plain fields New needs to build an Attachment. Kept
@@ -175,10 +193,15 @@ func NewRegistry() *Registry { return &Registry{byID: map[string]*Attachment{}} 
 
 func key(tenant, sid string) string { return tenant + "\x00" + sid }
 
-// Bind registers a for its session; ErrAlreadyBound if one is live there.
+// Bind registers a for its session; ErrAlreadyBound if one is live there,
+// ErrEnded if a was closed before it got here (Lookup would never return
+// it, so no pump would start, and nothing would take it out again).
 func (r *Registry) Bind(a *Attachment) error {
 	if a == nil || a.Tenant == "" || a.SessionID == "" {
 		return errors.New("attach: bind needs a tenant and a session id")
+	}
+	if a.Closed() {
+		return ErrEnded
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -212,6 +235,24 @@ func (r *Registry) Unbind(tenant, sid string) (*Attachment, bool) {
 	}
 	delete(r.byID, key(tenant, sid))
 	return a, true
+}
+
+// UnbindIf removes a from the registry if it is still what its session is
+// bound to, closed or not, and reports whether it was. An attachment that
+// something other than its session ended (expiry, the resource's owner)
+// is closed first and unbound after, when Lookup no longer shows it.
+func (r *Registry) UnbindIf(a *Attachment) bool {
+	if a == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k := key(a.Tenant, a.SessionID)
+	if r.byID[k] != a {
+		return false
+	}
+	delete(r.byID, k)
+	return true
 }
 
 // List snapshots the live attachments, every tenant when tenant is "".

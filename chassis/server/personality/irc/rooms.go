@@ -739,6 +739,9 @@ func (n *network) removeMember(ctx context.Context, folded, account, by, reason 
 	if err != nil {
 		return err
 	}
+	// The record is what says who is in a room: from here the account
+	// isn't, whether or not the kick below reaches the log.
+	n.srv.surfaceLeft(n.tenant, folded, account)
 	n.forget(ctx, account, folded, true)
 	return n.appendRoom(ctx, doc, typeKick, kickDoc{Account: account, By: by, Reason: reason})
 }
@@ -790,6 +793,9 @@ func (n *network) ban(ctx context.Context, folded, target, by string, gen int64)
 	})
 	if err != nil || !changed {
 		return err
+	}
+	if member {
+		n.srv.surfaceLeft(n.tenant, folded, target)
 	}
 	if member || invited {
 		n.forget(ctx, target, folded, member)
@@ -847,6 +853,7 @@ func (n *network) deleteRoom(ctx context.Context, folded, by string) (roomDoc, e
 	if err != nil {
 		return roomDoc{}, err
 	}
+	n.srv.surfaceRoomGone(n.tenant, folded)
 	if err := n.appendRoom(ctx, doc, typeEnd, endDoc{By: by}); err != nil && !errors.Is(err, errRoomGone) {
 		n.srv.log.Warn("irc: ending a room", zap.String("err", err.Error()))
 	}

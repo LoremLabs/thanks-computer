@@ -1,0 +1,327 @@
+package irc
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/loremlabs/thanks-computer/chassis/surface"
+)
+
+// surfaceRules are roomRules, and a screen may be shared and watched only
+// in a private room.
+func surfaceRules(facts map[string]any) (map[string]any, error) {
+	if facts["cmd"] == "SURFACE" {
+		if facts["room"] == true && facts["private"] == true {
+			return map[string]any{"action": "allow"}, nil
+		}
+		return map[string]any{"action": "deny", "reason": "private rooms only"}, nil
+	}
+	return roomRules(facts)
+}
+
+// withSurface gives s a hub of shares, as a node with one has.
+func withSurface(h *harness, s *server) *surface.Hub {
+	hub := surface.New(h.env.KV, "node", surface.Limits{}, nil)
+	h.t.Cleanup(hub.Close)
+	s.surf = hub
+	hub.SetGrants(surfaceGrants{s})
+	return hub
+}
+
+// ticket asks for a ticket and returns its token.
+func (c *testClient) ticket(ask, want string) string {
+	c.t.Helper()
+	c.send("SURFACE " + ask)
+	f := strings.Fields(c.expect(" SURFACE TICKET "+want+" ", "FAIL"))
+	if len(f) < 8 || f[len(f)-1] != "60" {
+		c.t.Fatalf("%s: a ticket of %q", c.name, f)
+	}
+	return f[len(f)-2]
+}
+
+// club is a private room of alice's that bob has joined; carol is signed
+// in and isn't in it.
+func club(h *harness, s *server) (alice, bob, carol *testClient, room string) {
+	h.setRules(surfaceRules)
+	alice, bob, carol = h.dialTo(s, "alice"), h.dialTo(s, "bob"), h.dialTo(s, "carol")
+	alice.signIn("alice", h.token("a", "pause"))
+	bob.signIn("bob", h.token("b", "pause"))
+	carol.signIn("carol", h.token("c", "pause"))
+	room = alice.makeRoom("#club", "private")
+	alice.join(room)
+	alice.send("INVITE bob " + room)
+	bob.expect("INVITE bob " + room)
+	bob.join(room)
+	alice.expect("bob!bob@user/bob JOIN " + room)
+	return alice, bob, carol, room
+}
+
+// TestSurfaceTickets — a member of a private room is given a ticket to
+// share a screen there, and another member one to watch it, when the
+// room's record and the stack both say so; nobody else is. A ticket is
+// spent once, and what it grants is what was asked for.
+func TestSurfaceTickets(t *testing.T) {
+	h := newHarness(t, nil)
+	alice, bob, carol, room := club(h, h.srv)
+
+	// With no hub on the node, nothing is granted.
+	alice.send("SURFACE SHARE " + room)
+	alice.expect("FAIL SURFACE UNAVAILABLE SHARE")
+	hub := withSurface(h, h.srv)
+	grants := hub.Grants()
+	ctx := context.Background()
+
+	for ask, want := range map[string]string{
+		"":                           "FAIL SURFACE NEED_MORE_PARAMS",
+		"DRIVE " + room:              "FAIL SURFACE INVALID_PARAMS DRIVE",
+		"SHARE #lobby":               "FAIL SURFACE NO_SUCH_ROOM SHARE #lobby",
+		"SHARE #nowhere":             "FAIL SURFACE NO_SUCH_ROOM SHARE #nowhere",
+		"WATCH " + room:              "FAIL SURFACE INVALID_PARAMS WATCH",
+		"WATCH " + room + " alice":   "FAIL SURFACE INVALID_PARAMS WATCH",
+		"WATCH " + room + " bob":     "FAIL SURFACE NOT_SHARING WATCH " + room + " bob",
+		"WATCH " + room + " carol":   "FAIL SURFACE NOT_SHARING WATCH " + room + " carol",
+		"WATCH " + room + " nobody":  "FAIL SURFACE NOT_SHARING WATCH " + room + " nobody",
+		"WATCH " + room + " not/one": "FAIL SURFACE INVALID_PARAMS WATCH",
+	} {
+		alice.send("SURFACE " + ask)
+		alice.expect(want, "TICKET")
+	}
+	carol.send("SURFACE SHARE "+room, "SURFACE WATCH "+room+" alice")
+	carol.expect("FAIL SURFACE NOT_MEMBER SHARE " + room)
+	carol.expect("FAIL SURFACE NOT_MEMBER WATCH " + room)
+
+	// The stack decides which rooms: here, not a public one.
+	open := alice.makeRoom("#open", "public")
+	alice.join(open)
+	alice.send("SURFACE SHARE " + open)
+	alice.expect("FAIL SURFACE NOT_ALLOWED SHARE "+open+" :You can't do that in this room: private rooms only", "TICKET")
+
+	// Sharing: asked of the stack, then a ticket, good once.
+	token := alice.ticket("SHARE "+room, room+" share alice")
+	if ev := h.eventsWith("SURFACE"); len(ev) != 2 || ev[1]["verb"] != "share" || ev[1]["channel"] != room ||
+		ev[1]["private"] != true || ev[1]["owner"] != true || ev[1]["account"] != "alice" {
+		t.Fatalf("the SURFACE runs were %v", ev)
+	}
+	g, err := grants.Redeem(ctx, "t1", token)
+	want := surface.Grant{Tenant: "t1", Room: room, Gen: roomOf(h, h.srv, room).Gen, Account: "alice", Verb: surface.VerbShare}
+	if err != nil || g != want {
+		t.Fatalf("Redeem = %+v, %v; want %+v", g, err, want)
+	}
+	if _, err := grants.Redeem(ctx, "t1", token); err != errTicket {
+		t.Fatalf("a ticket redeemed twice: %v", err)
+	}
+	if _, err := grants.Redeem(ctx, "t2", alice.ticket("SHARE "+room, room+" share alice")); err != errTicket {
+		t.Fatalf("another tenant redeemed a ticket: %v", err)
+	}
+	for _, bad := range []string{"", "nope", strings.Repeat("a", 26), token + "a"} {
+		if _, err := grants.Redeem(ctx, "t1", bad); err != errTicket {
+			t.Errorf("Redeem(%q) = %v", bad, err)
+		}
+	}
+	if _, err := hub.Share(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+
+	// Watching: only once alice is sharing, and only a member.
+	token = bob.ticket("WATCH "+room+" Alice", room+" watch alice")
+	carol.send("SURFACE WATCH " + room + " alice")
+	carol.expect("FAIL SURFACE NOT_MEMBER WATCH " + room)
+	// Of several redeeming one ticket at once, one is granted.
+	var ok atomic.Int32
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if g, err := grants.Redeem(ctx, "t1", token); err == nil {
+				ok.Add(1)
+				if g.Verb != surface.VerbWatch || g.Account != "bob" || g.Of != "alice" {
+					t.Errorf("the watch grant is %+v", g)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if ok.Load() != 1 {
+		t.Fatalf("a ticket was redeemed %d times at once", ok.Load())
+	}
+
+	// A token is never a fact of a run, and is kept only as its hash.
+	h.mu.Lock()
+	for _, e := range h.events {
+		if strings.Contains(e, token) {
+			t.Errorf("a ticket's token reached a run: %s", e)
+		}
+	}
+	h.mu.Unlock()
+	if _, found, _ := h.env.KV.Get(ctx, "t1", clusterNS, surfaceTicketKey(token)); found {
+		t.Error("a ticket is kept under its token")
+	}
+
+	// A ticket that has run out, and one for someone since removed from
+	// the room, grant nothing.
+	late, hash, _ := newLinkToken()
+	raw, _ := json.Marshal(surfaceTicket{Room: room, Gen: want.Gen, Account: "bob", Verb: surface.VerbWatch, Of: "alice", Exp: time.Now().Add(-time.Second).Unix()})
+	if err := h.env.KV.Set(ctx, "t1", clusterNS, surfaceTicketKey(hash), raw, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.Redeem(ctx, "t1", late); err != errTicket {
+		t.Fatalf("a ticket past its time: %v", err)
+	}
+	token = bob.ticket("WATCH "+room+" alice", room+" watch alice")
+	alice.send("KICK " + room + " bob :out")
+	bob.expect("KICK " + room + " bob")
+	if _, err := grants.Redeem(ctx, "t1", token); err != errTicket {
+		t.Fatalf("a ticket of someone removed from the room: %v", err)
+	}
+}
+
+// goneCh watches g and returns where its reason arrives.
+func goneCh(t *testing.T, s *server, g surface.Grant) (<-chan string, func()) {
+	t.Helper()
+	ch := make(chan string, 4)
+	stop, err := surfaceGrants{s}.Watch(context.Background(), g, func(reason string) { ch <- reason })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ch, stop
+}
+
+func wantGone(t *testing.T, what string, ch <-chan string) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if got != surface.ReasonKicked {
+			t.Fatalf("%s: gone for %q", what, got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s: never told", what)
+	}
+	select {
+	case got := <-ch:
+		t.Fatalf("%s: told twice (%q)", what, got)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func notGone(t *testing.T, what string, ch <-chan string) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		t.Fatalf("%s: gone for %q", what, got)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// TestSurfaceGone — a grant ends when its account stops being in its
+// room, however that happens: removed, leaving, banned, or the room
+// deleted. One watched after the fact is told at once, and one no longer
+// watched is told nothing.
+func TestSurfaceGone(t *testing.T) {
+	for _, how := range []string{"kick", "leave", "ban", "delete"} {
+		t.Run(how, func(t *testing.T) {
+			// The recheck is far off: these are told by the change itself.
+			h := newHarness(t, func(s *settings) { s.surfaceRecheck = time.Hour })
+			alice, bob, _, room := club(h, h.srv)
+			oper := h.dial("oper")
+			oper.signIn("oper", h.token("o", "pause"))
+			withSurface(h, h.srv)
+			gen := roomOf(h, h.srv, room).Gen
+			share := surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "alice", Verb: surface.VerbShare}
+			watch := surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "bob", Verb: surface.VerbWatch, Of: "alice"}
+			aliceGone, _ := goneCh(t, h.srv, share)
+			bobGone, _ := goneCh(t, h.srv, watch)
+			stopped, stop := goneCh(t, h.srv, watch)
+			stop()
+			notGone(t, "before anything", bobGone)
+
+			switch how {
+			case "kick":
+				alice.send("KICK " + room + " bob :out")
+			case "leave":
+				bob.send("ROOM LEAVE " + room)
+			case "ban":
+				alice.send("MODE " + room + " +b bob")
+			case "delete":
+				oper.send("ROOM DELETE " + room)
+				wantGone(t, "the sharer", aliceGone)
+			}
+			wantGone(t, "the watcher", bobGone)
+			notGone(t, "a watch that was stopped", stopped)
+			if how == "kick" || how == "leave" || how == "ban" {
+				notGone(t, "the sharer, still in the room", aliceGone)
+			}
+
+			// Watched after the fact: told at once.
+			after, _ := goneCh(t, h.srv, watch)
+			wantGone(t, "watched after", after)
+		})
+	}
+}
+
+// TestSurfaceSharerRemoved — when the one sharing is removed from the
+// room, their grant ends at once (which ends the share, and so every
+// watcher's part in it); and a grant to watch them there ends too, by the
+// recheck, were the share somehow still up.
+func TestSurfaceSharerRemoved(t *testing.T) {
+	h := newHarness(t, func(s *settings) { s.surfaceRecheck = time.Hour })
+	alice, bob, _, room := club(h, h.srv)
+	withSurface(h, h.srv)
+	gen := roomOf(h, h.srv, room).Gen
+	share := surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "bob", Verb: surface.VerbShare}
+	watch := surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "alice", Verb: surface.VerbWatch, Of: "bob"}
+	sharer, _ := goneCh(t, h.srv, share)
+	watcher, _ := goneCh(t, h.srv, watch)
+	alice.send("KICK " + room + " bob :out")
+	bob.expect("KICK " + room + " bob")
+	wantGone(t, "the sharer", sharer)
+	notGone(t, "the watcher, before a recheck", watcher)
+	h.srv.watches.recheck(h.srv)
+	wantGone(t, "the watcher", watcher)
+}
+
+// TestSurfaceGoneAcrossNodes — the node holding someone's share of a
+// screen may have no IRC connection of theirs, or of anyone's. It is
+// still told when they are removed from the room on another node: by the
+// frame that says so, by the recheck when that frame is lost, and when
+// the relay says it lost something.
+func TestSurfaceGoneAcrossNodes(t *testing.T) {
+	for _, how := range []string{"frame", "recheck", "missed"} {
+		t.Run(how, func(t *testing.T) {
+			h := newHarness(t, func(s *settings) {
+				clusterSettings(s)
+				s.surfaceRecheck = time.Hour
+				if how == "recheck" {
+					s.surfaceRecheck = 100 * time.Millisecond
+				}
+			})
+			h.env.KVShared, h.env.NotebookShared = true, true
+			h.hub = newHub()
+			a, b := h.addNode("node-a"), h.addNode("node-b")
+			alice, _, _, room := club(h, a)
+			// Node b has nobody signed in at all.
+			watch := surface.Grant{Tenant: "t1", Room: room, Gen: roomOf(h, a, room).Gen, Account: "bob", Verb: surface.VerbWatch, Of: "alice"}
+			gone, _ := goneCh(t, b, watch)
+			notGone(t, "before the kick", gone)
+
+			if how != "frame" {
+				h.hub.setRule(func(from, to string, fr frame) hubVerdict {
+					if fr.Kind == frameMsg && fr.Type == typeKick {
+						return drop
+					}
+					return pass
+				})
+			}
+			alice.send("KICK " + room + " bob :out")
+			alice.expect("KICK " + room + " bob")
+			if how == "missed" {
+				notGone(t, "with the frame lost and the recheck far off", gone)
+				h.hub.missed(b)
+			}
+			wantGone(t, "the watcher on the other node", gone)
+		})
+	}
+}

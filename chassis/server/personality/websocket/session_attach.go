@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"go.uber.org/zap"
@@ -58,25 +59,41 @@ func (s *session) handleAttachedFrame(att *attach.Attachment, typ MessageType, d
 		_ = s.send(s.ctx, MessageText, []byte(`{"type":"error","error":"control frame must be JSON with a type"}`))
 		return
 	}
-	switch ctl.Type {
-	case attach.ControlDetach:
+	// detach is the personality's own. Every other type is the resource's
+	// to know: a terminal has resize and signal, another kind has its own,
+	// and each refuses what it doesn't have.
+	if ctl.Type == attach.ControlDetach {
 		s.detach("client detached")
-	case attach.ControlResize, attach.ControlSignal:
-		if err := att.Conn.Control(att.Context(), ctl.Type, data); err != nil {
-			_ = s.send(s.ctx, MessageText, []byte(fmt.Sprintf(`{"type":"error","error":%q}`, err.Error())))
-		}
-	default:
-		_ = s.send(s.ctx, MessageText, []byte(fmt.Sprintf(`{"type":"error","error":"unknown control type %q"}`, ctl.Type)))
+		return
+	}
+	if err := att.Conn.Control(att.Context(), ctl.Type, data); err != nil {
+		_ = s.send(s.ctx, MessageText, errorFrame(err.Error()))
 	}
 }
 
+// errorFrame is the status frame for a control the resource refused.
+func errorFrame(msg string) []byte {
+	b, _ := json.Marshal(struct {
+		Type  string `json:"type"`
+		Error string `json:"error"`
+	}{"error", msg})
+	return b
+}
+
 // startPump carries the resource's output to the client: read the binding,
-// write a binary frame, forever — until the process ends (EOF) or the
-// attachment is closed. Backpressure copies the streaming shape (D11): a
-// bounded read, a blocking write whose deadline (--websocket-write-timeout)
-// closes a client too slow to drain. Every write touches liveness (s.send
-// does), so the idle timeout never fires on a session that is only
-// receiving output — a human watching a build.
+// write a frame, forever — until the process ends (EOF) or the attachment
+// is closed. Backpressure copies the streaming shape (D11): a bounded
+// read, a blocking write whose deadline (--websocket-write-timeout) closes
+// a client too slow to drain. Every write touches liveness (s.send does),
+// so the idle timeout never fires on a session that is only receiving
+// output — a human watching a build.
+//
+// Writes go on the session's context, not the attachment's: an attachment
+// that ends while a write is under way (a detach, an expiry, its owner
+// taking it back) must not cancel that write, because a cancelled write
+// closes the socket, and what the client is owed then is the exit frame
+// and a clean close. What was read but not yet sent when it ended is
+// dropped: the client is no longer entitled to it.
 func (s *session) startPump(att *attach.Attachment) {
 	s.c.wg.Add(1)
 	go func() {
@@ -86,15 +103,30 @@ func (s *session) startPump(att *attach.Attachment) {
 		// exception — its server greets first), so without this a client
 		// cannot know when it is safe to send. A client that keys off the
 		// first output byte instead (the terminal page) ignores it.
-		_ = s.send(att.Context(), MessageText, []byte(`{"type":"attached"}`))
-		buf := make([]byte, 32*1024)
+		_ = s.send(s.ctx, MessageText, []byte(`{"type":"attached"}`))
+		read := streamReader(att.Conn)
+		if fc, ok := att.Conn.(attach.FrameConn); ok {
+			read = func() (MessageType, []byte, error) {
+				text, data, err := fc.ReadFrame()
+				if text {
+					return MessageText, data, err
+				}
+				return MessageBinary, data, err
+			}
+		}
 		for {
-			n, rerr := att.Conn.Read(buf)
-			if n > 0 {
-				att.BytesOut.Add(int64(n))
-				frame := make([]byte, n)
-				copy(frame, buf[:n])
-				if werr := s.send(att.Context(), MessageBinary, frame); werr != nil {
+			typ, frame, rerr := read()
+			if len(frame) > 0 && !att.Closed() {
+				att.BytesOut.Add(int64(len(frame)))
+				switch werr := s.send(s.ctx, typ, frame); {
+				case werr == nil:
+				case errors.Is(werr, ErrMessageTooLarge):
+					// Nothing was written and the socket is whole: end the
+					// binding, and say so, rather than stop pumping in silence.
+					att.Close("frame too large")
+					s.pumpEnd(att)
+					return
+				default:
 					return // the client is gone; send already closed the session
 				}
 			}
@@ -106,6 +138,21 @@ func (s *session) startPump(att *attach.Attachment) {
 	}()
 }
 
+// streamReader reads a byte stream's output in pieces of up to 32 KiB,
+// each sent as one binary frame.
+func streamReader(conn attach.Conn) func() (MessageType, []byte, error) {
+	buf := make([]byte, 32*1024)
+	return func() (MessageType, []byte, error) {
+		n, err := conn.Read(buf)
+		if n == 0 {
+			return MessageBinary, nil, err
+		}
+		frame := make([]byte, n)
+		copy(frame, buf[:n])
+		return MessageBinary, frame, err
+	}
+}
+
 // pumpEnd runs once the binding's output is exhausted. Why it ended decides
 // what the client is told and whether the socket lives:
 //
@@ -113,22 +160,40 @@ func (s *session) startPump(att *attach.Attachment) {
 //     lease released; the socket returns to ordinary per-message runs.
 //   - expiry: max_duration passed; an {"type":"expired"} frame, then the exit.
 //   - process exit: the last output flushed; {"type":"exit","code":N}, close 1000.
+//     A resource that knows why it ended (attach.ExitReasoner) adds
+//     "reason" to that frame.
 func (s *session) pumpEnd(att *attach.Attachment) {
-	// Take the binding off the session first, so the reader stops treating
-	// frames as terminal input and (on detach) the socket is usable again.
-	if s.attachment.CompareAndSwap(att, nil) {
-		s.c.detachUnbind(s.tenant, s.id, att)
-	}
-	// Teardown or an explicit detach already decided the socket's fate; a
-	// closing socket cannot take frames anyway.
-	if s.closed.Load() || att.Reason() == "client detached" {
+	s.c.detachUnbind(s.tenant, s.id, att)
+	if att.Reason() == "client detached" {
+		// The client asked: take the binding off the session, so the reader
+		// stops treating frames as the resource's and the socket is usable
+		// again.
+		s.attachment.CompareAndSwap(att, nil)
 		return
+	}
+	// Every other end closes the socket, and until it has, the session
+	// stays attached: a frame still on its way in was meant for the
+	// resource, and with the resource gone it is dropped. It must never
+	// become a run of the stack, whose trace would then hold it.
+	if s.closed.Load() {
+		return // teardown already decided the socket's fate
 	}
 	exit, _ := att.Conn.Wait()
 	if att.Reason() == "expired" {
 		_ = s.send(s.ctx, MessageText, []byte(`{"type":"expired"}`))
 	}
-	_ = s.send(s.ctx, MessageText, []byte(fmt.Sprintf(`{"type":"exit","code":%d}`, exit)))
+	frame := fmt.Sprintf(`{"type":"exit","code":%d}`, exit)
+	if er, ok := att.Conn.(attach.ExitReasoner); ok {
+		if why := er.ExitReason(); why != "" {
+			b, _ := json.Marshal(struct {
+				Type   string `json:"type"`
+				Code   int    `json:"code"`
+				Reason string `json:"reason"`
+			}{"exit", exit, why})
+			frame = string(b)
+		}
+	}
+	_ = s.send(s.ctx, MessageText, []byte(frame))
 	s.closeWith(1000, "process exited", initiatorChassis)
 }
 
@@ -152,17 +217,26 @@ func (s *session) teardownAttachment() {
 	if att := s.attachment.Load(); att != nil {
 		s.c.detachUnbind(s.tenant, s.id, att)
 		att.Close("session closed")
+		return
+	}
+	// A binding the session never took up: made by a run that was still
+	// going when the socket closed, or ended before the run did. Nothing
+	// else knows it is there.
+	if s.c.pu.Attachments != nil {
+		if att, ok := s.c.pu.Attachments.Unbind(s.tenant, s.id); ok {
+			att.Close("session closed")
+		}
 	}
 }
 
-// detachUnbind removes the session's attachment from the registry once.
-func (c *Controller) detachUnbind(tenant, sid string, att *attach.Attachment) {
+// detachUnbind removes the session's attachment from the registry once,
+// whether or not it has been closed: one that ended from outside the
+// session (expiry, its owner) is closed before the pump gets here.
+func (c *Controller) detachUnbind(_, _ string, att *attach.Attachment) {
 	if c.pu.Attachments == nil {
 		return
 	}
-	if cur, ok := c.pu.Attachments.Lookup(tenant, sid); ok && cur == att {
-		c.pu.Attachments.Unbind(tenant, sid)
-	}
+	c.pu.Attachments.UnbindIf(att)
 }
 
 // Attached reports whether the session currently holds a PTY (used to

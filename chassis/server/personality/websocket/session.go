@@ -193,6 +193,14 @@ func (s *session) pinger() {
 // the chassis cares about off the result: admission, and nothing else — a
 // stack talks back with txco://websocket/reply, not with the envelope.
 func (s *session) handle(m inboundMsg) {
+	// A message that was queued behind the one that bound a resource to
+	// this session is that resource's input, as it would have been had it
+	// arrived a moment later: it must not become a run of the stack, whose
+	// trace would then hold bytes that were never meant for one.
+	if att := s.attachment.Load(); att != nil {
+		s.handleAttachedFrame(att, m.typ, m.data)
+		return
+	}
 	s.touch()
 	s.msgsIn.Add(1)
 	seq := s.seq.Add(1)
