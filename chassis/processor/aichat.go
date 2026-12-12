@@ -181,6 +181,7 @@ func (pu *Unit) ExecAI(ctx context.Context, op operation.Operation) (event.Paylo
 		Parallel:   withCfg.parallel,
 		Strict:     withCfg.strict,
 		Reasoning:  withCfg.reasoning,
+		API:        withCfg.api,
 	}
 
 	resp, runErr := backend.Run(ctx, req, &op.Secrets)
@@ -222,6 +223,7 @@ func (pu *Unit) ExecAI(ctx context.Context, op operation.Operation) (event.Paylo
 	if withCfg.strict != "" && withCfg.strict != chat.StrictOff {
 		ext.schemaMode = resp.SchemaMode
 	}
+	ext.api = withCfg.api
 	raw := buildChatEnvelope(resp, runErr, schemaStatus, validatedPayload, routingDecision, ext)
 	// Stamp the chassis-wide _txc_op_debug field when the rule opted
 	// in. The chassis post-Exec strip in processor.go consumes this
@@ -275,7 +277,8 @@ type chatWith struct {
 	toolChoice string // auto | none | required | <an offered tool's name>
 	parallel   *bool
 	strict     string // off | prefer | require
-	reasoning  string // "" (the model's default) | none | minimal | low | medium | high
+	reasoning  string // "" (the model's default) | none | minimal | low | medium | high | xhigh | max
+	api        string // "" (the backend's first endpoint) | responses
 	repair     string // "" | error_results
 	into       string // where the answer lands; "" is the top level
 }
@@ -299,7 +302,7 @@ func decodeChatWith(meta string) (chatWith, error) {
 		"provider", "intent", "limits.timeout_ms", "limits.max_cost_usd",
 		"debug", "cache_key",
 		"tools", "tool_choice", "parallel", "strict", "repair", "into",
-		"reasoning")
+		"reasoning", "api")
 
 	if r := f[0]; r.Exists() {
 		out.prompt = r.String()
@@ -365,10 +368,19 @@ func decodeChatWith(meta string) (chatWith, error) {
 	if r := f[17]; r.Exists() && r.Type != gjson.Null && r.String() != "" {
 		v := r.String()
 		switch v {
-		case "none", "minimal", "low", "medium", "high":
+		case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 			out.reasoning = v
 		default:
-			return out, &chat.InvalidWithError{Reason: "WITH reasoning is none, minimal, low, medium or high"}
+			return out, &chat.InvalidWithError{Reason: "WITH reasoning is none, minimal, low, medium, high, xhigh or max"}
+		}
+	}
+	// WITH api: which of the provider's endpoints. Absent, null or empty is
+	// the backend's first, and the request is what it always was.
+	if r := f[18]; r.Exists() && r.Type != gjson.Null && r.String() != "" {
+		if v := r.String(); v == chat.APIResponses {
+			out.api = v
+		} else {
+			return out, &chat.InvalidWithError{Reason: "WITH api is \"responses\", or absent"}
 		}
 	}
 	return out, nil
@@ -690,6 +702,9 @@ func stampChatOpDebug(raw string, cfg chatWith, req chat.Request, resp chat.Resp
 	// choice asked, and how the answer ended.
 	if req.Reasoning != "" {
 		debugObj["reasoning_sent"] = req.Reasoning
+	}
+	if req.API != "" {
+		debugObj["api_sent"] = req.API
 	}
 	if len(req.Tools) > 0 {
 		toolsBytes, _ := json.Marshal(req.Tools)

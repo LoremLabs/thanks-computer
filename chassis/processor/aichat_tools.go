@@ -120,6 +120,14 @@ func checkTranscript(msgs []chat.Message, repair string) (out []chat.Message, pe
 // lacks when the request requires it. Translate what you can guarantee;
 // refuse what you cannot.
 func gateToolFeatures(backend chat.Backend, w chatWith) *chat.ToolRequestError {
+	// WITH api first: an endpoint the backend does not speak decides
+	// everything after it.
+	if w.api != "" {
+		ac, ok := backend.(chat.APICapable)
+		if !ok || !ac.SupportsAPI(w.api) {
+			return &chat.ToolRequestError{Kind: chat.KindAPIUnsupported, Reason: fmt.Sprintf("backend %q does not speak WITH api = %q", backend.Name(), w.api)}
+		}
+	}
 	var f chat.ToolFeatures
 	if tc, ok := backend.(chat.ToolCapable); ok {
 		f = tc.ToolFeatures()
@@ -205,6 +213,9 @@ type chatEnvelopeExt struct {
 	// request asked for strict decoding, so a plain schema call's envelope
 	// is unchanged.
 	schemaMode string
+	// api, when the request named one, is stamped as `_txc.chat.api`: which
+	// endpoint answered. Absent for a call that named none.
+	api string
 }
 
 // buildChatEnvelope assembles the op's output. With a zero ext it is the
@@ -273,6 +284,9 @@ func buildChatEnvelope(resp chat.Response, runErr error, schemaStatus string, va
 	}
 	if ext.schemaMode != "" {
 		b.Set("_txc.chat.schema_mode", ext.schemaMode)
+	}
+	if ext.api != "" {
+		b.Set("_txc.chat.api", ext.api)
 	}
 	return b.String()
 }

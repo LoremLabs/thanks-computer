@@ -183,7 +183,23 @@ const (
 	KindToolsUnsupported  = "tools_unsupported"
 	KindStrictUnsupported = "strict_unsupported"
 	KindPendingToolResult = "pending_tool_result"
+	// KindAPIUnsupported: WITH api names an endpoint the backend does not
+	// speak. Not about tools, but refused at the same gate and in the same
+	// shape.
+	KindAPIUnsupported = "api_unsupported"
 )
+
+// APIResponses is the one value WITH api takes today: OpenAI's
+// /v1/responses.
+const APIResponses = "responses"
+
+// APICapable is the optional interface a backend implements when it speaks
+// more than one of its provider's endpoints. Checked by type assertion, as
+// ToolCapable is: a backend without it is refused a request that names an
+// api, before any secret is read or anything is sent.
+type APICapable interface {
+	SupportsAPI(api string) bool
+}
 
 // ToolRequestError is every tool-related refusal of a chat request. Its
 // code is `txco_chat_<Kind>`. IDs, when set, name the tool calls the

@@ -30,6 +30,7 @@ const (
 	CodeToolsUnsupported  = "txco_chat_" + KindToolsUnsupported
 	CodeStrictUnsupported = "txco_chat_" + KindStrictUnsupported
 	CodePendingToolResult = "txco_chat_" + KindPendingToolResult
+	CodeAPIUnsupported    = "txco_chat_" + KindAPIUnsupported
 )
 
 // MissingSecretError signals one of the backend's RequiredSecrets() could

@@ -450,6 +450,7 @@ func TestExecAIReasoningWith(t *testing.T) {
 	for _, c := range []struct{ with, want string }{
 		{`{"prompt":"x","provider":"tb-reason","reasoning":"none"}`, "none"},
 		{`{"prompt":"x","provider":"tb-reason","reasoning":"high"}`, "high"},
+		{`{"prompt":"x","provider":"tb-reason","reasoning":"xhigh"}`, "xhigh"},
 		{`{"prompt":"x","provider":"tb-reason"}`, ""},
 		{`{"prompt":"x","provider":"tb-reason","reasoning":null}`, ""},
 		{`{"prompt":"x","provider":"tb-reason","reasoning":""}`, ""},
@@ -475,7 +476,7 @@ func TestExecAIReasoningWith(t *testing.T) {
 	pu.Conf.AIChatEnvFallback = true
 	t.Setenv("OPENROUTER_KEY", "k")
 	pl, _ := pu.ExecAI(context.Background(), aiChatOp(`{"prompt":"x","provider":"tb-reason","reasoning":"lots"}`, `{}`))
-	if got := gjson.Get(pl.Raw, "chat.error.message").String(); !strings.Contains(got, "WITH reasoning is none, minimal, low, medium or high") {
+	if got := gjson.Get(pl.Raw, "chat.error.message").String(); !strings.Contains(got, "WITH reasoning is none, minimal, low, medium, high, xhigh or max") {
 		t.Errorf("a bad reasoning word: error = %q", got)
 	}
 	if n := atomic.LoadInt32(&stub.calls); n != 0 {
@@ -840,4 +841,67 @@ func TestExecAIRecordsCachedAndReasoningTokens(t *testing.T) {
 			t.Errorf("Request.CacheKey = %q, want empty", stub.sawCacheKey)
 		}
 	})
+}
+
+// apiBackend is testBackend that also speaks WITH api = "responses".
+type apiBackend struct{ *testBackend }
+
+func (b apiBackend) SupportsAPI(api string) bool { return api == chat.APIResponses }
+
+// WITH api: a backend that speaks no second endpoint is refused before a
+// secret is read or anything is sent; one that does gets the request with
+// API set and the envelope says which endpoint answered. Absent, null and
+// empty are the same request as ever, with no stamp. A word that is not an
+// api is the author's mistake.
+func TestExecAIAPIWith(t *testing.T) {
+	// Refused: testBackend does not implement chat.APICapable.
+	resetChatRegistry(t)
+	plain := &testBackend{required: []string{"OPENROUTER_KEY"}, resp: chat.Response{Provider: "tb-api", Model: "m", Text: "ok"}}
+	withTestBackend(t, "tb-api", plain)
+	pu, _ := newTestUnit(t)
+	pu.Conf.AIChatEnvFallback = true
+	t.Setenv("OPENROUTER_KEY", "k")
+	pl, err := pu.ExecAI(context.Background(), aiChatOp(`{"prompt":"x","provider":"tb-api","api":"responses"}`, `{}`))
+	if err != nil {
+		t.Fatalf("a refusal is data, not an error: %v", err)
+	}
+	if got := gjson.Get(pl.Raw, "chat.error.code").String(); got != chat.CodeAPIUnsupported {
+		t.Errorf("error code = %q, want %q", got, chat.CodeAPIUnsupported)
+	}
+	if n := atomic.LoadInt32(&plain.calls); n != 0 {
+		t.Errorf("a refused api reached the backend (%d calls)", n)
+	}
+
+	for _, c := range []struct{ with, wantAPI string }{
+		{`{"prompt":"x","provider":"tb-api2","api":"responses"}`, "responses"},
+		{`{"prompt":"x","provider":"tb-api2"}`, ""},
+		{`{"prompt":"x","provider":"tb-api2","api":null}`, ""},
+		{`{"prompt":"x","provider":"tb-api2","api":""}`, ""},
+	} {
+		resetChatRegistry(t)
+		inner := &testBackend{required: []string{"OPENROUTER_KEY"}, resp: chat.Response{Provider: "tb-api2", Model: "m", Text: "ok"}}
+		chat.Register("tb-api2", func(chat.Config) (chat.Backend, error) { inner.name = "tb-api2"; return apiBackend{inner}, nil })
+		pu, _ := newTestUnit(t)
+		pu.Conf.AIChatEnvFallback = true
+		pl, err := pu.ExecAI(context.Background(), aiChatOp(c.with, `{}`))
+		if err != nil {
+			t.Fatalf("%s: %v", c.with, err)
+		}
+		if inner.sawReq.API != c.wantAPI {
+			t.Errorf("%s: Request.API = %q, want %q", c.with, inner.sawReq.API, c.wantAPI)
+		}
+		if got := gjson.Get(pl.Raw, "_txc.chat.api"); got.String() != c.wantAPI || (c.wantAPI == "" && got.Exists()) {
+			t.Errorf("%s: _txc.chat.api = %q (exists %v), want %q", c.with, got.String(), got.Exists(), c.wantAPI)
+		}
+	}
+
+	resetChatRegistry(t)
+	inner := &testBackend{required: []string{"OPENROUTER_KEY"}, resp: chat.Response{Provider: "tb-api3", Model: "m"}}
+	chat.Register("tb-api3", func(chat.Config) (chat.Backend, error) { inner.name = "tb-api3"; return apiBackend{inner}, nil })
+	pu, _ = newTestUnit(t)
+	pu.Conf.AIChatEnvFallback = true
+	pl, _ = pu.ExecAI(context.Background(), aiChatOp(`{"prompt":"x","provider":"tb-api3","api":"batch"}`, `{}`))
+	if got := gjson.Get(pl.Raw, "chat.error.message").String(); !strings.Contains(got, `WITH api is "responses", or absent`) {
+		t.Errorf("a word that is not an api: error = %q", got)
+	}
 }

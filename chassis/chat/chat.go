@@ -162,6 +162,13 @@ type Request struct {
 	// 400 unless reasoning is "none". A backend whose provider has no such
 	// field ignores it.
 	Reasoning string `json:"reasoning,omitempty"`
+	// API names which of a provider's endpoints the call uses, when it has
+	// more than one. Empty is the backend's first and oldest (OpenAI's
+	// /v1/chat/completions), and the request is then byte for byte what it
+	// always was. "responses" is OpenAI's /v1/responses, where the GPT-6
+	// family takes function tools together with reasoning. A backend that
+	// does not implement APICapable is refused a request that names one.
+	API string `json:"api,omitempty"`
 }
 
 // Message is one turn in the conversation, in the chassis's neutral shape.

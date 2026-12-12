@@ -159,3 +159,11 @@ func parseArguments(s string) (args json.RawMessage, raw string) {
 	}
 	return nil, s
 }
+
+// ArgumentsText and ParseArguments are the one rule for a call's arguments,
+// shared with the Responses dialect (chat/openairesp) so both read and
+// write a call the same way.
+func ArgumentsText(c chat.ToolCall) string { return argumentsText(c) }
+
+// ParseArguments is parseArguments, exported for chat/openairesp.
+func ParseArguments(s string) (args json.RawMessage, raw string) { return parseArguments(s) }

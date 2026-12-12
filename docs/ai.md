@@ -173,7 +173,8 @@ op is dropped, as for any bad `WITH`.
 | `parallel` | `false` asks the model for at most one call per answer; absent leaves it to the model |
 | `repair` | `error_results`: see above |
 | `strict` | `off` (default), `prefer` or `require`: strict decoding, below |
-| `reasoning` | `none`, `minimal`, `low`, `medium` or `high`: how much a reasoning model thinks before it answers. Absent, nothing is sent and the model's default stands. Allowed with or without `tools` |
+| `reasoning` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`: how much a reasoning model thinks before it answers. Which of them a model takes is the model's; the provider refuses one it does not. Absent, nothing is sent and the model's default stands. Allowed with or without `tools` |
+| `api` | `responses`: use OpenAI's `/v1/responses` endpoint for this call. Absent, the call goes to `/v1/chat/completions` as it always has. `provider = "openai"` only. Allowed with or without `tools` |
 | `into` | Where the answer lands; the default is the top level. Not under `_txc` and not `chat` |
 
 **Strict decoding.** With `strict = "prefer"` a provider that can (OpenAI)
@@ -195,25 +196,48 @@ decoding aid: validate the arguments with `txco://schema/check` either way.
 | `txco_chat_tools_unsupported` | The backend takes no tools, or cannot bound parallel calls when asked to. Refused before any secret is read or anything is sent |
 | `txco_chat_pending_tool_result` | The transcript has unanswered calls (`detail.ids`) |
 | `txco_chat_tool_invalid`, `txco_chat_tool_names` | A malformed definition or transcript, a choice naming no offered tool, `parallel` without `tools`, two definitions with one name. The author's; the op is dropped |
+| `txco_chat_api_unsupported` | `api` names an endpoint this backend does not speak. Refused before any secret is read or anything is sent |
 | `txco_chat_provider_http` | The provider answered an error. `detail.status` is its HTTP status and `detail.body` what it said, cut at 2 KB; an answer about a key is replaced whole |
 
-**Reasoning models and tools.** Some models refuse a combination at their
-default setting, and the provider's answer says so in `detail.body`.
-OpenAI's GPT-6 family (`gpt-6-luna`, `gpt-6.2-sol`) is one: on the chat
-completions endpoint, which this backend speaks, a request that offers
-tools is answered HTTP 400 unless reasoning is off. Say so in the rule:
+**Reasoning models and tools: `api = "responses"`.** OpenAI has two
+endpoints, and its GPT-6 family (`gpt-6-luna`, `gpt-6.2-sol`) treats tools
+differently on each. On `/v1/chat/completions`, the default, a request
+that offers tools is answered HTTP 400 unless reasoning is off, and
+`gpt-6.2-sol` cannot turn it off. On `/v1/responses` tools and reasoning go
+together. So a call that offers tools to one of these models says which
+endpoint:
 
 ```txcl
-WITH messages  = ._messages,
-     tools     = ._tools.tools,
-     model     = "gpt-6-luna",
-     reasoning = "none"
+WITH messages = ._messages,
+     tools    = ._tools.tools,
+     model    = "gpt-6.2-sol",
+     provider = "openai",
+     api      = "responses"
 EXEC "ai://chat"
 ```
 
-With `provider = "openai"` the setting is sent as `reasoning_effort`, with
-`provider = "openrouter"` as `reasoning: {effort}`. A call without tools
-needs nothing: leave `reasoning` out and the model's default stands.
+Nothing else in the rule changes. `messages`, `tools`, `tool_choice`,
+`parallel`, `strict`, `schema` and `reasoning` mean what they mean on the
+other endpoint, and the answer has the same fields: `text`, `finish`,
+`tool_calls`, `message`, `response_id`. A call's `id` is the id its result
+must name, as before. `_txc.chat.api` on the answer says `responses`.
+Nothing is kept at OpenAI: every request is sent with `store: false`.
+
+What differs underneath, so you can read a refusal:
+
+- `reasoning` goes out as `reasoning: {effort}`. `gpt-6.2-sol` refuses
+  `none`; leave `reasoning` out for the model's default.
+- A tool is always sent with an explicit `strict`: `true` under strict
+  decoding when its schema qualifies, else `false`. Left out, this endpoint
+  would rewrite the schema into strict mode by itself, and the model would
+  fill every optional field.
+- A turn of the transcript that called tools is resent as the calls alone.
+  The model reasons again from the transcript on each request; it is not
+  handed its earlier reasoning back.
+
+On `/v1/chat/completions` the one setting that lets `gpt-6-luna` take
+tools is `reasoning = "none"`. A backend that speaks one endpoint refuses
+`api` (`txco_chat_api_unsupported`) before anything is sent.
 
 The step's model facts record `tools_offered`, the `tool_calls` names and
 `finish`, never the arguments. Tool definitions are input tokens like any
