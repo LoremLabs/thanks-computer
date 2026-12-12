@@ -69,6 +69,12 @@ type Attempt struct {
 	IP        string
 	// Want is the door: imap:<username>:login, drive:<collection-id>:login…
 	Want Scope
+	// Or names other scopes that open the same door: the login passes when
+	// the credential covers Want or any of these. A door with more than one
+	// way in uses it (the drive: a credential that may only read,
+	// drive:<id>:read, and one that may do everything, drive:<id>:login) and
+	// reads Result.Scopes to see which it was let in by.
+	Or []Scope
 }
 
 // Result is the answer to an Attempt.
@@ -79,6 +85,10 @@ type Result struct {
 	// Cached: the password was verified recently on this node, so no argon2
 	// ran. A head uses it to log one line per check, not one per request.
 	Cached bool
+	// Scopes is the credential's own scope list, set when Outcome is
+	// OutcomeOK: a door that takes more than one scope (Attempt.Or) reads
+	// here what this credential may do once inside.
+	Scopes Scopes
 	// Err is set when Outcome is OutcomeError.
 	Err error
 }
@@ -217,7 +227,7 @@ func (r *Resolver) Login(ctx context.Context, a Attempt) Result {
 		// with every request, and a cache hit is that same client.
 		r.store.touchCredential(ctx, row.credential.ID)
 	}
-	if !row.credential.Scopes.Cover(a.Want) {
+	if !row.credential.Scopes.Cover(a.Want) && !coversAny(row.credential.Scopes, a.Or) {
 		return Result{Outcome: OutcomeScope, Cached: cached}
 	}
 	if row.userStatus != "" && row.userStatus != StatusActive {
@@ -227,7 +237,18 @@ func (r *Resolver) Login(ctx context.Context, a Attempt) Result {
 		Outcome: OutcomeOK,
 		Who:     Authenticated{Principal: row.principal, Credential: row.credential.ID},
 		Cached:  cached,
+		Scopes:  row.credential.Scopes,
 	}
+}
+
+// coversAny reports whether the granted scopes cover at least one of wants.
+func coversAny(granted Scopes, wants []Scope) bool {
+	for _, w := range wants {
+		if granted.Cover(w) {
+			return true
+		}
+	}
+	return false
 }
 
 // Live reports whether who may still be signed in: its credential is not
@@ -254,15 +275,16 @@ func (r *Resolver) Live(ctx context.Context, who Authenticated) (bool, error) {
 func (s *Store) CredentialLive(ctx context.Context, credentialID string) (bool, error) {
 	var (
 		revoked    sql.NullString
+		expires    sql.NullString
 		pid        string
 		userStatus sql.NullString
 	)
 	err := s.qr(ctx, s.DB, `
-		SELECT c.revoked_at, c.principal_id, u.status
+		SELECT c.revoked_at, c.expires_at, c.principal_id, u.status
 		  FROM credentials c
 		  LEFT JOIN users u
 		    ON c.principal_id LIKE 'user:%' AND u.id = substr(c.principal_id, 6) AND u.tenant_id = c.tenant_id
-		 WHERE c.id = ?`, credentialID).Scan(&revoked, &pid, &userStatus)
+		 WHERE c.id = ?`, credentialID).Scan(&revoked, &expires, &pid, &userStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -271,6 +293,9 @@ func (s *Store) CredentialLive(ctx context.Context, credentialID string) (bool, 
 	}
 	if revoked.Valid && revoked.String != "" {
 		return false, nil
+	}
+	if expires.Valid && expires.String != "" && expires.String <= s.stamp() {
+		return false, nil // its own lifetime ran out: an open session ends as a revoked one's does
 	}
 	if strings.HasPrefix(pid, "user:") && userStatus.String != StatusActive {
 		return false, nil // disabled, or the users row is gone
@@ -295,8 +320,9 @@ func (s *Store) principalRow(ctx context.Context, tenantID, principalID, shortID
 		  FROM credentials c
 		  LEFT JOIN users u
 		    ON c.principal_id LIKE 'user:%' AND u.id = substr(c.principal_id, 6) AND u.tenant_id = c.tenant_id
-		 WHERE c.tenant_id = ? AND c.principal_id = ? AND c.short_id = ? AND c.revoked_at IS NULL`,
-		tenantID, principalID, shortID).
+		 WHERE c.tenant_id = ? AND c.principal_id = ? AND c.short_id = ? AND c.revoked_at IS NULL
+		   AND (c.expires_at IS NULL OR c.expires_at > ?)`,
+		tenantID, principalID, shortID, s.stamp()).
 		Scan(&cID, &cShort, &cKind, &cScopes, &cLabel, &cBy, &cCreated, &cUsed, &cHash, &userStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return row, nil
@@ -346,11 +372,12 @@ func (s *Store) loginRow(ctx context.Context, tenantID, username, shortID string
 		  LEFT JOIN credentials c
 		    ON c.tenant_id = b.tenant_id AND c.principal_id = b.principal_id
 		   AND c.short_id = ? AND c.revoked_at IS NULL
+		   AND (c.expires_at IS NULL OR c.expires_at > ?)
 		  LEFT JOIN users u
 		    ON b.principal_id LIKE 'user:%' AND u.id = substr(b.principal_id, 6) AND u.tenant_id = b.tenant_id
 		 WHERE b.tenant_id = ? AND b.kind = 'email' AND COALESCE(b.issuer, '') = ''
 		   AND b.subject = ? AND b.revoked_at IS NULL`,
-		shortID, tenantID, username).
+		shortID, s.stamp(), tenantID, username).
 		Scan(&pid, &cID, &cShort, &cKind, &cScopes, &cLabel, &cBy, &cCreated, &cUsed, &cHash, &userStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return loginRow{}, ErrNotFound

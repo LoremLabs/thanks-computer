@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 
@@ -500,6 +501,109 @@ func Conformance(t *testing.T, newStore func(t *testing.T) *authn.Store) {
 		}
 	})
 
+	t.Run("a credential with a lifetime stops by itself", func(t *testing.T) {
+		s, tn := newStore(t), tenant()
+		now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		s.SetClock(func() time.Time { return now })
+		pony, _ := authn.ParsePrincipal("pony:lima")
+		for name, ttl := range map[string]time.Duration{
+			"under a minute":   30 * time.Second,
+			"over thirty days": 31 * 24 * time.Hour,
+			"negative":         -time.Hour,
+		} {
+			if _, _, err := s.IssueCredential(ctx, tn, "web", pony, authn.NewCredential{Scopes: []string{"drive:dc_abc:read"}, TTL: ttl}); !errors.Is(err, authn.ErrInvalid) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		short, spw, err := s.IssueCredential(ctx, tn, "web", pony, authn.NewCredential{Scopes: []string{"drive:dc_abc:read"}, TTL: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if short.ExpiresAt == nil || !short.ExpiresAt.Equal(now.Add(time.Hour)) || short.Expired(now) {
+			t.Errorf("expires_at = %v, want %v", short.ExpiresAt, now.Add(time.Hour))
+		}
+		lasting, lpw, err := s.IssueCredential(ctx, tn, "web", pony, authn.NewCredential{Scopes: []string{"drive:dc_abc:login"}})
+		if err != nil || lasting.ExpiresAt != nil {
+			t.Fatalf("a credential with no lifetime: %+v %v", lasting, err)
+		}
+		live := func(includeDead bool) []string {
+			t.Helper()
+			list, err := s.ListCredentials(ctx, tn, "web", pony, includeDead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := make([]string, 0, len(list))
+			for _, c := range list {
+				ids = append(ids, c.ID)
+			}
+			sort.Strings(ids)
+			return ids
+		}
+		both := []string{short.ID, lasting.ID}
+		sort.Strings(both)
+		if _, ok, _ := s.VerifyPassword(ctx, tn, pony, spw); !ok {
+			t.Error("inside its lifetime the credential must verify")
+		}
+		if got := live(false); strings.Join(got, " ") != strings.Join(both, " ") {
+			t.Errorf("live before expiry = %v", got)
+		}
+		if ok, err := s.CredentialLive(ctx, short.ID); !ok || err != nil {
+			t.Errorf("live before expiry: %v %v", ok, err)
+		}
+
+		// At its expiry, to the second, it is dead: as a revoked one is.
+		now = now.Add(time.Hour)
+		if _, ok, err := s.VerifyPassword(ctx, tn, pony, spw); ok || err != nil {
+			t.Errorf("at its expiry: ok=%v err=%v", ok, err)
+		}
+		if _, ok, _ := s.VerifyPassword(ctx, tn, pony, lpw); !ok {
+			t.Error("a credential with no lifetime outlives one with")
+		}
+		if ok, err := s.CredentialLive(ctx, short.ID); ok || err != nil {
+			t.Errorf("an open session on an expired credential: live=%v err=%v", ok, err)
+		}
+		if got := live(false); len(got) != 1 || got[0] != lasting.ID {
+			t.Errorf("live after expiry = %v, want only %s", got, lasting.ID)
+		}
+		if got := live(true); strings.Join(got, " ") != strings.Join(both, " ") {
+			t.Errorf("an expired credential is still listed with the dead ones: %v", got)
+		}
+		r := authn.NewResolver(s, authn.ResolverConfig{TenantID: sameTenantID})
+		if res := r.Login(ctx, authn.Attempt{Tenant: tn, Principal: pony.ID, Password: spw, IP: "192.0.2.1",
+			Want: authn.Scope{Domain: "drive", Instance: "dc_abc", Action: "read"}}); res.Outcome != authn.OutcomeFailed {
+			t.Errorf("a login with an expired credential: %s, want failed", res.Outcome)
+		}
+
+		// Expired credentials do not fill the cap, and their rows go a week
+		// on, the next time the principal is issued one.
+		insert := s.Dialect.Rebind(`INSERT INTO credentials
+			(id, tenant_id, principal_id, short_id, kind, secret_hash, scopes, label, created_by, created_at, expires_at)
+			VALUES (?, ?, 'pony:lima', ?, 'app_password', 'x', '["drive:dc_abc:read"]', '', 'web', '2026-12-01T00:00:00Z', '2026-12-01T01:00:00Z')`)
+		for i := 0; i < authn.MaxCredentials; i++ {
+			id := "old" + hxid.NewTimeSort().String()
+			if _, err := s.DB.ExecContext(ctx, insert, "crd_"+id, tn, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, _, err := s.IssueCredential(ctx, tn, "web", pony, authn.NewCredential{Scopes: []string{"drive:dc_abc:read"}, TTL: time.Hour}); err != nil {
+			t.Fatalf("expired credentials filled the cap: %v", err)
+		}
+		// Those sixty-four expired eleven days ago and are gone; `short`
+		// expired this hour and is kept.
+		if got := live(true); len(got) != 3 {
+			t.Errorf("after the prune %d rows are left, want 3 (the lasting one, the one just expired, the new one)", len(got))
+		}
+		now = now.Add(8 * 24 * time.Hour)
+		if _, _, err := s.IssueCredential(ctx, tn, "web", pony, authn.NewCredential{Scopes: []string{"drive:dc_abc:read"}, TTL: time.Hour}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range live(true) {
+			if id == short.ID {
+				t.Error("a credential a week past its expiry was not pruned at the next issue")
+			}
+		}
+	})
+
 	t.Run("resolver", func(t *testing.T) { resolverCases(t, newStore) })
 	t.Run("grants", func(t *testing.T) { grantCases(t, newStore) })
 	t.Run("run grants", func(t *testing.T) { runGrantCases(t, newStore) })
@@ -600,6 +704,18 @@ func resolverCases(t *testing.T, newStore func(t *testing.T) *authn.Store) {
 		a.Want = authn.Scope{Domain: "imap", Instance: "paris", Action: "login"}
 		if res := r.Login(ctx, a); res.Outcome != authn.OutcomeScope {
 			t.Errorf("a door the credential does not name: %s, want scope", res.Outcome)
+		}
+		// A door with two ways in (Attempt.Or): either scope opens it, and
+		// the answer carries the credential's own scopes, so the door can
+		// tell which it was.
+		a.Or = []authn.Scope{at(pony.ID, "", pw).Want}
+		res := r.Login(ctx, a)
+		if res.Outcome != authn.OutcomeOK || !res.Scopes.Cover(a.Or[0]) || res.Scopes.Cover(a.Want) {
+			t.Errorf("a second scope that opens the door: %s, scopes %v", res.Outcome, res.Scopes.Strings())
+		}
+		a.Or = []authn.Scope{{Domain: "imap", Instance: "paris", Action: "read"}}
+		if res := r.Login(ctx, a); res.Outcome != authn.OutcomeScope {
+			t.Errorf("neither scope held: %s, want scope", res.Outcome)
 		}
 	})
 

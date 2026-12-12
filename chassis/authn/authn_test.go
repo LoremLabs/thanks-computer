@@ -183,12 +183,14 @@ func TestIssueCredentialRerollsAShortIDCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	body, err := fs.ReadFile(dbschemas.FS, "schema/sqlite/auth/0005_identity.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(string(body)); err != nil {
-		t.Fatal(err)
+	for _, file := range []string{"0005_identity.sql", "0011_credential_expiry.sql"} {
+		body, err := fs.ReadFile(dbschemas.FS, "schema/sqlite/auth/"+file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(body)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s := NewStore(db, registry.SQLite)
 

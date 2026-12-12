@@ -63,8 +63,8 @@ WHEN ._claim.ok == true
 | `user/create` | `email`, `display_name?`, `verified?` | the user, its `principal`, and `created` |
 | `user/get` | `id` \| `email` | the user (`email`, `email_verified` when looked up by email) |
 | `user/disable` | `id`, `disabled?` (default `true`; `false` re-enables) | the user |
-| `credential/create` | `principal`, `scopes` (a list, or one scope as a string — build a computed one with `&concat`), `label?`, `password_style?` (`token` \| `words`), `password_words?` (4–12) | the credential **and its `password`, once** |
-| `credential/list` | `principal`, `include_revoked?` | `{principal, count, items[]}`, newest first — never a secret |
+| `credential/create` | `principal`, `scopes` (a list, or one scope as a string — build a computed one with `&concat`), `label?`, `password_style?` (`token` \| `words`), `password_words?` (4–12), `ttl?` (seconds, 60 to 2592000: the credential stops working by itself after that long; absent, it lasts until revoked) | the credential **and its `password`, once**; `expires_at` when it has a `ttl` |
+| `credential/list` | `principal`, `include_revoked?` (also lists the expired) | `{principal, count, items[]}`, newest first — never a secret |
 | `credential/revoke` | `id` (with `principal` to pin whose it must be) — or `principal` with `except` = an id, or `all = true` | `{id, principal, revoked}` — or `{principal, revoked_count}` |
 
 **`user/create` is safe to retry.** It is idempotent on the email: creating
@@ -122,6 +122,7 @@ A credential opens only the doors its `scopes` name. Each is
 |---|---|
 | `imap:*:*` | mail, any mailbox the principal has |
 | `drive:dc_7HqZ3k…:*` | one drive collection |
+| `drive:dc_7HqZ3k…:read` | the same collection, to list and fetch only ([the drive](protocols/webdav.md#provision)) |
 | `ipp:front-desk:print` | printing, to one printer |
 
 Scopes only narrow. What a credential can do is what its principal may do
@@ -132,6 +133,33 @@ The domain is never `*`: a credential names the heads it opens. A head that
 ships later is closed to every password already issued, until you issue one
 for it. At least one scope is required, at most 32. A principal may hold 64
 live credentials.
+
+### Expiring
+
+A credential lasts until it is revoked, unless it is issued with a `ttl`:
+
+```
+WITH principal = ._acct.principal,
+     scopes    = &concat("drive:", ._acct.collection_id, ":read"),
+     label     = "build machine",
+     ttl       = 43200,
+     into      = "_credential"
+EXEC "txco://credential/create"
+# → _credential = {id, short_id, …, expires_at, password}
+```
+
+`ttl` is seconds, 60 to 2592000 (thirty days). From `expires_at` on, the
+credential fails a login exactly as a revoked one does, and a session held
+open on it (IMAP) ends at its next check. Nothing has to revoke it and
+nothing has to clean it up: an expired credential no longer counts toward
+the 64, `credential/list` leaves it out unless `include_revoked = true`,
+and its row is deleted the next time that principal is issued a credential,
+a week or more after it expired.
+
+It is for a password handed to something that should not hold one for
+long: a machine that mounts a drive for a day's work, a job that needs a
+door open for an hour. A credential cannot be given a longer life after it
+is issued; issue another.
 
 ### Rotating
 

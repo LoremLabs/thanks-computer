@@ -27,6 +27,10 @@ type principal struct {
 	clientIP string
 	// who is the principal the credential signed in as.
 	who authn.Authenticated
+	// readOnly: the credential holds drive:<collection>:read and not
+	// drive:<collection>:login, so it may list and fetch and nothing else
+	// (ServeHTTP refuses every other method with 403).
+	readOnly bool
 	// prefix is the mount prefix this REQUEST used — the bare one, or the
 	// one that names the collection (mountPrefix). Every rel/href on the
 	// request reads it, so a session's URLs stay in the form the client
@@ -78,6 +82,13 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A read-only credential lists and fetches. Everything else is refused
+	// here, before any handler: 403 and not 401, because the password is
+	// right and asking for it again would only make a client prompt.
+	if pr.readOnly && !readMethod(r.Method) {
+		http.Error(w, "this password can only read", http.StatusForbidden)
+		return
+	}
 	ctx := context.WithValue(r.Context(), ctxKeyPrincipal{}, pr)
 	r = r.WithContext(ctx)
 	// 4. What the library cannot do at v0.7.0, answered here.
@@ -110,6 +121,16 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "infinity":
 			http.Error(w, "propfind-finite-depth", http.StatusForbidden)
 			return
+		}
+		// A PROPFIND body is XML by definition (RFC 4918 §9.1), and the
+		// library refuses one that is not labelled so ("unsupported request
+		// body"). Some clients label nothing: rclone sends its propfind
+		// with no Content-Type at all, and every listing was a 400 (found
+		// 2026-12-12, mounting a drive with `rclone mount`). A body with no
+		// label is taken for what it must be; one labelled as something
+		// else is still the client's mistake and still refused.
+		if r.Header.Get("Content-Type") == "" && r.ContentLength != 0 {
+			r.Header.Set("Content-Type", "application/xml")
 		}
 	}
 	h := webdav.Handler{FileSystem: &fs{c: c, pr: pr}}
@@ -242,9 +263,16 @@ func (c *Controller) authenticate(w http.ResponseWriter, r *http.Request, tenant
 		}
 		return deny("failed")
 	}
+	// Two scopes open this door: `login`, which may do everything the
+	// collection's policy allows, and `read`, which may only list and fetch
+	// (a credential handed to a machine that should not be able to change or
+	// delete anything: a mount on a worker's own computer). Which one let
+	// this credential in is read from its scopes below.
+	login := authn.Scope{Domain: "drive", Instance: acct.CollectionID, Action: "login"}
 	res := c.auth.Login(r.Context(), authn.Attempt{
 		Tenant: acct.Tenant, Username: acct.Username, Password: pass, IP: ip,
-		Want: authn.Scope{Domain: "drive", Instance: acct.CollectionID, Action: "login"},
+		Want: login,
+		Or:   []authn.Scope{{Domain: "drive", Instance: acct.CollectionID, Action: "read"}},
 	})
 	switch res.Outcome {
 	case authn.OutcomeOK:
@@ -304,8 +332,16 @@ func (c *Controller) authenticate(w http.ResponseWriter, r *http.Request, tenant
 	}
 	return principal{
 		tenant: tenant, username: acct.Username, acct: acct, coll: coll, clientIP: ip, who: res.Who,
-		prefix: c.mountPrefix(coll, r.URL.Path),
+		readOnly: !res.Scopes.Cover(login),
+		prefix:   c.mountPrefix(coll, r.URL.Path),
 	}, true
+}
+
+// readMethod reports whether a method only reads: what a credential scoped
+// drive:<collection>:read may send. OPTIONS never gets here (it is answered
+// before authentication).
+func readMethod(m string) bool {
+	return m == http.MethodGet || m == http.MethodHead || m == "PROPFIND"
 }
 
 // servePut streams a PUT body into the store. A Content-Length is used

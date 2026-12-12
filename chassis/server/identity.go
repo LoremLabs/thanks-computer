@@ -231,6 +231,7 @@ type credentialOut struct {
 	CreatedAt  string   `json:"created_at"`
 	LastUsedAt string   `json:"last_used_at,omitempty"`
 	RevokedAt  string   `json:"revoked_at,omitempty"`
+	ExpiresAt  string   `json:"expires_at,omitempty"`
 	Password   string   `json:"password,omitempty"`
 }
 
@@ -244,6 +245,9 @@ func newCredentialOut(cr authn.Credential) credentialOut {
 	}
 	if cr.RevokedAt != nil {
 		out.RevokedAt = stampOut(*cr.RevokedAt)
+	}
+	if cr.ExpiresAt != nil {
+		out.ExpiresAt = stampOut(*cr.ExpiresAt)
 	}
 	return out
 }
@@ -276,10 +280,15 @@ func (c identityCall) stringsParam(key string) []string {
 }
 
 // credentialCreate: WITH principal, scopes[], label, password_style
-// (token|words), password_words. Result at `into`: the credential and its
-// `password` — shown once; only its hash is stored. Every password is
+// (token|words), password_words, ttl. Result at `into`: the credential and
+// its `password` — shown once; only its hash is stored. Every password is
 // generated: it carries the credential's short id, so a caller cannot
 // choose one.
+//
+// `ttl` is the credential's lifetime in seconds (60 to 2592000, thirty
+// days): past it the credential fails a login exactly as a revoked one
+// does, with nothing to revoke and nothing to clean up. Absent, it lasts
+// until it is revoked. The answer carries `expires_at` when it has one.
 func credentialCreate(ctx context.Context, d identityDeps, _ []byte) (event.Payload, error) {
 	c, ep, ok := identityPrelude(ctx, d, "credential")
 	if !ok {
@@ -292,11 +301,19 @@ func credentialCreate(ctx context.Context, d identityDeps, _ []byte) (event.Payl
 	if gjson.GetBytes(c.meta, "password").Exists() {
 		return c.err("invalid_arg", "`password` is not accepted: every credential's password is generated, because it carries the credential's id"), nil
 	}
+	var ttl time.Duration
+	if t := gjson.GetBytes(c.meta, "ttl"); t.Exists() && t.Type != gjson.Null {
+		if t.Type != gjson.Number || t.Int() <= 0 {
+			return c.err("invalid_arg", "`ttl` is the credential's lifetime in seconds, a positive number"), nil
+		}
+		ttl = time.Duration(t.Int()) * time.Second
+	}
 	cr, password, err := d.store.IssueCredential(ctx, c.tenantID, c.stack, p, authn.NewCredential{
 		Scopes: c.stringsParam("scopes"),
 		Label:  c.str("label"),
 		Style:  authn.PasswordStyle(c.str("password_style")),
 		Words:  int(gjson.GetBytes(c.meta, "password_words").Int()),
+		TTL:    ttl,
 	})
 	if err != nil {
 		return c.storeErr(err), nil

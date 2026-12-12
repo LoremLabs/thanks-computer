@@ -70,6 +70,20 @@ bound to, and a credential without a `drive` scope opens none. In a mount
 dialog a person may type just the local part; the head completes it with
 the request's host.
 
+**A credential that can only read.** `drive:<collection-id>:read` opens the
+same collection for `GET`, `HEAD` and `PROPFIND` and nothing else: every
+other method is refused with 403 (not 401: the password is right, and a
+client asked again would only prompt). A scope whose action is `login` or
+`*` does everything the collection's policy allows, as before. With a
+[`ttl`](../users.md#expiring) it is a password for a machine that should
+see a drive for a while and change nothing: mounted read-only there
+(`rclone mount --read-only`, a WebDAV remote), it expires by itself and
+has nothing it could delete in the meantime. (`rclone` sends its
+`PROPFIND` body with no `Content-Type`; the head reads an unlabelled body
+as the XML it must be. A body labelled as something else is refused.) The collection's
+[policy](#a-folder-the-stack-owns) still applies to every credential; `read` is narrower
+than any policy and is per credential, where a policy is per collection.
+
 ## Mount
 
 | client | how |

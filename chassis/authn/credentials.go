@@ -43,10 +43,36 @@ type Credential struct {
 	CreatedAt  time.Time
 	LastUsedAt *time.Time
 	RevokedAt  *time.Time
+	// ExpiresAt is when the credential stops authenticating by itself; nil
+	// for one that lasts until it is revoked.
+	ExpiresAt *time.Time
 }
 
 // Revoked reports whether the credential can no longer authenticate.
 func (c Credential) Revoked() bool { return c.RevokedAt != nil }
+
+// Expired reports whether the credential's own lifetime has run out at now.
+func (c Credential) Expired(now time.Time) bool {
+	return c.ExpiresAt != nil && !now.Before(*c.ExpiresAt)
+}
+
+// A credential's lifetime, when it is given one (NewCredential.TTL): at
+// least a minute, so a clock a few seconds apart does not make one that is
+// dead on arrival, and at most thirty days, past which a credential is
+// better made without one and revoked.
+const (
+	MinCredentialTTL = time.Minute
+	MaxCredentialTTL = 30 * 24 * time.Hour
+	// expiredKeep is how long an expired credential's row is kept, for
+	// whoever lists them to see that it existed and when it ended.
+	expiredKeep = 7 * 24 * time.Hour
+)
+
+// liveCredential is the WHERE clause of a credential that can still
+// authenticate: not revoked, and not past its own lifetime. It takes ONE
+// argument, the current stamp. Stamps are RFC 3339 in UTC at one-second
+// resolution, so they compare as text.
+const liveCredential = `revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`
 
 // NewCredential is what txco://credential/create supplies.
 type NewCredential struct {
@@ -54,10 +80,13 @@ type NewCredential struct {
 	Label  string
 	Style  PasswordStyle // "" ⇒ StyleToken
 	Words  int           // StyleWords only; 0 ⇒ the default
+	// TTL is how long the credential lasts; 0 ⇒ until it is revoked.
+	// Otherwise MinCredentialTTL to MaxCredentialTTL.
+	TTL time.Duration
 }
 
 const credentialCols = `id, tenant_id, principal_id, short_id, kind, scopes, label,
-	created_by, created_at, last_used_at, revoked_at`
+	created_by, created_at, last_used_at, revoked_at, expires_at`
 
 func scanCredential(row interface{ Scan(...any) error }, extra ...any) (Credential, error) {
 	var (
@@ -65,9 +94,10 @@ func scanCredential(row interface{ Scan(...any) error }, extra ...any) (Credenti
 		pid, scopes   string
 		created       string
 		used, revoked sql.NullString
+		expires       sql.NullString
 	)
 	dest := append([]any{&c.ID, &c.TenantID, &pid, &c.ShortID, &c.Kind, &scopes, &c.Label,
-		&c.CreatedBy, &created, &used, &revoked}, extra...)
+		&c.CreatedBy, &created, &used, &revoked, &expires}, extra...)
 	err := row.Scan(dest...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Credential{}, ErrNotFound
@@ -82,6 +112,7 @@ func scanCredential(row interface{ Scan(...any) error }, extra ...any) (Credenti
 	}
 	c.CreatedAt = parseStamp(created)
 	c.LastUsedAt, c.RevokedAt = parseStampPtr(used), parseStampPtr(revoked)
+	c.ExpiresAt = parseStampPtr(expires)
 	return c, nil
 }
 
@@ -106,6 +137,10 @@ func (s *Store) IssueCredential(ctx context.Context, tenantID, stack string, p P
 	if _, err := issuePassword(in.Style, in.Words, "xxxx"); err != nil { // validate before any I/O
 		return Credential{}, "", invalid("%v", err)
 	}
+	if in.TTL != 0 && (in.TTL < MinCredentialTTL || in.TTL > MaxCredentialTTL) {
+		return Credential{}, "", invalid("a credential's lifetime is %d to %d seconds, or none",
+			int(MinCredentialTTL/time.Second), int(MaxCredentialTTL/time.Second))
+	}
 	base, err := s.authorize(ctx, s.DB, tenantID, stack, p)
 	if err != nil {
 		return Credential{}, "", err
@@ -119,10 +154,18 @@ func (s *Store) IssueCredential(ctx context.Context, tenantID, stack string, p P
 			return Credential{}, "", ErrDisabled
 		}
 	}
+	// Credentials of this principal that expired long ago go now: issuing
+	// is the one moment a principal that uses short-lived credentials is
+	// sure to come back, so its rows never pile up and no sweeper is
+	// needed. A failure here is not the issue's: the rows are dead either
+	// way.
+	_, _ = s.ex(ctx, s.DB,
+		`DELETE FROM credentials WHERE tenant_id = ? AND principal_id = ? AND expires_at IS NOT NULL AND expires_at < ?`,
+		tenantID, p.ID, s.now().UTC().Add(-expiredKeep).Format(time.RFC3339))
 	var live int
 	if err := s.qr(ctx, s.DB,
-		`SELECT COUNT(*) FROM credentials WHERE tenant_id = ? AND principal_id = ? AND revoked_at IS NULL`,
-		tenantID, p.ID).Scan(&live); err != nil {
+		`SELECT COUNT(*) FROM credentials WHERE tenant_id = ? AND principal_id = ? AND `+liveCredential,
+		tenantID, p.ID, s.stamp()).Scan(&live); err != nil {
 		return Credential{}, "", err
 	}
 	if live >= MaxCredentials {
@@ -145,13 +188,19 @@ func (s *Store) IssueCredential(ctx context.Context, tenantID, stack string, p P
 		if err != nil {
 			return Credential{}, "", err
 		}
-		created := s.stamp()
+		now := s.now().UTC()
+		created := now.Format(time.RFC3339)
 		c.CreatedAt = parseStamp(created)
+		var expires any // NULL: lasts until revoked
+		if in.TTL != 0 {
+			stamp := now.Add(in.TTL).Format(time.RFC3339)
+			expires, c.ExpiresAt = stamp, parseStampPtr(sql.NullString{String: stamp, Valid: true})
+		}
 		_, err = s.ex(ctx, s.DB,
 			`INSERT INTO credentials
-			   (id, tenant_id, principal_id, short_id, kind, secret_hash, scopes, label, created_by, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			c.ID, tenantID, p.ID, c.ShortID, string(c.Kind), hash, scopes.encode(), label, base, created)
+			   (id, tenant_id, principal_id, short_id, kind, secret_hash, scopes, label, created_by, created_at, expires_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			c.ID, tenantID, p.ID, c.ShortID, string(c.Kind), hash, scopes.encode(), label, base, created, expires)
 		if err == nil {
 			return c, password, nil
 		}
@@ -171,11 +220,15 @@ func (s *Store) ListCredentials(ctx context.Context, tenantID, stack string, p P
 	if _, err := s.authorize(ctx, s.DB, tenantID, stack, p); err != nil {
 		return nil, err
 	}
+	// "Revoked" here is "no longer works": an expired credential is listed
+	// with the revoked ones and left out with them.
 	q := `SELECT ` + credentialCols + ` FROM credentials WHERE tenant_id = ? AND principal_id = ?`
+	args := []any{tenantID, p.ID}
 	if !includeRevoked {
-		q += ` AND revoked_at IS NULL`
+		q += ` AND ` + liveCredential
+		args = append(args, s.stamp())
 	}
-	rows, err := s.qy(ctx, s.DB, q+` ORDER BY created_at DESC, id DESC`, tenantID, p.ID)
+	rows, err := s.qy(ctx, s.DB, q+` ORDER BY created_at DESC, id DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -310,8 +363,8 @@ func (s *Store) VerifyPassword(ctx context.Context, tenantID string, p Principal
 	var hash string
 	c, err := scanCredential(s.qr(ctx, s.DB,
 		`SELECT `+credentialCols+`, secret_hash FROM credentials
-		 WHERE tenant_id = ? AND principal_id = ? AND short_id = ? AND revoked_at IS NULL`,
-		tenantID, p.ID, shortID), &hash)
+		 WHERE tenant_id = ? AND principal_id = ? AND short_id = ? AND `+liveCredential,
+		tenantID, p.ID, shortID, s.stamp()), &hash)
 	if errors.Is(err, ErrNotFound) {
 		apppass.VerifyDummy(password)
 		return Credential{}, false, nil

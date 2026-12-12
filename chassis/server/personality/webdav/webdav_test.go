@@ -1080,6 +1080,92 @@ func TestLoginOpensOnlyTheCredentialsCollection(t *testing.T) {
 	want(t, resp, http.StatusUnauthorized, "a credential for another head")
 }
 
+// A PROPFIND body with no Content-Type is read as the XML it must be: rclone
+// labels nothing, and its listing was refused. A body labelled as something
+// else is still refused.
+func TestPropfindBodyWithoutAContentType(t *testing.T) {
+	var conf config.Config
+	insecure(&conf)
+	h := newHarness(t, conf)
+	const user, pass = "paris@pony.example.com", "bcdf-correct-horse"
+	// What rclone sends, byte for byte (v1.76.1, vendor "other").
+	const propfind = "<?xml version=\"1.0\"?>\n<d:propfind xmlns:d=\"DAV:\">\n <d:prop>\n  <d:displayname/>\n  <d:getlastmodified/>\n  <d:getcontentlength/>\n  <d:resourcetype/>\n </d:prop>\n</d:propfind>\n"
+	resp, got := h.do(t, "PROPFIND", "/drive/", body(propfind), auth(user, pass), hdr("Depth", "1"), contentLength(len(propfind)))
+	want(t, resp, http.StatusMultiStatus, "a propfind body with no Content-Type")
+	if !strings.Contains(got, "multistatus") {
+		t.Errorf("answer = %q", got)
+	}
+	resp, _ = h.do(t, "PROPFIND", "/drive/", body(propfind), auth(user, pass), hdr("Depth", "1"), hdr("Content-Type", "text/xml"), contentLength(len(propfind)))
+	want(t, resp, http.StatusMultiStatus, "the same body labelled text/xml")
+	resp, _ = h.do(t, "PROPFIND", "/drive/", body(propfind), auth(user, pass), hdr("Depth", "1"), hdr("Content-Type", "application/x-www-form-urlencoded"), contentLength(len(propfind)))
+	want(t, resp, http.StatusBadRequest, "the same body labelled as a form")
+	resp, _ = h.do(t, "PROPFIND", "/drive/", nil, auth(user, pass), hdr("Depth", "1"))
+	want(t, resp, http.StatusMultiStatus, "no body at all")
+}
+
+// A credential scoped drive:<collection>:read lists and fetches and does
+// nothing else: every other method is a 403 (the password is right, so not
+// a 401, which would make a client ask for it again). A `login` credential
+// is unchanged, and a `read` scope for another collection opens nothing.
+func TestReadOnlyCredential(t *testing.T) {
+	var conf config.Config
+	insecure(&conf)
+	h := newHarness(t, conf)
+	p, _ := authn.ParsePrincipal("acct:paris@pony.example.com")
+	other, _, err := h.store.EnsureCollection(context.Background(), "acme", "milan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const user = "paris@pony.example.com"
+	authntest.Grant(t, h.ids, "acme", p, user, "bcdk-read-only", "drive:"+h.coll.ID+":read")
+	authntest.Grant(t, h.ids, "acme", p, user, "bcdn-read-elsewhere", "drive:"+other.ID+":read")
+	full, ro := auth(user, "bcdf-correct-horse"), auth(user, "bcdk-read-only")
+
+	resp, _ := h.do(t, "MKCOL", "/drive/Files", nil, full)
+	want(t, resp, http.StatusCreated, "a login credential makes a folder")
+	resp, _ = h.do(t, "PUT", "/drive/Files/logo.txt", body("a logo"), full, contentLength(6))
+	want(t, resp, http.StatusCreated, "a login credential writes")
+
+	resp, _ = h.do(t, "PROPFIND", "/drive/Files/", nil, ro, hdr("Depth", "1"))
+	want(t, resp, http.StatusMultiStatus, "a read credential lists")
+	resp, got := h.do(t, "GET", "/drive/Files/logo.txt", nil, ro)
+	want(t, resp, http.StatusOK, "a read credential fetches")
+	if got != "a logo" {
+		t.Errorf("fetched %q", got)
+	}
+	resp, _ = h.do(t, "HEAD", "/drive/Files/logo.txt", nil, ro)
+	want(t, resp, http.StatusOK, "a read credential asks about a file")
+
+	for _, c := range []struct {
+		method, path string
+		b            io.Reader
+		opts         []reqOpt
+	}{
+		{"PUT", "/drive/Files/new.txt", body("x"), []reqOpt{contentLength(1)}},
+		{"PUT", "/drive/Files/logo.txt", body("y"), []reqOpt{contentLength(1)}},
+		{"DELETE", "/drive/Files/logo.txt", nil, nil},
+		{"MKCOL", "/drive/Other", nil, nil},
+		{"MOVE", "/drive/Files/logo.txt", nil, []reqOpt{hdr("Destination", "/drive/Files/moved.txt")}},
+		{"COPY", "/drive/Files/logo.txt", nil, []reqOpt{hdr("Destination", "/drive/Files/copy.txt")}},
+		{"LOCK", "/drive/Files/logo.txt", nil, nil},
+		{"PROPPATCH", "/drive/Files/logo.txt", nil, nil},
+	} {
+		resp, _ := h.do(t, c.method, c.path, c.b, append([]reqOpt{ro}, c.opts...)...)
+		want(t, resp, http.StatusForbidden, "a read credential sends "+c.method)
+	}
+	// Nothing changed.
+	resp, got = h.do(t, "GET", "/drive/Files/logo.txt", nil, full)
+	want(t, resp, http.StatusOK, "the file after the refused writes")
+	if got != "a logo" {
+		t.Errorf("the file was changed by a read credential: %q", got)
+	}
+	resp, _ = h.do(t, "PROPFIND", "/drive/Files/", nil, auth(user, "bcdn-read-elsewhere"), hdr("Depth", "0"))
+	want(t, resp, http.StatusUnauthorized, "a read credential for another collection")
+	// The login credential still does everything.
+	resp, _ = h.do(t, "DELETE", "/drive/Files/logo.txt", nil, full)
+	want(t, resp, http.StatusNoContent, "a login credential deletes")
+}
+
 // A collection's links (chassis/drive/links.go) are followed by the head:
 // one login sees the linked collections as folders of its own tree, and
 // every request below a link is the linked collection's — its bytes, its

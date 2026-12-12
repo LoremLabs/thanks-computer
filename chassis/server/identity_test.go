@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/tidwall/gjson"
@@ -307,5 +308,35 @@ func TestIdentityOpsTrustOnlyThePinnedScope(t *testing.T) {
 	out = callIdentity(t, credentialCreate, d, "acme", "web", `{"principal":"pony:paris","scopes":["imap:*:*"],"into":"@principal"}`)
 	if gjson.Get(out, "_txc").Exists() || gjson.Get(out, "_credential.password").String() == "" {
 		t.Errorf("reserved into = %s", out)
+	}
+}
+
+// A credential may be given a lifetime: `ttl`, in seconds. The answer and
+// the list say when it ends; one issued without says nothing.
+func TestCredentialTTL(t *testing.T) {
+	d := newIdentityDeps(t, "acme")
+	out := callIdentity(t, credentialCreate, d, "acme", "web", `{"principal":"pony:paris","scopes":"drive:dc_abc:login"}`)
+	// `ttl`: a lifetime in seconds. The answer says when it ends, and one
+	// with none says nothing.
+	if gjson.Get(out, "_credential.expires_at").Exists() {
+		t.Errorf("a credential with no ttl has an expires_at: %s", out)
+	}
+	out = callIdentity(t, credentialCreate, d, "acme", "web", `{"principal":"pony:paris","scopes":"drive:dc_abc:read","ttl":43200}`)
+	exp, err := time.Parse(time.RFC3339, gjson.Get(out, "_credential.expires_at").String())
+	if err != nil || time.Until(exp) < 11*time.Hour || time.Until(exp) > 12*time.Hour+time.Minute {
+		t.Errorf("a twelve-hour credential expires at %q: %s", gjson.Get(out, "_credential.expires_at").String(), out)
+	}
+	list := callIdentity(t, credentialList, d, "acme", "web", `{"principal":"pony:paris"}`)
+	if got := gjson.Get(list, `_credential.items.#(id=="`+gjson.Get(out, "_credential.id").String()+`").expires_at`).String(); got == "" {
+		t.Errorf("the list does not say when it expires: %s", list)
+	}
+
+	for what, meta := range map[string]string{
+		"a ttl under a minute": `{"principal":"pony:paris","scopes":["imap:*:*"],"ttl":30}`,
+		"a ttl past 30 days":   `{"principal":"pony:paris","scopes":["imap:*:*"],"ttl":2592001}`,
+		"a ttl of zero":        `{"principal":"pony:paris","scopes":["imap:*:*"],"ttl":0}`,
+		"a ttl that is words":  `{"principal":"pony:paris","scopes":["imap:*:*"],"ttl":"12h"}`,
+	} {
+		wantIdentityCode(t, what, callIdentity(t, credentialCreate, d, "acme", "web", meta), "_credential", "txco_credential_invalid_arg")
 	}
 }
