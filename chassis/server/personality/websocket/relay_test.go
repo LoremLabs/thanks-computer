@@ -395,6 +395,23 @@ func TestStopUnregistersAndShutsRelayDown(t *testing.T) {
 	}
 }
 
+// A node with the relay and no websocket personality (it serves no
+// sessions, and is still reachable for those other nodes hold) shuts the
+// relay down as it stops: what the relay holds open is not left to the
+// process's exit.
+func TestStopShutsRelayDownWithoutThePersonality(t *testing.T) {
+	f, d := newFabric(), newMemDirectory()
+	b := newNode(t, "nodeB", f, d, Accept{})
+	b.ctrl.enabled = false
+	b.ctrl.Stop()
+	b.relay.mu.Lock()
+	down := b.relay.shutdown
+	b.relay.mu.Unlock()
+	if !down {
+		t.Fatal("relay not shut down")
+	}
+}
+
 func TestLocalHandlerNeverGoesRemote(t *testing.T) {
 	f, d := newFabric(), newMemDirectory()
 	a := newNode(t, "nodeA", f, d, Accept{})

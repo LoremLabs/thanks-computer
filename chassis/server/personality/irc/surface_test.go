@@ -325,3 +325,103 @@ func TestSurfaceGoneAcrossNodes(t *testing.T) {
 		})
 	}
 }
+
+// TestSurfaceShared — a room's members are told as someone begins sharing
+// a screen there and as it stops, and nobody else is. SURFACE LIST says
+// who is sharing now, to a member.
+func TestSurfaceShared(t *testing.T) {
+	h := newHarness(t, func(s *settings) { s.surfaceRecheck = time.Hour })
+	alice, bob, carol, room := club(h, h.srv)
+	hub := withSurface(h, h.srv)
+	gen := roomOf(h, h.srv, room).Gen
+	share := func(account string) *surface.Pub {
+		t.Helper()
+		p, err := hub.Share(context.Background(), surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: account, Verb: surface.VerbShare})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	alice.send("SURFACE LIST " + room)
+	alice.expect("SURFACE END "+room, "SHARING")
+
+	pub := share("bob")
+	alice.expect("SURFACE SHARING " + room + " bob")
+	bob.expect("SURFACE SHARING " + room + " bob")
+	carol.quiet()
+
+	alice.send("SURFACE LIST " + room)
+	alice.expect("SURFACE SHARING " + room + " bob")
+	alice.expect("SURFACE END " + room)
+	carol.send("SURFACE LIST " + room)
+	carol.expect("FAIL SURFACE NOT_MEMBER LIST", "SHARING")
+	carol.send("SURFACE LIST #nowhere")
+	carol.expect("FAIL SURFACE NO_SUCH_ROOM LIST")
+
+	_ = pub.Close()
+	alice.expect("SURFACE STOPPED " + room + " bob")
+	bob.expect("SURFACE STOPPED " + room + " bob")
+	carol.quiet()
+	alice.send("SURFACE LIST " + room)
+	alice.expect("SURFACE END "+room, "SHARING")
+
+	// Ended for its publisher, removed from the room: the room is told
+	// that too.
+	pub = share("bob")
+	alice.expect("SURFACE SHARING " + room + " bob")
+	pub.End(surface.ReasonKicked)
+	alice.expect("SURFACE STOPPED " + room + " bob")
+}
+
+// TestSurfaceSharedAcrossNodes — the members of a room on another node
+// than the share's are told too, by the relay; and with that frame lost,
+// SURFACE LIST still says who is sharing.
+func TestSurfaceSharedAcrossNodes(t *testing.T) {
+	h := newHarness(t, func(s *settings) {
+		clusterSettings(s)
+		s.surfaceRecheck = time.Hour
+	})
+	h.env.KVShared, h.env.NotebookShared = true, true
+	h.hub = newHub()
+	a, b := h.addNode("node-a"), h.addNode("node-b")
+	alice, _, carol, room := club(h, a)
+	far := h.dialTo(b, "bob-far")
+	far.signIn("bob", h.token("b", "pause"))
+	far.join(room)
+	outsider := h.dialTo(b, "carol-far")
+	outsider.signIn("carol", h.token("c", "pause"))
+	hub := withSurface(h, a)
+	withSurface(h, b)
+	gen := roomOf(h, a, room).Gen
+	grant := surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "alice", Verb: surface.VerbShare}
+
+	pub, err := hub.Share(context.Background(), grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice.expect("SURFACE SHARING " + room + " alice")
+	far.expect("SURFACE SHARING " + room + " alice")
+	_ = pub.Close()
+	far.expect("SURFACE STOPPED " + room + " alice")
+	carol.quiet()
+	outsider.quiet()
+
+	// The frame lost: nothing is said on the other node, and the list
+	// there still has it.
+	h.hub.setRule(func(from, to string, fr frame) hubVerdict {
+		if fr.Kind == frameSurface {
+			return drop
+		}
+		return pass
+	})
+	if pub, err = hub.Share(context.Background(), grant); err != nil {
+		t.Fatal(err)
+	}
+	alice.expect("SURFACE SHARING " + room + " alice")
+	far.quiet()
+	far.send("SURFACE LIST " + room)
+	far.expect("SURFACE SHARING " + room + " alice")
+	far.expect("SURFACE END " + room)
+	_ = pub.Close()
+}

@@ -215,6 +215,15 @@ func (c *Controller) Start() {
 // connections, so this is the only drain a websocket session gets.
 func (c *Controller) Stop() {
 	if !c.Enabled() {
+		// The relay is opened wherever the store is shared, with or
+		// without the personality (server.go), so it is closed there too.
+		if c.relay != nil {
+			sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := c.relay.Shutdown(sctx); err != nil {
+				c.pu.Logger.Warn("websocket relay shutdown", zap.String("err", err.Error()))
+			}
+		}
 		return
 	}
 	c.stopping.Store(true)

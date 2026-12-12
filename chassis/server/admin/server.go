@@ -817,13 +817,23 @@ func (c *Controller) Start() {
 }
 
 func (c *Controller) Stop() {
-	if !strings.Contains(c.pu.Conf.Personalities, "admin") {
-		return
-	}
+	// The room relay is opened on every node, whatever it runs
+	// (EnableRoomRelay), so it is closed on every node: a relay left open
+	// keeps its broker connection until the process is gone.
 	if c.roomRelay != nil {
 		if err := c.roomRelay.Close(); err != nil {
 			c.pu.Logger.Warn("room relay close", zap.String("err", err.Error()))
 		}
+	}
+	if !strings.Contains(c.pu.Conf.Personalities, "admin") {
+		return
+	}
+	if c.traceArmable != nil {
+		actx, acancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := c.traceArmable.Close(actx); err != nil {
+			c.pu.Logger.Warn("trace stream close", zap.String("err", err.Error()))
+		}
+		acancel()
 	}
 	if c.server == nil {
 		return

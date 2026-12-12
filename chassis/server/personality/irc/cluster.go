@@ -386,6 +386,10 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 		if fr.Acct != "" && fr.Target != "" && fr.By != "" {
 			n.invited(fr.By, fr.Acct, fr.Target)
 		}
+	case frameSurface:
+		if fr.Acct != "" && fr.Chan != "" {
+			n.surfaceShared(fr.Chan, fr.Gen, fr.Acct, !fr.Gone)
+		}
 	case frameConn:
 		if fr.Conn != nil {
 			n.relayedConn(fr)

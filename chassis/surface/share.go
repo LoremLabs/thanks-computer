@@ -29,19 +29,20 @@ type share struct {
 	mirror bool // published on the node from, not here
 	from   string
 
-	mu       sync.Mutex
-	subs     map[*Sub]struct{}
-	ended    bool
-	reason   string
-	told     bool      // the publisher has been sent a list of watchers
-	watchers bool      // the list changed since
-	wantKey  bool      // a watcher needs a keyframe
-	keyAt    time.Time // when a keyframe was last asked for
-	keyLater bool      // one is due when KeyEvery has passed
-	tokens   float64   // bytes the publisher may send now
-	tokensAt time.Time
-	peers    map[string]*peer // the other nodes with watchers of their own
-	inSeq    uint64           // a mirror: the number of the last frame it was sent
+	mu        sync.Mutex
+	subs      map[*Sub]struct{}
+	ended     bool
+	reason    string
+	announced bool      // the room was told it began (announce)
+	told      bool      // the publisher has been sent a list of watchers
+	watchers  bool      // the list changed since
+	wantKey   bool      // a watcher needs a keyframe
+	keyAt     time.Time // when a keyframe was last asked for
+	keyLater  bool      // one is due when KeyEvery has passed
+	tokens    float64   // bytes the publisher may send now
+	tokensAt  time.Time
+	peers     map[string]*peer // the other nodes with watchers of their own
+	inSeq     uint64           // a mirror: the number of the last frame it was sent
 
 	notify chan struct{} // something for the publisher to read
 	done   chan struct{} // closed when the share ends
@@ -235,11 +236,25 @@ func (s *share) end(reason string) {
 		s.hub.send(node, Message{Kind: MsgEnd, Tenant: s.tenant, Share: s.id})
 	}
 	if reason == ReasonReplaced {
-		return // the entry is the new share's
+		return // the entry is the new share's, and the room's news is that one
 	}
+	s.announce(false)
 	// Off the caller's goroutine: this runs as a session closes, which must
 	// not wait on the store.
 	go s.clear(doc)
+}
+
+// announce tells whoever grants shares (the chat, which tells the room)
+// that this one began, or that it stopped: only if it was said to have
+// begun.
+func (s *share) announce(on bool) {
+	s.mu.Lock()
+	was := s.announced
+	s.announced = on
+	s.mu.Unlock()
+	if g := s.hub.Grants(); g != nil && was != on {
+		g.Shared(Grant{Tenant: s.tenant, Room: s.room, Gen: s.gen, Account: s.account, Verb: VerbShare}, on)
+	}
 }
 
 // clear marks the share's directory entry ended, if it is still doc, the

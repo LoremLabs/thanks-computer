@@ -103,7 +103,10 @@ const (
 	frameDM     = "dm"
 	frameMark   = "mark"
 	frameInvite = "invite" // an invitation to a private room, for the invitee's connections
-	frameConn   = "conn"
+	// frameSurface says Acct began sharing a screen with the room Chan,
+	// generation Gen, or (Gone) stopped: for the room's members here.
+	frameSurface = "surface"
+	frameConn    = "conn"
 	// frameSync asks the other nodes to read the sender's snapshot again:
 	// it is back after its lease ran out, and they may have dropped it.
 	frameSync = "sync"

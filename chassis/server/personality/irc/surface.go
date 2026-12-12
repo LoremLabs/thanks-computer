@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,12 +24,20 @@ import (
 //
 //	SURFACE SHARE #room          publish your screen to the room
 //	SURFACE WATCH #room nick     watch the one nick publishes there
+//	SURFACE LIST #room           who is publishing there now
 //
 // and, when the room's record and the rules both allow it, answered with
 // a ticket, good once and for a minute, that the client presents when it
 // opens the WebSocket:
 //
 //	SURFACE TICKET #room share|watch nick token seconds
+//
+// A room's members are told as a share begins and ends, and LIST says who
+// is sharing now, for someone who has just joined or come back:
+//
+//	SURFACE SHARING #room nick
+//	SURFACE STOPPED #room nick
+//	SURFACE END #room            LIST's last line
 //
 // The ticket is kept only as its hash, and names the room's generation,
 // so one for a room that was deleted is no good for a room made again
@@ -57,6 +66,9 @@ func surfaceTicketKey(hash string) string { return "surface." + hash }
 
 func (c *client) surfaceCmd(m ircmsg.Message) error {
 	verb := strings.ToUpper(param(m, 0))
+	if verb == "LIST" {
+		return c.surfaceList(param(m, 1))
+	}
 	if verb != "SHARE" && verb != "WATCH" {
 		if verb == "" {
 			c.fail("SURFACE", "NEED_MORE_PARAMS", "Missing parameters")
@@ -135,6 +147,84 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 	c.send(nil, c.host, "SURFACE", "TICKET", doc.Name, grant.Verb, of, token,
 		strconv.Itoa(int(surfaceTicketTTL/time.Second)))
 	return nil
+}
+
+// surfaceList is SURFACE LIST <room>: to a member, who of the room's
+// members is sharing a screen there now.
+func (c *client) surfaceList(name string) error {
+	hub := c.srv.surf
+	if hub == nil {
+		c.fail("SURFACE", "UNAVAILABLE", "LIST", "Screens can't be shared on this server")
+		return nil
+	}
+	doc, ok := c.roomFor("SURFACE", "LIST", name)
+	if !ok {
+		return nil
+	}
+	f := fold(doc.Name)
+	accounts := make([]string, 0, len(doc.Members))
+	for a := range doc.Members {
+		accounts = append(accounts, a)
+	}
+	sort.Strings(accounts)
+	for _, a := range accounts {
+		on, err := hub.Sharing(c.ctx, c.net.tenant, f, doc.Gen, a)
+		if err != nil {
+			c.log.Warn("irc: reading a share", zap.String("err", err.Error()))
+			c.fail("SURFACE", "TEMPORARILY_UNAVAILABLE", "LIST", doc.Name, "Try again")
+			return nil
+		}
+		if on {
+			c.send(nil, c.host, "SURFACE", "SHARING", doc.Name, a)
+		}
+	}
+	c.send(nil, c.host, "SURFACE", "END", doc.Name)
+	return nil
+}
+
+// Shared tells the room that an account's screen is shared with it, or
+// no longer: its members here, and through the relay those on the other
+// nodes. A frame the relay loses is made up for by SURFACE LIST, which a
+// client asks as it joins.
+func (g surfaceGrants) Shared(grant surface.Grant, on bool) {
+	s := g.s
+	if n := s.existing(grant.Tenant); n != nil {
+		n.surfaceShared(grant.Room, grant.Gen, grant.Account, on)
+	}
+	if cl := s.cl; cl != nil {
+		b, _ := json.Marshal(frame{Kind: frameSurface, Inst: cl.inst, Chan: grant.Room, Gen: grant.Gen, Acct: grant.Account, Gone: !on})
+		cl.relay.Publish(grant.Tenant, b)
+	}
+}
+
+// surfaceShared tells the members here of the room folded, if it is that
+// generation of it, that account began sharing a screen there, or
+// stopped.
+func (n *network) surfaceShared(folded string, gen int64, account string, on bool) {
+	n.mu.Lock()
+	ch := n.channels[folded]
+	n.mu.Unlock()
+	if ch == nil || !ch.room {
+		return
+	}
+	ch.mu.Lock()
+	if ch.gen != gen {
+		ch.mu.Unlock()
+		return
+	}
+	members := make([]*client, 0, len(ch.members))
+	for c := range ch.members {
+		members = append(members, c)
+	}
+	name := ch.name
+	ch.mu.Unlock()
+	what := "STOPPED"
+	if on {
+		what = "SHARING"
+	}
+	for _, c := range members {
+		c.send(nil, c.host, "SURFACE", what, name, account)
+	}
 }
 
 // errTicket is a ticket that grants nothing: unknown, spent, expired, or

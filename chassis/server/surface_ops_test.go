@@ -87,6 +87,8 @@ func (f *fakeGrants) Redeem(_ context.Context, tenant, token string) (surface.Gr
 	return g, nil
 }
 
+func (f *fakeGrants) Shared(surface.Grant, bool) {}
+
 func (f *fakeGrants) Watch(_ context.Context, g surface.Grant, gone func(string)) (func(), error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -523,6 +525,31 @@ func TestSurfaceEndToEnd(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		if n := len(r.d.reg.List("")); n != 0 {
 			t.Errorf("%d attachments left bound", n)
+		}
+	}
+}
+
+// TestSurfaceRelayWanted: the relay between nodes is opened only where a
+// share's ends can be, a node with the websocket personality, since it
+// costs a broker connection; there, a node-local store is a
+// misconfiguration, and elsewhere it is nothing.
+func TestSurfaceRelayWanted(t *testing.T) {
+	for _, tc := range []struct {
+		relay, personalities string
+		shared               bool
+		open, err            bool
+	}{
+		{"", "web,websocket", true, false, false},
+		{"nats", "web,websocket,irc", true, true, false},
+		{"nats", "web, websocket", true, true, false},
+		{"nats", "admin", true, false, false},
+		{"nats", "dns", false, false, false},
+		{"nats", "web,websockets", true, false, false},
+		{"nats", "web,websocket", false, false, true},
+	} {
+		open, err := surfaceRelayWanted(tc.relay, tc.personalities, tc.shared)
+		if open != tc.open || (err != nil) != tc.err {
+			t.Errorf("relay %q, personalities %q, shared store %v: open %v, err %v", tc.relay, tc.personalities, tc.shared, open, err)
 		}
 	}
 }

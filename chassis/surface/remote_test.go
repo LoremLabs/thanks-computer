@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -272,4 +273,71 @@ func TestNoRelayNoMirror(t *testing.T) {
 	if err := b.OpenRelay("no-such-backend"); err == nil {
 		t.Error("a relay backend that isn't registered opened")
 	}
+}
+
+// saidGrants records what the hub tells whoever grants shares.
+type saidGrants struct {
+	mu   sync.Mutex
+	said []string
+}
+
+func (g *saidGrants) Redeem(context.Context, string, string) (Grant, error) {
+	return Grant{}, ErrNoGrant
+}
+
+func (g *saidGrants) Watch(context.Context, Grant, func(string)) (func(), error) {
+	return func() {}, nil
+}
+
+func (g *saidGrants) Shared(gr Grant, on bool) {
+	g.mu.Lock()
+	g.said = append(g.said, fmt.Sprintf("%s %s %s %d %v", gr.Tenant, gr.Room, gr.Account, gr.Gen, on))
+	g.mu.Unlock()
+}
+
+func (g *saidGrants) take() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	said := g.said
+	g.said = nil
+	return said
+}
+
+// TestSharedIsAnnounced: the hub says when a share begins and when it
+// stops, however it stops, on the node that publishes it and no other.
+// A share the same account replaces has not stopped: the new one is said
+// to have begun, and only its end is the end.
+func TestSharedIsAnnounced(t *testing.T) {
+	_, a, b := twoNodes(t, Limits{KeyEvery: time.Millisecond, Refresh: time.Hour})
+	ga, gb := &saidGrants{}, &saidGrants{}
+	a.SetGrants(ga)
+	b.SetGrants(gb)
+	want := func(what string, g *saidGrants, said ...string) {
+		t.Helper()
+		if got := g.take(); strings.Join(got, "|") != strings.Join(said, "|") {
+			t.Fatalf("%s: said %q, want %q", what, got, said)
+		}
+	}
+
+	pub := mustShare(t, a, shareGrant("matt"))
+	want("a share begins", ga, "t1 #devs matt 1 true")
+	// Watched from the other node: that node has a copy of the share, to
+	// hand on its frames, which is nothing to say there.
+	pat := mustWatch(t, b, watchGrant("pat", "matt"))
+	_ = pat.Close()
+	want("a share watched from another node", gb)
+
+	again := mustShare(t, a, shareGrant("matt"))
+	if pub.ExitReason() != ReasonReplaced {
+		t.Fatalf("the first share: %q", pub.ExitReason())
+	}
+	want("the account shares again", ga, "t1 #devs matt 1 true")
+	_ = again.Close()
+	_ = again.Close()
+	want("the publisher stops", ga, "t1 #devs matt 1 false")
+
+	kicked := mustShare(t, a, shareGrant("alex"))
+	kicked.End(ReasonKicked)
+	want("a share that is ended for its publisher", ga, "t1 #devs alex 1 true", "t1 #devs alex 1 false")
+	want("the other node, throughout", gb)
 }

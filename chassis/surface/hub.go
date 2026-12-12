@@ -274,6 +274,7 @@ func (h *Hub) Share(ctx context.Context, g Grant) (*Pub, error) {
 		s.end(ReasonEnded)
 		return nil, err
 	}
+	s.announce(true)
 	return &Pub{s: s}, nil
 }
 

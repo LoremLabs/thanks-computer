@@ -454,6 +454,22 @@ the room is deleted, that end of the share is closed, on whichever node
 holds it — told by the room's log, and by a re-read of the room's record
 every 15 seconds in case the relay lost that.
 
+A room's members are told as a share begins and as it ends, however it
+ends, so that a client can say who there is to watch; and anyone in the
+room can ask who is sharing now, as a client does on joining:
+
+```
+SURFACE SHARING <room> <nick>      to the room's members, as a share begins
+SURFACE STOPPED <room> <nick>      … and as it ends
+SURFACE LIST <room>            → SURFACE SHARING <room> <nick>, for each; then SURFACE END <room>
+```
+
+Between nodes the news rides the IRC relay, which may lose it: `LIST`
+reads the directory of shares itself, and is what makes up for that. A
+share that the same account replaces from another connection has not
+stopped. `LIST` asks nothing of the stack: it says only who is sharing in
+a room the account is already in.
+
 ## Several nodes
 
 With `--irc-relay`, every node running the `irc` handler serves the same

@@ -1286,6 +1286,21 @@ func personalityOn(personalities, name string) bool {
 	return false
 }
 
+// surfaceRelayWanted says whether this node opens the relay of shared
+// screens named by --surface-relay: only with the websocket personality,
+// whose sessions are a share's ends, and then only over a shared KV
+// store, where the directory of shares is; without one the flag is a
+// misconfiguration.
+func surfaceRelayWanted(relay, personalities string, kvShared bool) (bool, error) {
+	switch {
+	case relay == "", !personalityOn(personalities, "websocket"):
+		return false, nil
+	case !kvShared:
+		return false, fmt.Errorf("--surface-relay=%s needs a shared --kvstore (redis); the directory of shares cannot live in a node-local store", relay)
+	}
+	return true, nil
+}
+
 // Deps is everything app.go opens before the personalities start: the
 // tenant KV, the runtime and auth databases, the dbcache mirror, the
 // secrets resolver and one handle per store. A nil store means "this
@@ -2842,16 +2857,22 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// --websocket-relay, a node-local store makes the flag a
 	// misconfiguration, and the boot fails rather than serve a node that
 	// can't find a share another node publishes.
-	if conf.SurfaceRelay != "" {
-		if !kvShared {
-			cancel()
-			return ctx, nil, fmt.Errorf("--surface-relay=%s needs a shared --kvstore (redis); the directory of shares cannot live in a node-local store", conf.SurfaceRelay)
-		}
+	//
+	// Only a node with the websocket personality opens it: a share's ends
+	// are WebSocket sessions, so no other node can publish or watch one,
+	// and the relay is a broker connection a fleet has only so many of.
+	switch open, serr := surfaceRelayWanted(conf.SurfaceRelay, conf.Personalities, kvShared); {
+	case serr != nil:
+		cancel()
+		return ctx, nil, serr
+	case open:
 		if rerr := pu.Surface.OpenRelay(conf.SurfaceRelay); rerr != nil {
 			cancel()
 			return ctx, nil, fmt.Errorf("surface relay %q: %w", conf.SurfaceRelay, rerr)
 		}
 		logger.Info("surface relay enabled", zap.String("relay", conf.SurfaceRelay))
+	case conf.SurfaceRelay != "":
+		logger.Info("surface relay not opened: this node has no websocket personality", zap.String("relay", conf.SurfaceRelay))
 	}
 	surfaceD := surfaceDeps{hub: pu.Surface, reg: pu.Attachments, usage: pu.Usage, node: resolveUsageNodeID(conf.Fqdn), log: logger}
 	for name, fn := range map[string]func(context.Context, surfaceDeps, []byte) (event.Payload, error){
@@ -3581,6 +3602,24 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		}
 		wg.Wait()
 		pu.Surface.Close() // after the sessions that held its ends
+		// What the control feed and the cron queue hold open (a broker
+		// connection each, in a fleet) is closed here, their controllers
+		// having stopped: left to the process's exit, a connection is the
+		// broker's to notice gone.
+		for what, v := range map[string]any{"feed source": fsrc, "feed sink": fsink, "cron queue": cq} {
+			var err error
+			switch c := v.(type) {
+			case interface{ Close(context.Context) error }:
+				cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+				err = c.Close(cctx)
+				ccancel()
+			case interface{ Close() error }:
+				err = c.Close()
+			}
+			if err != nil {
+				logger.Warn(what+" close error", zap.Error(err))
+			}
+		}
 		close(bus)
 		// Wait for in-flight request goroutines spawned from the bus
 		// loop. Without this, their tracer.End calls race against

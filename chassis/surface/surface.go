@@ -47,6 +47,11 @@ type Grants interface {
 	// account stops being a member of g's room: at once if it already
 	// has. stop ends the watch; gone is not called after it returns.
 	Watch(ctx context.Context, g Grant, gone func(reason string)) (stop func(), err error)
+	// Shared is told that g's account began publishing to g's room on
+	// this node (on), or stopped, however that came about: so that the
+	// room can be told. A share replaced by another of the same account
+	// has not stopped. It must not block.
+	Shared(g Grant, on bool)
 }
 
 // Why a share or a watcher's part in one ended, as the client is told in
