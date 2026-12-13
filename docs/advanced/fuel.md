@@ -45,7 +45,7 @@ the chassis-wide cap.
 | A jump written by a rule with no `EXEC` (`EMIT @goto`, or `SET @goto` after `SELECT`) | 25 (the jump is its dispatch, so it costs what `EXEC "goto://…"` does) |
 | `LOOP` pass                  | 25 (the EXEC cost, once per pass) |
 | `call://` | 25 for the dispatch; then the callee's scopes and ops at these rates, on the same ledger ([calls](./calls.md)) |
-| Nano-op compute, per ms      | 10          |
+| Nano-op compute, per ms      | 10, or `--fuel-compute-per-ms` |
 | `workspace://` wall clock, per started 100 ms | 1 (10 a second) |
 | Secret materialization       | 100         |
 | Repeated stage transition    | 50          |
@@ -85,6 +85,14 @@ A tenant can also give part of its work a fuel budget of its own — so much
 per hour, day or month for one customer, agent or feature — with
 [allowances](./allowances.md). A request that enters one has its ceiling
 lowered to what the allowance has left.
+
+## Weighing compute
+
+Compute is the one cost with a setting of its own. At the built-in 10 a millisecond, one unit of fuel is 100 µs of chassis work, and a compute that runs to a 2-second wall costs 20,000: a fifth of the default ceiling for one step. The same two seconds on a workspace cost 20, and a model call costs 25 whatever its size.
+
+That ratio was set when a compute had 250 ms. A tenant whose stacks are mostly compute, an agent loop for one, then spends most of its fuel on its own plumbing. Measured on such a run: 135 compute steps taking 8 seconds were 56% of its fuel, 55 seconds on its workspace under 1%.
+
+`--fuel-compute-per-ms` lets an operator weigh it. It changes what a request costs and so what a fuel ceiling allows: lower the rate and the same `--max-fuel-per-request` admits more compute. Where fuel is billed, it changes the bill.
 
 ## Repeat transitions: backpressure before the kill
 
@@ -177,6 +185,7 @@ intentional polling pass unflagged — those are the runtime guards' job.
 | Flag                     | Default  | Meaning                                  |
 | ------------------------ | -------- | ---------------------------------------- |
 | `--max-fuel-per-request` | `100000` | Fuel cap; `0` = unlimited                |
+| `--fuel-compute-per-ms`  | `10`     | Fuel for each millisecond a compute runs; at least 1 |
 | `--op-scope-ttl-max`     | `500`    | Starting hop budget; `0` = disabled      |
 | `--op-repeat-penalty-ms` | `20`     | Sleep per repeated transition; `0` = off |
 | `--op-loop-max`          | `1000`   | Ceiling on `LOOP … MAX`; `0` = none      |

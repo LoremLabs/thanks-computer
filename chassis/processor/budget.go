@@ -219,6 +219,23 @@ func (e *FuelExhaustedError) AsJSON() string {
 	return string(b)
 }
 
+// computeFuel is the fuel a compute's wall clock costs: --fuel-compute-per-ms
+// a millisecond, on top of its dispatch. The rate was a constant until
+// 2026-12-13. Measured on a tenant whose stacks are mostly compute (an agent
+// loop: 135 compute steps, 8 s, in a 98 s run), it was 56% of the run's
+// fuel, where 55 s on the workspace was under 1% and the model calls, at 25
+// each, were nothing: what a tenant is billed followed its plumbing, not
+// its work. A setting lets an operator weigh it without a release. A rate
+// of 0 or less is the built-in one: a Config with no defaults applied (a
+// test's literal) charges what the chassis always did.
+func computeFuel(conf config.Config, wallMS int64) int64 {
+	rate := int64(conf.FuelComputePerMs)
+	if rate <= 0 {
+		rate = fuelCostComputePerMs
+	}
+	return wallMS * rate
+}
+
 // TTLExhaustedError is the structured terminal error for hop-budget exhaustion.
 // Distinct code from fuel exhaustion so operators can see "this is a loop" vs
 // "this is expensive work" at a glance.

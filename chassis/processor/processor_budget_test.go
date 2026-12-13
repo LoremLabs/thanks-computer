@@ -8,6 +8,7 @@ import (
 
 	"github.com/tidwall/gjson"
 
+	"github.com/loremlabs/thanks-computer/chassis/config"
 	"github.com/loremlabs/thanks-computer/chassis/event"
 )
 
@@ -357,6 +358,20 @@ func TestComputeWallClockFuelCharge(t *testing.T) {
 	want := wallMS * fuelCostComputePerMs // 100 × 10 = 1000
 	if fuel != want {
 		t.Errorf("100ms × fuelCostComputePerMs = %d, want %d", fuel, want)
+	}
+}
+
+// TestComputeFuelRateIsASetting: --fuel-compute-per-ms weighs a compute's
+// wall clock. Unset (a Config literal, as most tests make) and 0 or less are
+// the built-in 10; a set rate is what is charged.
+func TestComputeFuelRateIsASetting(t *testing.T) {
+	for _, c := range []struct {
+		rate int
+		want int64
+	}{{0, 1000}, {-3, 1000}, {10, 1000}, {1, 100}, {4, 400}} {
+		if got := computeFuel(config.Config{FuelComputePerMs: c.rate}, 100); got != c.want {
+			t.Errorf("rate %d: 100 ms costs %d, want %d", c.rate, got, c.want)
+		}
 	}
 }
 

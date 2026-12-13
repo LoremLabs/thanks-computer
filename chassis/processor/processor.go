@@ -3668,7 +3668,7 @@ func (pu *Unit) ExecCompute(ctx context.Context, op operation.Operation) (event.
 	// same pattern as the other in-Run charges; next Run-entry catches
 	// overshoot.
 	if cm.WallMS > 0 {
-		_ = addFuel(ctx, cm.WallMS*fuelCostComputePerMs, opID)
+		_ = addFuel(ctx, computeFuel(pu.Conf, cm.WallMS), opID)
 	}
 	if err != nil {
 		return event.Payload{Raw: `{}`, Type: event.JSON}, err
