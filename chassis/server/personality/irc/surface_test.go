@@ -103,9 +103,25 @@ func TestSurfaceTickets(t *testing.T) {
 
 	// Sharing: asked of the stack, then a ticket, good once.
 	token := alice.ticket("SHARE "+room, room+" share alice")
-	if ev := h.eventsWith("SURFACE"); len(ev) != 2 || ev[1]["verb"] != "share" || ev[1]["channel"] != room ||
-		ev[1]["private"] != true || ev[1]["owner"] != true || ev[1]["account"] != "alice" {
+	// The three asks to watch when nobody was sharing reached the stack
+	// too, each saying so: it is asked before that is the answer, so that
+	// a room that allows none of it says that first.
+	ev := h.eventsWith("SURFACE")
+	if n := len(ev); n != 5 || ev[n-1]["verb"] != "share" || ev[n-1]["channel"] != room ||
+		ev[n-1]["private"] != true || ev[n-1]["owner"] != true || ev[n-1]["account"] != "alice" {
 		t.Fatalf("the SURFACE runs were %v", ev)
+	}
+	watches := 0
+	for _, e := range ev {
+		if e["verb"] == "watch" && e["sharing"] == false {
+			watches++
+		}
+		if _, has := e["sharing"]; has != (e["verb"] == "watch") {
+			t.Errorf("a %v run with sharing %v", e["verb"], e["sharing"])
+		}
+	}
+	if watches != 3 {
+		t.Fatalf("%d runs for asks to watch with nobody sharing: %v", watches, ev)
 	}
 	g, err := grants.Redeem(ctx, "t1", token)
 	want := surface.Grant{Tenant: "t1", Room: room, Gen: roomOf(h, h.srv, room).Gen, Account: "alice", Verb: surface.VerbShare}
@@ -424,4 +440,124 @@ func TestSurfaceSharedAcrossNodes(t *testing.T) {
 	far.expect("SURFACE SHARING " + room + " alice")
 	far.expect("SURFACE END " + room)
 	_ = pub.Close()
+}
+
+func wantRenew(t *testing.T, what string, ch <-chan string) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if got != surface.ReasonRenew {
+			t.Fatalf("%s: ended for %q, not to be asked for again", what, got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s: never told", what)
+	}
+}
+
+// TestSurfaceRoomChanged — a room made public while a screen is shared in
+// it is no longer the room the rules allowed the share in. Whether it may
+// go on is theirs to say, so every grant there ends as one to ask for
+// again, and the asking is refused. On another node that is told by the
+// frame that says the mode changed, and by the recheck when that frame is
+// lost.
+func TestSurfaceRoomChanged(t *testing.T) {
+	for _, how := range []string{"here", "frame", "recheck"} {
+		t.Run(how, func(t *testing.T) {
+			h := newHarness(t, func(s *settings) {
+				clusterSettings(s)
+				s.surfaceRecheck = time.Hour
+				if how == "recheck" {
+					s.surfaceRecheck = 100 * time.Millisecond
+				}
+			})
+			h.env.KVShared, h.env.NotebookShared = true, true
+			h.hub = newHub()
+			a, b := h.addNode("node-a"), h.addNode("node-b")
+			alice, bob, _, room := club(h, a)
+			withSurface(h, a)
+			at := a // where the grants are watched
+			if how != "here" {
+				at = b
+			}
+			gen := roomOf(h, a, room).Gen
+			share := surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "alice", Verb: surface.VerbShare}
+			watch := surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "bob", Verb: surface.VerbWatch, Of: "alice"}
+			sharer, _ := goneCh(t, at, share)
+			watcher, _ := goneCh(t, at, watch)
+			notGone(t, "before the room changed", sharer)
+			if how == "recheck" {
+				h.hub.setRule(func(from, to string, fr frame) hubVerdict {
+					if fr.Kind == frameMsg && fr.Type == typeMode {
+						return drop
+					}
+					return pass
+				})
+			}
+			alice.send("MODE " + room + " -i")
+			alice.expect("MODE " + room + " -i")
+			wantRenew(t, "the sharer", sharer)
+			wantRenew(t, "the watcher", watcher)
+
+			// Asking again is the rules' to answer, and they say no.
+			alice.send("SURFACE SHARE " + room)
+			alice.expect("FAIL SURFACE NOT_ALLOWED SHARE " + room)
+			// So is asking to watch, though nobody is sharing now: the
+			// watcher is told the room doesn't allow it, and stops asking.
+			bob.send("SURFACE WATCH " + room + " alice")
+			bob.expect("FAIL SURFACE NOT_ALLOWED WATCH " + room)
+			// A ban is a change of mode too, and not this one.
+			after, _ := goneCh(t, at, share)
+			alice.send("MODE " + room + " +b carol")
+			notGone(t, "after a ban of someone else", after)
+		})
+	}
+}
+
+// TestSurfaceAsksAreLimited — an account asks for tickets only so often,
+// whatever it asks: past that it is told to wait, and nothing is looked
+// up or written for it. Another account is not held up by it.
+func TestSurfaceAsksAreLimited(t *testing.T) {
+	h := newHarness(t, nil)
+	alice, bob, _, room := club(h, h.srv)
+	hub := surface.New(h.env.KV, "node", surface.Limits{Asks: 3}, nil)
+	t.Cleanup(hub.Close)
+	h.srv.surf = hub
+	hub.SetGrants(surfaceGrants{h.srv})
+	alice.ticket("SHARE "+room, room+" share alice")
+	alice.send("SURFACE LIST " + room)
+	alice.expect("SURFACE END " + room)
+	alice.ticket("SHARE "+room, room+" share alice")
+	for _, ask := range []string{"SHARE " + room, "LIST " + room, "WATCH " + room + " bob"} {
+		alice.send("SURFACE " + ask)
+		alice.expect("FAIL SURFACE TOO_MANY " + strings.Fields(ask)[0])
+	}
+	bob.send("SURFACE LIST " + room)
+	bob.expect("SURFACE END " + room)
+}
+
+// TestSurfaceAllowance — an account that has published as much as it may
+// in a day is told so when it asks to share, and can still watch.
+func TestSurfaceAllowance(t *testing.T) {
+	h := newHarness(t, nil)
+	alice, bob, _, room := club(h, h.srv)
+	hub := surface.New(h.env.KV, "node", surface.Limits{DayBytes: 4}, nil)
+	t.Cleanup(hub.Close)
+	h.srv.surf = hub
+	hub.SetGrants(surfaceGrants{h.srv})
+	gen := roomOf(h, h.srv, room).Gen
+	pub, err := hub.Share(context.Background(), surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "alice", Verb: surface.VerbShare})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pub.Write([]byte("\x01 more than four bytes")); err == nil {
+		t.Fatal("a frame past the allowance was taken")
+	}
+	alice.send("SURFACE SHARE " + room)
+	alice.expect("FAIL SURFACE ALLOWANCE SHARE " + room)
+	// bob shares, and alice, who can't, can watch.
+	if _, err := hub.Share(context.Background(), surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "bob", Verb: surface.VerbShare}); err != nil {
+		t.Fatal(err)
+	}
+	alice.ticket("WATCH "+room+" bob", room+" watch bob")
+	_ = bob
 }

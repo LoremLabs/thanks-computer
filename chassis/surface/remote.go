@@ -183,8 +183,11 @@ func (h *Hub) deliver(m Message) {
 	case MsgEnd:
 		if mirror != nil && mirror.from == m.From {
 			reason := ReasonEnded
-			if string(m.Data) == ReasonFull {
+			switch string(m.Data) {
+			case ReasonFull:
 				reason = ReasonFull
+			case ReasonLost: // to be asked for again
+				reason = ReasonLost
 			}
 			mirror.end(reason)
 		}

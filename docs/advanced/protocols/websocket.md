@@ -314,13 +314,31 @@ Either end closes with `{"type":"exit","code":0,"reason":…}` and `1000`:
 `ended` (the publisher stopped), `kicked` (no longer in the room),
 `replaced` (the account started another share to the room), `lost` (the
 publisher's node went away), `full`, `too fast`, `frame too large`,
-`bad frame`, `upgrade`.
+`bad frame`, `upgrade`, `allowance` (the account has published as much
+as it may today).
 
 **Nobody waits for a watcher.** Each has a queue of 20 frames or 1 MiB;
 past it the queue is dropped and the watcher told to resync. A publisher
 may send 256 KiB a second on average (1 MiB at once), a share has at most
 32 watchers, and an account at most 4 shares on a node. A publisher is
 told who is watching, so it can send nothing while nobody is.
+
+**What one account may do** is counted on each node, in memory:
+
+| Limit | Default | Flag |
+|---|---|---|
+| Tickets asked for (`SURFACE SHARE`, `WATCH`, `LIST`) | 60 in 5 minutes; then `FAIL SURFACE TOO_MANY` | `--surface-asks` |
+| Connections watching one share | 2; one more ends the oldest as `replaced` | `--surface-watch-conns` |
+| Bytes published in a day (UTC), over all its shares | 1 GiB; then the share ends as `allowance`, and `SURFACE SHARE` answers `FAIL SURFACE ALLOWANCE` | `--surface-day-bytes` |
+
+**A grant runs out.** It lasts `--surface-max-age` (8 hours), and then
+ends as something to ask for again: the share to its publisher as
+`ended`, a watcher's part as `lost`. A client answers either by asking
+for a ticket, so a grant can outlive what it was given for (a sign-in, a
+rule) by no more than that. A `Grants` ends a grant the same way, with
+`surface.ReasonRenew`, when the answer might now be different: the IRC
+personality does when a room is made public or private, and the tenant's
+rules then decide at the next ask.
 
 **Sealed shares.** A publisher whose first text frame is
 `{"type":"hello","v":2}` sends frames only it and its watchers can open,

@@ -2851,7 +2851,18 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// with no run. Always built, like the attachment registry it binds
 	// into: the ops refuse in-band until a personality that grants shares
 	// (irc) installs itself in the hub. See chassis/server/surface_ops.go.
-	pu.Surface = surface.New(kvstore.New(kv, 0, 0), resolveUsageNodeID(conf.Fqdn), surface.Limits{}, logger)
+	surfaceLim := surface.Limits{
+		Asks: conf.SurfaceAsks, PerAccount: conf.SurfaceWatchConns, DayBytes: int64(conf.SurfaceDayBytes), Rate: conf.SurfaceRate,
+	}
+	if v := strings.TrimSpace(conf.SurfaceMaxAge); v != "" {
+		d, derr := time.ParseDuration(v)
+		if derr != nil || d == 0 {
+			cancel()
+			return ctx, nil, fmt.Errorf("--surface-max-age=%q is not a duration", v)
+		}
+		surfaceLim.MaxAge = d
+	}
+	pu.Surface = surface.New(kvstore.New(kv, 0, 0), resolveUsageNodeID(conf.Fqdn), surfaceLim, logger)
 	// Between nodes (--surface-relay): the directory of shares is in the
 	// shared KV store and the frames ride the named relay backend. As for
 	// --websocket-relay, a node-local store makes the flag a

@@ -85,14 +85,25 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 		c.fail("SURFACE", "UNAVAILABLE", verb, "Screens can't be shared on this server")
 		return nil
 	}
+	// An account asks only so often: each ask is a run of the rules and a
+	// write to the store, and nothing else stops a flood of them.
+	if !hub.Ask(c.net.tenant, c.account) {
+		c.fail("SURFACE", "TOO_MANY", verb, "Too many requests to share or watch; try again in a few minutes")
+		return nil
+	}
 	doc, ok := c.roomFor("SURFACE", verb, param(m, 1))
 	if !ok {
+		return nil
+	}
+	if verb == "SHARE" && hub.Spent(c.net.tenant, c.account) {
+		c.fail("SURFACE", "ALLOWANCE", verb, doc.Name, "You've shared as much as an account can in a day; try again tomorrow")
 		return nil
 	}
 	busy := func() { c.fail("SURFACE", "TEMPORARILY_UNAVAILABLE", verb, doc.Name, "Nothing changed; try again") }
 	f := fold(doc.Name)
 	grant := surfaceTicket{Room: f, Gen: doc.Gen, Account: c.account, Verb: surface.VerbShare}
 	of := c.account
+	sharing := false // WATCH: of is sharing a screen here now
 	if verb == "WATCH" {
 		of = fold(strings.TrimPrefix(param(m, 2), "@"))
 		if !validNick(of) || of == c.account {
@@ -101,7 +112,7 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 		}
 		// Someone who isn't in the room and someone who isn't sharing get
 		// the same answer: it doesn't say who is in a room.
-		sharing := doc.member(of)
+		sharing = doc.member(of)
 		if sharing {
 			var err error
 			if sharing, err = hub.Sharing(c.ctx, c.net.tenant, f, doc.Gen, of); err != nil {
@@ -110,17 +121,21 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 				return nil
 			}
 		}
-		if !sharing {
-			c.fail("SURFACE", "NOT_SHARING", verb, doc.Name, of, "They aren't sharing a screen here")
-			return nil
-		}
 		grant.Verb, grant.Of = surface.VerbWatch, of
 	}
 
-	v, err := c.ask(map[string]any{
+	// The rules are asked before nobody sharing is an answer: someone
+	// whose watching was cut off asks again and again while the one
+	// sharing may be coming back, and should hear at once if the room no
+	// longer allows it at all. "sharing" tells the rules which it is.
+	facts := map[string]any{
 		"cmd": "SURFACE", "verb": grant.Verb, "channel": doc.Name, "room": true, "private": doc.private(),
 		"owner": doc.Owner == c.account, "target": of, "account": c.account, "nick": c.account,
-	})
+	}
+	if verb == "WATCH" {
+		facts["sharing"] = sharing
+	}
+	v, err := c.ask(facts)
 	if err != nil {
 		if terminal(err) {
 			return err
@@ -130,6 +145,10 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 	}
 	if v.action != "allow" {
 		c.fail("SURFACE", "NOT_ALLOWED", verb, doc.Name, "You can't do that in this room"+v.reasonSuffix())
+		return nil
+	}
+	if verb == "WATCH" && !sharing {
+		c.fail("SURFACE", "NOT_SHARING", verb, doc.Name, of, "They aren't sharing a screen here")
 		return nil
 	}
 
@@ -155,6 +174,10 @@ func (c *client) surfaceList(name string) error {
 	hub := c.srv.surf
 	if hub == nil {
 		c.fail("SURFACE", "UNAVAILABLE", "LIST", "Screens can't be shared on this server")
+		return nil
+	}
+	if !hub.Ask(c.net.tenant, c.account) { // it reads the store once for each member
+		c.fail("SURFACE", "TOO_MANY", "LIST", "Too many requests; try again in a few minutes")
 		return nil
 	}
 	doc, ok := c.roomFor("SURFACE", "LIST", name)
@@ -278,14 +301,20 @@ func (g surfaceGrants) Redeem(ctx context.Context, tenant, token string) (surfac
 // member reports whether g's account is still a member of g's room as it
 // was, and, for watching, whether the account it watches is too.
 func (g surfaceGrants) member(ctx context.Context, grant surface.Grant) (bool, error) {
+	ok, _, err := g.memberIn(ctx, grant)
+	return ok, err
+}
+
+// memberIn is member, and the room's mode as it is now.
+func (g surfaceGrants) memberIn(ctx context.Context, grant surface.Grant) (ok bool, mode string, err error) {
 	doc, found, err := g.s.network(grant.Tenant).room(ctx, grant.Room)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if !found || doc.Gen != grant.Gen || !doc.member(grant.Account) {
-		return false, nil
+		return false, "", nil
 	}
-	return grant.Verb != surface.VerbWatch || doc.member(grant.Of), nil
+	return grant.Verb != surface.VerbWatch || doc.member(grant.Of), doc.mode(), nil
 }
 
 func (g surfaceGrants) Watch(ctx context.Context, grant surface.Grant, gone func(reason string)) (func(), error) {
@@ -295,11 +324,14 @@ func (g surfaceGrants) Watch(ctx context.Context, grant surface.Grant, gone func
 	stop := func() { ws.remove(w) }
 	// Registered first, then checked: a removal between the ticket being
 	// spent and here is either seen by this read or told to the watch.
-	ok, err := g.member(ctx, grant)
+	ok, mode, err := g.memberIn(ctx, grant)
 	if err != nil {
 		stop()
 		return nil, err
 	}
+	ws.mu.Lock()
+	w.mode = mode
+	ws.mu.Unlock()
 	if !ok {
 		w.fire(surface.ReasonKicked)
 	}
@@ -312,7 +344,8 @@ type surfaceWatch struct {
 	g    surface.Grant
 	gone func(reason string)
 	once sync.Once
-	off  bool // under surfaceWatches.mu: stopped, so gone is not called
+	off  bool   // under surfaceWatches.mu: stopped, so gone is not called
+	mode string // under surfaceWatches.mu: the room's mode when the grant was first watched; "" until read
 }
 
 func (w *surfaceWatch) fire(reason string) {
@@ -363,12 +396,17 @@ func (ws *surfaceWatches) remove(w *surfaceWatch) {
 // take returns the watches of a room that pick chooses, and stops watching
 // them: each is told once.
 func (ws *surfaceWatches) take(tenant, folded string, pick func(surface.Grant) bool) []*surfaceWatch {
+	return ws.takeIf(tenant, folded, func(w *surfaceWatch) bool { return pick(w.g) })
+}
+
+// takeIf is take, by the watch and not only its grant.
+func (ws *surfaceWatches) takeIf(tenant, folded string, pick func(*surfaceWatch) bool) []*surfaceWatch {
 	k := surfaceRoomKey(tenant, folded)
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	var out []*surfaceWatch
 	for w := range ws.rooms[k] {
-		if !w.off && pick(w.g) {
+		if !w.off && pick(w) {
 			out = append(out, w)
 			delete(ws.rooms[k], w)
 		}
@@ -394,6 +432,18 @@ func (s *server) surfaceRoomGone(tenant, folded string) {
 	}
 }
 
+// surfaceRoomChanged tells every watch of a room that the room is no
+// longer as it was when the tenant's rules allowed the grant: it was made
+// public, or private. Whether screens may be shared in it now is the
+// rules' to say, not this server's, so each grant is ended as one to ask
+// for again: the client asks, the rules answer, and a share the room no
+// longer allows is refused there.
+func (s *server) surfaceRoomChanged(tenant, folded string) {
+	for _, w := range s.watches.take(tenant, folded, func(surface.Grant) bool { return true }) {
+		w.fire(surface.ReasonRenew)
+	}
+}
+
 // surfaceFrame is deliver's look at a frame from another node, before it
 // asks whether this node has the channel: a kick or an end in a room's log
 // is news for a watch here even when no IRC connection here is in the room.
@@ -409,6 +459,11 @@ func (s *server) surfaceFrame(tenant string, fr *frame) {
 		}
 	case typeEnd:
 		s.surfaceRoomGone(tenant, fr.Chan)
+	case typeMode:
+		var m modeDoc
+		if json.Unmarshal(fr.Data, &m) == nil && (m.Mode == "+i" || m.Mode == "-i") {
+			s.surfaceRoomChanged(tenant, fr.Chan)
+		}
 	}
 }
 
@@ -439,6 +494,13 @@ func (ws *surfaceWatches) recheck(s *server) {
 			return g.Verb == surface.VerbWatch && !doc.member(g.Of)
 		}) {
 			w.fire(surface.ReasonKicked)
+		}
+		// And a room that is no longer public or private as it was when a
+		// grant was first watched: see surfaceRoomChanged.
+		if found {
+			for _, w := range ws.takeIf(r.tenant, r.folded, func(w *surfaceWatch) bool { return w.mode != "" && w.mode != doc.mode() }) {
+				w.fire(surface.ReasonRenew)
+			}
 		}
 	}
 }

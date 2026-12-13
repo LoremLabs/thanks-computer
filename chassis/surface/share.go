@@ -28,6 +28,7 @@ type share struct {
 
 	mirror bool // published on the node from, not here
 	from   string
+	began  time.Time // when its grant was made: it lasts Limits.MaxAge
 
 	mu        sync.Mutex
 	subs      map[*Sub]struct{}
@@ -80,6 +81,27 @@ func (s *share) join(account string) (*Sub, error) {
 		s.mu.Unlock()
 		return nil, ErrFull
 	}
+	// An account watches from only so many connections: one more, and
+	// the oldest gives way. So one account can't take every place a share
+	// has, and a connection it has lost and not noticed doesn't count
+	// against it.
+	var same []*Sub
+	for o := range s.subs {
+		if o.account == account {
+			same = append(same, o)
+		}
+	}
+	sort.Slice(same, func(i, j int) bool { return same[i].joined.Before(same[j].joined) })
+	if over := len(same) + 1 - s.hub.lim.PerAccount; over > 0 {
+		same = same[:over]
+	} else {
+		same = nil
+	}
+	defer func() {
+		for _, o := range same {
+			o.finish(ReasonReplaced)
+		}
+	}()
 	s.subs[sub] = struct{}{}
 	s.watchersChangedLocked()
 	if !s.v2 {
@@ -189,6 +211,8 @@ func (s *share) publish(p []byte) error {
 		why = ReasonTooFast
 	case sealed && (!ok || s.plain), !sealed && s.v2:
 		why = ReasonBadFrame // a share is sealed or it isn't, from its first frame to its last
+	case !s.hub.spend(s.tenant, s.account, len(p)):
+		why = ReasonAllowance
 	}
 	if why != "" {
 		s.mu.Unlock()
@@ -240,6 +264,13 @@ func (s *share) end(reason string) {
 		s.mu.Unlock()
 		return
 	}
+	// A share that is to be asked for again ends, to its publisher, as
+	// one the server ended, and to its watchers as one that was lost:
+	// each asks again for that.
+	again := reason == ReasonRenew
+	if again {
+		reason = ReasonEnded
+	}
 	s.ended, s.reason = true, reason
 	subs := make([]*Sub, 0, len(s.subs))
 	for sub := range s.subs {
@@ -256,6 +287,9 @@ func (s *share) end(reason string) {
 	if s.mirror {
 		told = reason // the mirror's own word: ended, or its node was lost
 	}
+	if again {
+		told = ReasonLost // which a watcher answers by asking to watch again
+	}
 	for _, sub := range subs {
 		sub.finish(told)
 	}
@@ -264,7 +298,11 @@ func (s *share) end(reason string) {
 		return // nothing of its own in the directory
 	}
 	for node := range peers {
-		s.hub.send(node, Message{Kind: MsgEnd, Tenant: s.tenant, Share: s.id})
+		m := Message{Kind: MsgEnd, Tenant: s.tenant, Share: s.id}
+		if again {
+			m.Data = []byte(ReasonLost)
+		}
+		s.hub.send(node, m)
 	}
 	if reason == ReasonReplaced {
 		return // the entry is the new share's, and the room's news is that one
@@ -338,6 +376,36 @@ func (s *share) renew() {
 			// it knew of, which this has just replaced.
 			s.clear(next)
 		}
+	}
+}
+
+// age ends what has lasted as long as a grant may: the share, or a
+// watcher's part in it. Each is ended as something to ask for again, so
+// a client that still may goes on with hardly a pause, and one whose
+// account can no longer get a ticket (it was signed out, or the rules
+// changed) stops. It is what bounds how long a grant outlives the reason
+// it was given.
+func (s *share) age() {
+	max := s.hub.lim.MaxAge
+	if max < 0 {
+		return
+	}
+	now := s.hub.now()
+	s.mu.Lock()
+	old := !s.mirror && !s.ended && now.Sub(s.began) >= max
+	var subs []*Sub
+	for sub := range s.subs {
+		if now.Sub(sub.joined) >= max {
+			subs = append(subs, sub)
+		}
+	}
+	s.mu.Unlock()
+	if old {
+		s.end(ReasonRenew)
+		return
+	}
+	for _, sub := range subs {
+		sub.finish(ReasonRenew)
 	}
 }
 
@@ -514,6 +582,9 @@ func (w *Sub) signal() {
 
 // finish ends the watcher's part in the share, once.
 func (w *Sub) finish(reason string) {
+	if reason == ReasonRenew {
+		reason = ReasonLost // which a watcher answers by asking again
+	}
 	w.mu.Lock()
 	if w.gone {
 		w.mu.Unlock()

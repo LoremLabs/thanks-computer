@@ -762,6 +762,7 @@ func (n *network) setMode(ctx context.Context, folded, by, mode string, gen int6
 		return err
 	}
 	n.list(ctx, folded, mode == modePublic)
+	n.srv.surfaceRoomChanged(n.tenant, folded) // what the rules allowed of it, they may not now
 	m := "+i"
 	if mode == modePublic {
 		m = "-i"

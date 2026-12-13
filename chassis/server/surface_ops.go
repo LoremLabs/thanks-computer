@@ -163,6 +163,8 @@ func surfaceAttach(ctx context.Context, d surfaceDeps, in []byte) (event.Payload
 		return surfaceErr(into, "txco_surface_full", "that screen has as many watchers as it may"), nil
 	case errors.Is(err, surface.ErrTooMany):
 		return surfaceErr(into, "txco_surface_too_many", "this account is sharing as many screens as it may"), nil
+	case errors.Is(err, surface.ErrAllowance):
+		return surfaceErr(into, "txco_surface_allowance", "this account has shared as much as it may today"), nil
 	default:
 		d.log.Warn("surface: attach failed", zap.String("tenant", tenant), zap.String("sid", sid), zap.Error(err))
 		return surfaceErr(into, "txco_surface_error", "the share could not be started; try again"), nil

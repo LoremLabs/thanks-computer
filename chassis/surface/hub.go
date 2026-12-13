@@ -44,6 +44,16 @@ type Limits struct {
 	WaitForget  time.Duration // how long its waits are remembered once it has gone
 	LiveFor     time.Duration // how long it must keep up for them to start over
 	AskAgain    time.Duration // how long a request for a full screen goes unanswered before it is made again
+
+	// What one account may do. The counts are this node's, kept in
+	// memory: a restart forgets them, and a fleet of n nodes allows n
+	// times as much. They are there to stop one account taking what is
+	// everyone's, which that does.
+	Asks       int           // tickets an account may ask for in AsksEvery; -1: any number
+	AsksEvery  time.Duration // the time Asks is counted over
+	PerAccount int           // connections one account may watch one share from; the oldest gives way
+	DayBytes   int64         // bytes an account may publish in a day (UTC), over all its shares; -1: any number
+	MaxAge     time.Duration // how long a grant lasts before it must be asked for again; negative: for ever
 }
 
 func (l Limits) withDefaults() Limits {
@@ -87,6 +97,17 @@ func (l Limits) withDefaults() Limits {
 	if l.AskAgain == 0 {
 		l.AskAgain = 3 * time.Second
 	}
+	def(&l.Asks, 60)
+	if l.AsksEvery == 0 {
+		l.AsksEvery = 5 * time.Minute
+	}
+	def(&l.PerAccount, 2)
+	if l.DayBytes == 0 {
+		l.DayBytes = 1 << 30
+	}
+	if l.MaxAge == 0 {
+		l.MaxAge = 8 * time.Hour
+	}
 	return l
 }
 
@@ -106,13 +127,94 @@ type Hub struct {
 	relay   Relay             // nil: this node's hub is on its own
 	pending map[string]held   // by tenant and session id
 	closed  bool
-	stop    chan struct{}
-	wg      sync.WaitGroup
+
+	useMu sync.Mutex
+	asks  map[string]*asked // by tenant and account: tickets asked for
+	spent map[string]*spent // by tenant and account: bytes published today
+
+	stop chan struct{}
+	wg   sync.WaitGroup
 }
 
 type held struct {
 	g     Grant
 	until time.Time
+}
+
+// asked is how many tickets an account has asked for since from.
+type asked struct {
+	from time.Time
+	n    int
+}
+
+// spent is how many bytes an account has published on a day.
+type spent struct {
+	day int64 // days since 1970, UTC
+	n   int64
+}
+
+// Ask counts one request for a ticket by account, and reports whether it
+// may have one: an account asks only so often (Limits.Asks). Whoever
+// gives tickets calls it first.
+func (h *Hub) Ask(tenant, account string) bool {
+	if h.lim.Asks < 0 {
+		return true
+	}
+	now := h.now()
+	k := tenant + "\x00" + account
+	h.useMu.Lock()
+	defer h.useMu.Unlock()
+	if h.asks == nil {
+		h.asks = map[string]*asked{}
+	}
+	a := h.asks[k]
+	if a == nil || now.Sub(a.from) >= h.lim.AsksEvery {
+		if len(h.asks) > 4096 { // those whose time has run out are forgotten
+			for k, a := range h.asks {
+				if now.Sub(a.from) >= h.lim.AsksEvery {
+					delete(h.asks, k)
+				}
+			}
+		}
+		a = &asked{from: now}
+		h.asks[k] = a
+	}
+	a.n++
+	return a.n <= h.lim.Asks
+}
+
+// Spent reports whether account has published as much as it may today,
+// by this node's count: for whoever gives tickets to say so at the ask,
+// before a connection is made that would only be refused.
+func (h *Hub) Spent(tenant, account string) bool { return !h.spend(tenant, account, 0) }
+
+// spend counts n bytes account has published, and reports whether it is
+// still within what an account may publish in a day.
+func (h *Hub) spend(tenant, account string, n int) bool {
+	if h.lim.DayBytes < 0 {
+		return true
+	}
+	day := h.now().Unix() / 86400
+	k := tenant + "\x00" + account
+	h.useMu.Lock()
+	defer h.useMu.Unlock()
+	if h.spent == nil {
+		h.spent = map[string]*spent{}
+	}
+	s := h.spent[k]
+	if s == nil || s.day != day {
+		if len(h.spent) > 4096 {
+			for k, s := range h.spent {
+				if s.day != day {
+					delete(h.spent, k)
+				}
+			}
+		}
+		s = &spent{day: day}
+		h.spent[k] = s
+	}
+	s.n += int64(n)
+	return s.n <= h.lim.DayBytes
 }
 
 // New builds a hub for the node named node, with its directory in store.
@@ -257,7 +359,7 @@ func (h *Hub) Share(ctx context.Context, g Grant) (*Pub, error) {
 	}
 	now := h.now()
 	s := &share{
-		hub: h, tenant: g.Tenant, room: g.Room, account: g.Account, gen: g.Gen,
+		hub: h, tenant: g.Tenant, room: g.Room, account: g.Account, gen: g.Gen, began: now,
 		id: hex.EncodeToString(idb[:]), key: dirKey(g.Room, g.Account),
 		subs: map[*Sub]struct{}{}, notify: make(chan struct{}, 1), done: make(chan struct{}),
 		tokens: float64(h.lim.Burst), tokensAt: now,
@@ -280,6 +382,10 @@ func (h *Hub) Share(ctx context.Context, g Grant) (*Pub, error) {
 	if n >= h.lim.Shares {
 		h.mu.Unlock()
 		return nil, ErrTooMany
+	}
+	if !h.spend(g.Tenant, g.Account, 0) {
+		h.mu.Unlock()
+		return nil, ErrAllowance
 	}
 	h.shares[k] = s
 	h.byID[g.Tenant+"\x00"+s.id] = s
@@ -344,9 +450,11 @@ func (h *Hub) refresh() {
 		h.mu.Unlock()
 		for _, s := range shares {
 			s.renew()
+			s.age()
 		}
 		for _, s := range mirrors {
 			s.renewMirror()
+			s.age()
 		}
 	}
 }

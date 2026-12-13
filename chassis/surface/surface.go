@@ -57,13 +57,21 @@ type Grants interface {
 // Why a share or a watcher's part in one ended, as the client is told in
 // its exit frame.
 const (
-	ReasonEnded    = "ended"    // the publisher stopped
-	ReasonKicked   = "kicked"   // no longer a member of the room
-	ReasonReplaced = "replaced" // the account started another share to the room
-	ReasonLost     = "lost"     // the publisher's node went away
-	ReasonTooFast  = "too fast" // the publisher sent more than it may
-	ReasonTooLarge = "frame too large"
-	ReasonFull     = "full"      // the share has all the watchers it may
+	ReasonEnded     = "ended"    // the publisher stopped
+	ReasonKicked    = "kicked"   // no longer a member of the room
+	ReasonReplaced  = "replaced" // the account started another share to the room
+	ReasonLost      = "lost"     // the publisher's node went away
+	ReasonTooFast   = "too fast" // the publisher sent more than it may
+	ReasonTooLarge  = "frame too large"
+	ReasonFull      = "full"      // the share has all the watchers it may
+	ReasonAllowance = "allowance" // the account has published as much as it may today
+	// ReasonRenew is what a Grants gives when a grant should be asked for
+	// again and not just ended: the room changed in a way that may change
+	// the answer. It is the hub's too, for a grant that has run its time.
+	// No client is told it: a publisher's share ends as ReasonEnded and a
+	// watcher's part as ReasonLost, which are the two a client answers by
+	// asking for a ticket again. Whoever gives tickets then decides.
+	ReasonRenew    = "renew"
 	ReasonUpgrade  = "upgrade"   // a sealed share, and a watcher too old to be given its key
 	ReasonBadFrame = "bad frame" // the publisher sent what isn't a frame of its share
 )
@@ -75,6 +83,7 @@ var (
 	ErrFull       = errors.New("surface: that share has all the watchers it may")
 	ErrTooMany    = errors.New("surface: that account is sharing as much as it may")
 	ErrNoGrant    = errors.New("surface: this session was granted nothing")
+	ErrAllowance  = errors.New("surface: that account has published as much as it may today")
 	ErrBusy       = errors.New("surface: too many sessions are waiting to attach")
 	ErrClosed     = errors.New("surface: closed")
 )
