@@ -43,6 +43,12 @@ type share struct {
 	tokensAt  time.Time
 	peers     map[string]*peer // the other nodes with watchers of their own
 	inSeq     uint64           // a mirror: the number of the last frame it was sent
+	v2        bool             // a sealed share (sealed.go): the publisher said hello
+	plain     bool             // an unsealed one: it has sent a frame that says so
+	waits     map[string]*wait // sealed: how long each account that fell behind waits
+	retry     bool             // sealed: the timer that looks again is set
+	asked     bool             // sealed: a full screen was asked for, and none has started since
+	askedAt   time.Time
 
 	notify chan struct{} // something for the publisher to read
 	done   chan struct{} // closed when the share ends
@@ -64,7 +70,7 @@ func (s *share) signal() {
 
 // join adds a watcher.
 func (s *share) join(account string) (*Sub, error) {
-	sub := &Sub{s: s, account: account, notify: make(chan struct{}, 1), done: make(chan struct{})}
+	sub := &Sub{s: s, account: account, id: newID(), joined: s.hub.now(), notify: make(chan struct{}, 1), done: make(chan struct{})}
 	s.mu.Lock()
 	if s.ended {
 		s.mu.Unlock()
@@ -76,9 +82,22 @@ func (s *share) join(account string) (*Sub, error) {
 	}
 	s.subs[sub] = struct{}{}
 	s.watchersChangedLocked()
-	s.askKeyLocked()
+	if !s.v2 {
+		// An unsealed share's watcher can use a keyframe at once. A sealed
+		// one's can't open it until it has its key, and is asked for then.
+		s.askKeyLocked()
+	}
 	s.mu.Unlock()
 	s.signal()
+	// A watcher of a sealed share that never says hello is an older
+	// client, which would otherwise wait for a screen it is never sent.
+	time.AfterFunc(s.hub.lim.HelloFor, func() {
+		s.mu.Lock()
+		if _, here := s.subs[sub]; here && s.v2 && !sub.hello {
+			s.tooOldLocked(sub)
+		}
+		s.mu.Unlock()
+	})
 	return sub, nil
 }
 
@@ -111,6 +130,7 @@ func (s *share) askKeyLocked() {
 // mirror, of the publisher's node, which keeps its own count of how often.
 func (s *share) keyDueLocked(now time.Time) {
 	s.keyAt = now
+	s.asked, s.askedAt = true, now
 	if s.mirror {
 		s.hub.send(s.from, Message{Kind: MsgKey, Tenant: s.tenant, Share: s.id})
 		return
@@ -122,7 +142,7 @@ func (s *share) keyDueLocked(now time.Time) {
 // publisher, or, for a mirror, to the publisher's node.
 func (s *share) watchersChangedLocked() {
 	if s.mirror {
-		s.hub.sendInterest(s.from, s.tenant, s.id, s.nicksLocked())
+		s.hub.sendInterest(s.from, s.tenant, s.id, s.nicksLocked(), s.whoLocked())
 		return
 	}
 	s.watchers = true
@@ -161,11 +181,14 @@ func (s *share) publish(p []byte) error {
 	now := s.hub.now()
 	s.tokens = min(float64(lim.Burst), s.tokens+now.Sub(s.tokensAt).Seconds()*float64(lim.Rate))
 	s.tokensAt = now
+	sealed, ok := sealedFrame(p)
 	switch {
 	case len(p) > lim.MaxFrame:
 		why = ReasonTooLarge
 	case float64(len(p)) > s.tokens:
 		why = ReasonTooFast
+	case sealed && (!ok || s.plain), !sealed && s.v2:
+		why = ReasonBadFrame // a share is sealed or it isn't, from its first frame to its last
 	}
 	if why != "" {
 		s.mu.Unlock()
@@ -173,6 +196,14 @@ func (s *share) publish(p []byte) error {
 		return fmt.Errorf("surface: %s", why)
 	}
 	s.tokens -= float64(len(p))
+	if sealed {
+		s.v2 = true
+		s.fanoutSealedLocked(p)
+		s.mu.Unlock()
+		s.signal()
+		return nil
+	}
+	s.plain = true
 	behind := s.fanoutLocked(p)
 	if behind {
 		s.askKeyLocked()
@@ -284,6 +315,7 @@ func (s *share) renew() {
 			s.watchers = true
 		}
 	}
+	s.pruneWaitsLocked(s.hub.now())
 	old := s.doc
 	s.mu.Unlock()
 	s.signal()
@@ -333,6 +365,11 @@ func (p *Pub) Read([]byte) (int, error) { return 0, errors.New("surface: read fr
 // a text frame: {"type":"watchers","nicks":[…]} first and whenever the
 // watchers change, and {"type":"keyframe"} when one of them needs the
 // whole screen. io.EOF once the share has ended.
+//
+// The watchers that said hello are also listed one by one, as "who":
+// each with the id to address its box to, its account and its public
+// key. A sealed share's publisher is told, too, the bytes a second and
+// at once it may send, so that it can keep inside them.
 func (p *Pub) ReadFrame() (bool, []byte, error) {
 	s := p.s
 	for {
@@ -344,16 +381,29 @@ func (p *Pub) ReadFrame() (bool, []byte, error) {
 		case s.watchers || !s.told:
 			s.watchers, s.told = false, true
 			nicks := s.nicksLocked()
+			who := s.whoLocked()
 			for _, p := range s.peers {
 				nicks = append(nicks, p.nicks...)
+				who = append(who, p.who...)
+			}
+			msg := struct {
+				Type  string   `json:"type"`
+				Nicks []string `json:"nicks"`
+				Who   []Who    `json:"who,omitempty"`
+				Rate  int      `json:"rate,omitempty"`
+				Burst int      `json:"burst,omitempty"`
+			}{Type: "watchers"}
+			if s.v2 {
+				msg.Rate, msg.Burst = s.hub.lim.Rate, s.hub.lim.Burst
 			}
 			s.mu.Unlock()
 			sort.Strings(nicks)
-			nicks = slices.Compact(nicks)
-			b, _ := json.Marshal(struct {
-				Type  string   `json:"type"`
-				Nicks []string `json:"nicks"`
-			}{"watchers", nicks})
+			sortWho(who)
+			for i := range who {
+				who[i].Have = false // between hubs only
+			}
+			msg.Nicks, msg.Who = slices.Compact(nicks), who
+			b, _ := json.Marshal(msg)
 			return true, b, nil
 		case s.wantKey:
 			s.wantKey = false
@@ -369,9 +419,43 @@ func (p *Pub) ReadFrame() (bool, []byte, error) {
 }
 
 // Control takes the publisher's heartbeat, which only keeps an otherwise
-// quiet session from being closed as idle.
-func (p *Pub) Control(_ context.Context, typ string, _ []byte) error {
-	if typ == "hb" {
+// quiet session from being closed as idle; its hello, which says its
+// frames will be sealed; and a box: the screen's key sealed for one
+// watcher, {"type":"key","to":id,"box":…}, which goes to that watcher
+// and no other, unread.
+func (p *Pub) Control(_ context.Context, typ string, data []byte) error {
+	s := p.s
+	switch typ {
+	case "hb":
+		return nil
+	case "hello":
+		var h struct {
+			V int `json:"v"`
+		}
+		if json.Unmarshal(data, &h) != nil || h.V != sealedVersion {
+			return errors.New("a hello this server doesn't know")
+		}
+		s.mu.Lock()
+		if !s.plain && !s.v2 {
+			s.v2, s.watchers = true, true // it is told again, with what it may send
+		}
+		s.mu.Unlock()
+		s.signal()
+		return nil
+	case "key":
+		var k struct {
+			To  string `json:"to"`
+			Box string `json:"box"`
+		}
+		if json.Unmarshal(data, &k) != nil || k.To == "" || k.Box == "" || len(k.Box) > maxKeyText {
+			return errors.New("a key needs who it is to and its box")
+		}
+		s.mu.Lock()
+		if !s.ended && !s.boxLocked(k.To, k.Box) {
+			s.boxToPeerLocked(k.To, k.Box)
+		}
+		s.mu.Unlock()
+		s.signal()
 		return nil
 	}
 	return fmt.Errorf("unknown control type %q", typ)
@@ -399,9 +483,22 @@ func (p *Pub) ExitReason() string {
 type Sub struct {
 	s       *share
 	account string
+	id      string // the hub's name for this connection, for the publisher to address a box to
+	joined  time.Time
 	q       queue
-	notify  chan struct{}
-	done    chan struct{}
+
+	// Of a sealed share (sealed.go), under the share's lock.
+	hello   bool      // it said hello, with a public key
+	suite   int       // what its hello offered
+	key     string    // the public key, as it gave it
+	box     []byte    // the message that gave it its box; nil until it has one
+	boxAt   time.Time // when that was last sent
+	live    bool      // it has every frame since a full screen, and is sent changes
+	filling bool      // it is being sent a full screen's parts
+	old     bool      // it never said hello, and has been told it is too old a client
+
+	notify chan struct{}
+	done   chan struct{}
 
 	mu     sync.Mutex
 	gone   bool
@@ -454,14 +551,28 @@ func (w *Sub) Read([]byte) (int, error) { return 0, errors.New("surface: read fr
 func (w *Sub) Write([]byte) (int, error) { return 0, errors.New("surface: a watcher sends no frames") }
 
 // Control takes a watcher's request for a keyframe, which it makes when a
-// frame it got doesn't follow the last, and its heartbeat.
-func (w *Sub) Control(_ context.Context, typ string, _ []byte) error {
+// frame it got doesn't follow the last; its heartbeat; and its hello,
+// which gives the public key the publisher seals the screen's key to.
+func (w *Sub) Control(_ context.Context, typ string, data []byte) error {
+	s := w.s
 	switch typ {
 	case "keyframe":
-		w.s.mu.Lock()
-		w.s.askKeyLocked()
-		w.s.mu.Unlock()
-		w.s.signal()
+		s.mu.Lock()
+		if w.hello {
+			s.sealedKeyLocked(w)
+		} else {
+			s.askKeyLocked()
+		}
+		s.mu.Unlock()
+		s.signal()
+		return nil
+	case "hello":
+		s.mu.Lock()
+		if !s.ended {
+			s.helloLocked(w, data)
+		}
+		s.mu.Unlock()
+		s.signal()
 		return nil
 	case "hb":
 		return nil

@@ -313,13 +313,55 @@ attachment. Then:
 Either end closes with `{"type":"exit","code":0,"reason":…}` and `1000`:
 `ended` (the publisher stopped), `kicked` (no longer in the room),
 `replaced` (the account started another share to the room), `lost` (the
-publisher's node went away), `full`, `too fast`, `frame too large`.
+publisher's node went away), `full`, `too fast`, `frame too large`,
+`bad frame`, `upgrade`.
 
-**Nobody waits for a watcher.** Each has a queue of 64 frames or 1 MiB;
+**Nobody waits for a watcher.** Each has a queue of 20 frames or 1 MiB;
 past it the queue is dropped and the watcher told to resync. A publisher
 may send 256 KiB a second on average (1 MiB at once), a share has at most
 32 watchers, and an account at most 4 shares on a node. A publisher is
 told who is watching, so it can send nothing while nobody is.
+
+**Sealed shares.** A publisher whose first text frame is
+`{"type":"hello","v":2}` sends frames only it and its watchers can open,
+and the hub (`chassis/surface/sealed.go`) carries the key between them
+without being able to read it:
+
+| Direction | Text frame |
+|---|---|
+| watcher → chassis | `{"type":"hello","v":2,"suite":1,"key":"…"}`: its public key, kept as it came. The first hello of a connection is the one that counts |
+| chassis → publisher | `watchers` gains `"who":[{"id","nick","suite","key"}]`, one entry for each watcher that said hello, and `"rate"`, `"burst"`: the bytes a second and at once it may send |
+| publisher → chassis | `{"type":"key","to":"<id>","box":"…"}`: the share's key sealed for that watcher |
+| chassis → watcher | `{"type":"key","box":"…"}`, to that watcher alone. It may come again, the same, after a resync |
+
+A sealed frame begins with two bytes the publisher leaves readable, and
+the hub reads nothing else of it:
+
+```
+byte 0   2
+byte 1   kind bits: 0x01 full screen | 0x02 its first part | 0x04 its last | 0x08 for everyone
+```
+
+- A frame with no bits is a **change**, and goes to watchers that are
+  following: those sent every frame since a full screen.
+- A **full screen** goes to watchers that are waiting, and to no others:
+  one that has just been given its box, one that fell behind, one that
+  asked. Its last part makes them followers. One marked for everyone (a
+  share's first, or a new size) goes to all.
+- A watcher is sent nothing before its box, so a client that never says
+  hello is sent no frame. After 10 seconds it is sent one byte, `0x02`,
+  which an older client answers by saying it needs upgrading, and its
+  part is ended with `upgrade`.
+- **A watcher that falls behind** waits for its next full screen: 1 s,
+  then 2, 4, 8 and 16 s if it keeps falling behind, by account, until it
+  has kept up for 30 s. The hub asks the publisher for a full screen when
+  a waiting watcher is due one, at most once a second, and again after
+  3 s if none comes.
+- A share is sealed or it isn't: a publisher that sends the other kind
+  of frame, or a kind there isn't, is ended with `bad frame`.
+
+What is sealed, how, and what that does and doesn't protect is the
+client's to say: for pause, its `docs/0017-screen-share-encryption.md`.
 
 **Usage.** A bound session writes a billable usage event a minute, and
 one as it ends, with `src = "surface"`, `stack = <app>/surface/<verb>`

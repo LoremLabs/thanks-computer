@@ -93,7 +93,7 @@ func twoNodes(t *testing.T, lim Limits) (f *fabric, a, b *Hub) {
 // and the one sharing is told of them like any other. A node whose
 // watchers have gone is sent no more.
 func TestAcrossNodes(t *testing.T) {
-	f, a, b := twoNodes(t, Limits{KeyEvery: time.Millisecond, Refresh: time.Hour})
+	f, a, b := twoNodes(t, Limits{KeyEvery: time.Millisecond, Refresh: time.Hour, QueueFrames: 64})
 	pub := mustShare(t, a, shareGrant("matt"))
 	pr := read(pub)
 	pr.want(t, true, `{"type":"watchers","nicks":[]}`)

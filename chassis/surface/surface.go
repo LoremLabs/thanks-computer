@@ -63,7 +63,9 @@ const (
 	ReasonLost     = "lost"     // the publisher's node went away
 	ReasonTooFast  = "too fast" // the publisher sent more than it may
 	ReasonTooLarge = "frame too large"
-	ReasonFull     = "full" // the share has all the watchers it may
+	ReasonFull     = "full"      // the share has all the watchers it may
+	ReasonUpgrade  = "upgrade"   // a sealed share, and a watcher too old to be given its key
+	ReasonBadFrame = "bad frame" // the publisher sent what isn't a frame of its share
 )
 
 // Errors a hub returns to the op that asked.

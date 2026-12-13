@@ -39,6 +39,11 @@ type Limits struct {
 	Refresh     time.Duration // how often it is refreshed
 	Pending     int           // grants waiting for their session's first message
 	PendingFor  time.Duration // how long one waits
+	HelloFor    time.Duration // how long a watcher of a sealed share may go without a hello
+	WaitMax     time.Duration // the longest a watcher that keeps falling behind waits for a full screen
+	WaitForget  time.Duration // how long its waits are remembered once it has gone
+	LiveFor     time.Duration // how long it must keep up for them to start over
+	AskAgain    time.Duration // how long a request for a full screen goes unanswered before it is made again
 }
 
 func (l Limits) withDefaults() Limits {
@@ -52,7 +57,7 @@ func (l Limits) withDefaults() Limits {
 	def(&l.Burst, 1<<20)
 	def(&l.Watchers, 32)
 	def(&l.Shares, 4)
-	def(&l.QueueFrames, 64)
+	def(&l.QueueFrames, 20) // two seconds of a screen changing as fast as one is looked at
 	def(&l.QueueBytes, 1<<20)
 	def(&l.Pending, 4096)
 	if l.KeyEvery == 0 {
@@ -66,6 +71,21 @@ func (l Limits) withDefaults() Limits {
 	}
 	if l.PendingFor == 0 {
 		l.PendingFor = 30 * time.Second
+	}
+	if l.HelloFor == 0 {
+		l.HelloFor = 10 * time.Second
+	}
+	if l.WaitMax == 0 {
+		l.WaitMax = 16 * time.Second
+	}
+	if l.WaitForget == 0 {
+		l.WaitForget = time.Minute
+	}
+	if l.LiveFor == 0 {
+		l.LiveFor = 30 * time.Second
+	}
+	if l.AskAgain == 0 {
+		l.AskAgain = 3 * time.Second
 	}
 	return l
 }
