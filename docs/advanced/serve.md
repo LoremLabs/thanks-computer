@@ -177,6 +177,16 @@ Give the container a stop timeout above the grace. Docker's default is
 `stop_grace_period` (for example `60s`).
 :::
 
+**Work that cannot finish in the grace.** A run that handed off to a `continuable` op and went on for minutes will not finish in 25 seconds. When only the last part of the grace is left (a third of it, eight seconds at most), the chassis stops each detached op still running, with the reason as the op's error:
+
+```
+txco_node_stopping: this node is stopping, and the work was not finished
+```
+
+What happens next depends on the op. A `call://` answers for its callee, as it does for any cancelled call: `ok: false`, `txco_call_cancelled`, with that message. The run is taken up at its next scope, so the stack that started the work can record it and start it again elsewhere. Any other op is recorded as failed and its run ends there. Until this was added, the process exited with such work still running, the run stayed `waiting` for an op that no longer existed, and its stack was told nothing.
+
+A request that fails without answering, on a stopping node or any other, now answers its client: `txco_run_failed`, a 500, and the request's id to find its trace by.
+
 `SIGUSR1` turns the same drain on without stopping the process, and
 `SIGUSR2` turns it off — for taking a node out of rotation by hand.
 

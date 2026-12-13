@@ -3639,7 +3639,13 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		// Let in-flight runs finish before cancelling the context they run
 		// on — without this a deploy's SIGTERM cuts every run mid-flight.
 		// Bounded by --shutdown-grace; 0 keeps the cancel-at-once behavior.
-		drainBeforeStop(logger, conf.ShutdownGrace, inflight, pu.Work)
+		// A detached op still going when only the grace's wind-up is left
+		// is stopped with the node's reason (drainThenTell), so its run is
+		// taken up and its stack hears of it, instead of the work vanishing
+		// with the process.
+		drainThenTell(logger, conf.ShutdownGrace, func() int {
+			return pu.StopDetached(processor.ErrNodeStopping)
+		}, inflight, pu.Work)
 		cancel()
 
 		var wg sync.WaitGroup

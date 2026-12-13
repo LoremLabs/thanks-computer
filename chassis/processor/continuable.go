@@ -228,12 +228,15 @@ func (pu *Unit) detachedOpContext(ctx context.Context, raw string, timeout time.
 	dctx = withFrame(dctx, detachedFrame(sourceScope(ctx)))
 	dctx, fuelStart, _ := loadBudget(dctx, raw, pu.Conf)
 	dctx, cancel := context.WithTimeout(dctx, timeout)
+	// A node that is stopping ends this op itself (StopDetached): shutdown's
+	// own cancel never reaches a context rooted in Background.
+	dctx, unhold := pu.holdDetached(dctx)
 	// The detached work stays reachable by the run's rid: an abort of the
 	// run (`txco abort`, txco://run/abort) cancels this context too, after
 	// the request has answered its client and left the registry. Released
 	// with the work's cancel, which every path calls when the op is done.
 	dctx, release := pu.Live.Attach(dctx, rid, sourceScope(ctx))
-	return dctx, fuelStart, func() { cancel(); release() }
+	return dctx, fuelStart, func() { cancel(); unhold(); release() }
 }
 
 // continuableResult is the inner channel payload — keeps the select
@@ -532,15 +535,25 @@ func (pu *Unit) finishContinuableDetached(
 		// Exec has returned — safe to wipe the bag now.
 		op.Secrets.Zero()
 	case <-workCtx.Done():
-		r = continuableResult{err: workCtx.Err(), startedAt: aStart, finishedAt: time.Now()}
+		r = continuableResult{err: stoppedBy(workCtx), startedAt: aStart, finishedAt: time.Now()}
 		// The deadline that fires this branch also unwinds the op, and what
 		// it writes as it goes (what was still running, and the call's
 		// return) is why it timed out. Give that a moment to reach the
 		// trace. The op goroutine may still be unwinding after it: wipe only
 		// after it actually returns (a cancel is a signal, not a join).
 		select {
-		case <-done:
+		case got := <-done:
 			op.Secrets.Zero()
+			// A stopping node ended this op (StopDetached). An op that then
+			// answers for itself, as a call does of a callee that was
+			// cancelled, has given the stack something to read: its answer
+			// is the op's result, the stage completes, and the run's next
+			// scopes hear of it. An op recorded as failed ends its stage and
+			// its run there, and the stack that started the work would learn
+			// nothing, which is what the stop is for.
+			if errors.Is(r.err, ErrNodeStopping) && got.err == nil {
+				r = got
+			}
 		case <-time.After(detachedUnwindGrace):
 			go func() {
 				<-done

@@ -27,6 +27,19 @@ func refusedWhileDraining(src string) bool {
 	return false
 }
 
+// drainWindUp is the last part of the grace, kept for work that had to be
+// told the node is stopping: a third of the grace, eight seconds at most.
+// Long enough for a detached op to stop, its run to be taken up again and
+// its stack's next scopes to record what happened (a call's stop grace is
+// two seconds; a return path is a few writes).
+func drainWindUp(grace time.Duration) time.Duration {
+	w := grace / 3
+	if w > 8*time.Second {
+		w = 8 * time.Second
+	}
+	return w
+}
+
 // drainBeforeStop lets in-flight work finish before shutdown cancels the
 // context it runs on. It turns the node's drain on — new web requests get 503,
 // new LMTP deliveries 451, the schedulers claim nothing new — then waits, up
@@ -36,6 +49,24 @@ func refusedWhileDraining(src string) bool {
 // the old cancel-at-once shutdown. Work still running at the deadline is
 // cancelled by the caller, as before.
 func drainBeforeStop(logger *zap.Logger, grace string, trackers ...*processor.Tracker) {
+	drainThenTell(logger, grace, nil, trackers...)
+}
+
+// drainThenTell is drainBeforeStop with one thing more. Work that is still
+// running when only the wind-up of the grace is left (drainWindUp) will not
+// finish by itself: tell is called once, to end it, and the rest of the
+// grace is its time to end properly.
+//
+// Why (2026-12-13): a run that hands off to a continuable op and goes on
+// for minutes, an agent's for one, is detached work on a context of its
+// own. Shutdown's cancel does not reach it and the process does not wait
+// for it past the grace, so every deploy cut such a run where it stood,
+// with nothing recorded: its run stayed "waiting" for ever, and the stack
+// that started it learned nothing until a lease of its own ran out, half
+// an hour later for one tenant. Told, the op ends as an aborted op, the
+// run is taken up at its next scope with that error, and the stack records
+// it and tries again elsewhere within a minute or two.
+func drainThenTell(logger *zap.Logger, grace string, tell func() int, trackers ...*processor.Tracker) {
 	d, err := time.ParseDuration(grace)
 	if err != nil || d <= 0 {
 		return
@@ -54,6 +85,7 @@ func drainBeforeStop(logger *zap.Logger, grace string, trackers ...*processor.Tr
 	logger.Info("draining in-flight work before shutdown",
 		zap.Int("in_flight", busy()), zap.Duration("grace", d))
 	deadline := time.Now().Add(d)
+	tellAt := deadline.Add(-drainWindUp(d))
 	tick := time.NewTicker(drainPollInterval)
 	defer tick.Stop()
 	for range tick.C {
@@ -61,6 +93,13 @@ func drainBeforeStop(logger *zap.Logger, grace string, trackers ...*processor.Tr
 		if n == 0 {
 			logger.Info("drained")
 			return
+		}
+		if tell != nil && time.Now().After(tellAt) {
+			told := tell()
+			tell = nil
+			logger.Warn("shutdown: detached work still running was stopped, for its run to be taken up",
+				zap.Int("in_flight", n), zap.Int("ops_stopped", told),
+				zap.Duration("left", time.Until(deadline).Round(time.Millisecond)))
 		}
 		if time.Now().After(deadline) {
 			logger.Warn("shutdown grace expired; cancelling in-flight work",

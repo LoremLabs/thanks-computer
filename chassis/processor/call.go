@@ -411,6 +411,12 @@ func (pu *Unit) runFrame(ctx context.Context, op operation.Operation, spec frame
 			if errors.Is(cctx.Err(), context.DeadlineExceeded) {
 				out.verdict, out.message = verdictTimeout, spec.what+" ran past its deadline"
 			}
+			// A node that is stopping cancelled it (StopDetached): say so in
+			// the node's own words, code first, so the caller can tell a
+			// call its node cut short from one somebody cancelled.
+			if c := context.Cause(cctx); errors.Is(c, ErrNodeStopping) {
+				out.message = c.Error()
+			}
 		}
 		out.stopped, out.running = &stopped, running
 	}

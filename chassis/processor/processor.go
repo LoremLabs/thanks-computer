@@ -78,6 +78,10 @@ func normalizeSelectPath(p string) string {
 // sessions) and is nil on data-plane-only chassis where the admin
 // personality isn't active.
 type Unit struct {
+	// detached is the detached ops running here now, for a stopping node
+	// to end (detached_stop.go).
+	detached detachedStops
+
 	// frozen holds the private copies of a tenant's rules that requests
 	// were moved to when their mirror retired (opstack_pin.go), so the
 	// requests of one tenant share one. Guarded by frozenMu.

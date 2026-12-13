@@ -216,7 +216,7 @@ The engine's own error codes:
 | `txco_call_invalid_input`, `txco_call_invalid_output` | The call lacks an input the entry requires (checked before the callee runs), or the answer lacks an output it promises (checked after; `output` carries what was written). |
 | `txco_call_boundary` | The callee jumped to another stack ([the boundary](#the-boundary)). |
 | `txco_call_unsupported` | The callee tried to suspend or stream ([what a call refuses](#what-a-call-refuses)). |
-| `txco_call_timeout`, `txco_call_cancelled` | The deadline, or the request was cancelled; `stopped` and `running` say what the callee's ops did ([deadline](#deadline-and-cancellation)). |
+| `txco_call_timeout`, `txco_call_cancelled` | The deadline, or the request was cancelled; `stopped` and `running` say what the callee's ops did ([deadline](#deadline-and-cancellation)). A call its node cut short while stopping is `txco_call_cancelled` with a message that begins `txco_node_stopping` ([serve](./serve.md)). |
 | `txco_call_depth` | Calls nested past the limit ([depth](#depth-and-fuel)). |
 | `txco_fuel_exhausted`, `txcl_scope_ttl_exhausted`, `txco_allowance_exhausted` | The request's budget ran out inside the callee; the request ends at its next charge. |
 | `txco_call_failed` | The callee's run failed without an answer (a message says how). |
