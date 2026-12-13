@@ -78,6 +78,12 @@ func normalizeSelectPath(p string) string {
 // sessions) and is nil on data-plane-only chassis where the admin
 // personality isn't active.
 type Unit struct {
+	// frozen holds the private copies of a tenant's rules that requests
+	// were moved to when their mirror retired (opstack_pin.go), so the
+	// requests of one tenant share one. Guarded by frozenMu.
+	frozenMu sync.Mutex
+	frozen   map[frozenKey]*frozenOpstack
+
 	Conf      config.Config
 	Logger    *zap.Logger
 	Kv        store.Store
@@ -235,8 +241,10 @@ var StagePartsRE = regexp.MustCompile(`(.*)\/+(\d+)$`)
 // context keys. We use a single value of it for the opstack snapshot.
 type ctxKeyType struct{ name string }
 
-// ctxKeyOpstackSnap carries the *sql.DB pointer that a request was
-// served with. See the comment on Run for the snapshot rationale.
+// ctxKeyOpstackSnap carries the rules a request is served with: the
+// request's *opstackPin (opstack_pin.go), or a *sql.DB of the caller's own
+// (a resumed run's frozen opstack). Read it through opstackDB. See the
+// comment on Run for the snapshot rationale.
 var ctxKeyOpstackSnap = ctxKeyType{name: "opstack-snapshot"}
 
 // ctxKeyTenant carries the tenant slug a request was routed to (from
@@ -508,6 +516,11 @@ func (pu *Unit) maybeRetenant(ctx context.Context, resp string) context.Context 
 	route := gjson.GetMany(resp, "_txc.stack", "_txc.ingress", "_txc.hostname_verified")
 	tenantObserverFromContext(ctx).observeRoute(route[0].String(), route[1].String(), route[2].Bool())
 	liveRunFromContext(ctx).setEntry(route[0].String())
+	// The request's hold on its rules follows it into the tenant: a copy
+	// made when its mirror retires is of this tenant's rules.
+	if pin, ok := ctx.Value(ctxKeyOpstackSnap).(*opstackPin); ok {
+		pin.setTenant(target)
+	}
 	return WithTenant(ctx, target)
 }
 
@@ -516,8 +529,20 @@ func (pu *Unit) maybeRetenant(ctx context.Context, resp string) context.Context 
 // callers (mostly tests) that drive OpsForStage without going through
 // Run.
 func (pu *Unit) opstackDB(ctx context.Context) *sql.DB {
-	if v, ok := ctx.Value(ctxKeyOpstackSnap).(*sql.DB); ok && v != nil {
-		return v
+	switch v := ctx.Value(ctxKeyOpstackSnap).(type) {
+	case *sql.DB:
+		// A database of the caller's own: a resumed run's frozen opstack
+		// (frame.go), or a test's.
+		if v != nil {
+			return v
+		}
+	case *opstackPin:
+		// A request's hold on the mirror it began on (opstack_pin.go). nil
+		// is a pin that has let go: read what is live.
+		if db := v.handle(); db != nil {
+			return db
+		}
+		return pu.Dbc.Snapshot()
 	}
 	return pu.Dbc.Db
 }
@@ -607,24 +632,25 @@ func (pu *Unit) Handle(prefix []byte, handler event.OpsHandler) {
 
 // Run Execute a request.
 //
-// Snapshot semantics: the first call to Run captures the current dbcache
-// in-memory *sql.DB and attaches it to ctx. All subsequent recursive
-// Run calls (for goto / next-stage advancement within the same request)
-// reuse that snapshot. A `txco apply` that completes mid-request swaps
-// pu.Dbc.Db on the chassis side but leaves the captured pointer
-// untouched — Go's GC keeps the old in-memory DB alive while any
-// request holds a reference. So the opstack a request sees at stage 0
-// is the same opstack it sees at every later stage in the same request.
+// Snapshot semantics: the first call to Run pins the current dbcache
+// mirror and attaches the pin to ctx. All subsequent recursive Run calls
+// (for goto / next-stage advancement within the same request) reuse it. A
+// `txco apply` that completes mid-request swaps pu.Dbc.Db on the chassis
+// side and, 30 seconds later, closes the mirror it replaced. A request
+// that is still running then is moved to a private copy of its tenant's
+// rules, taken from that mirror before the close (opstack_pin.go). So the
+// opstack a request sees at stage 0 is the same opstack it sees at every
+// later stage in the same request, however long the request runs.
 //
 // Tests that drive Run directly without a snapshot in ctx still work:
 // OpsForStage falls back to pu.Dbc.Db when the ctx key is absent.
 func (pu *Unit) Run(ctx context.Context, raw string, stage string, resCh chan event.Payload) error {
 
 	if ctx.Value(ctxKeyOpstackSnap) == nil {
-		pu.Dbc.Mu.Lock()
-		snap := pu.Dbc.Db
-		pu.Dbc.Mu.Unlock()
-		ctx = context.WithValue(ctx, ctxKeyOpstackSnap, snap)
+		// Held until this, the request's outermost Run, returns.
+		pin := pu.pinOpstack()
+		defer pin.release()
+		ctx = context.WithValue(ctx, ctxKeyOpstackSnap, pin)
 
 		// Pin the tenant for the life of the request from the envelope
 		// ingress stamped. Captured here (first Run only) so later
@@ -633,6 +659,7 @@ func (pu *Unit) Run(ctx context.Context, raw string, stage string, resCh chan ev
 		if ctx.Value(ctxKeyTenant) == nil {
 			ctx = WithTenant(ctx, gjson.Get(raw, "_txc.tenant").String())
 		}
+		pin.setTenant(tenantScope(ctx))
 
 		// Pin the originating inlet too (same first-Run, same rationale as
 		// tenant): a later `SET @src` can't fool a privileged op — e.g.

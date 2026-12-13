@@ -83,7 +83,13 @@ func nullStr(n sql.NullString) *string {
 // skips the snapshot and the run resumes against the live opstack —
 // back-compat for untenanted/_sys and empty stacks).
 func (pu *Unit) snapshotOpstack(ctx context.Context, tenant string) ([]byte, string, int, error) {
-	db := pu.opstackDB(ctx)
+	return snapshotOpstackFrom(ctx, pu.Logger, pu.opstackDB(ctx), tenant)
+}
+
+// snapshotOpstackFrom is snapshotOpstack against a named database: the
+// request's own for a suspend, a retiring mirror for a request that has to
+// leave it (opstack_pin.go).
+func snapshotOpstackFrom(ctx context.Context, logger *zap.Logger, db *sql.DB, tenant string) ([]byte, string, int, error) {
 	tenantPred, tenantArgs := tenantPredicate(tenant)
 
 	var snap opstackSnapshot
@@ -134,8 +140,8 @@ func (pu *Unit) snapshotOpstack(ctx context.Context, tenant string) ([]byte, str
 		// for its tree fails in-band (stack_dir_unavailable), never runs a
 		// wrong one.
 		trees, err := snapshotStackTrees(ctx, db, tenant)
-		if err != nil && pu.Logger != nil {
-			pu.Logger.Warn("opstack snapshot: stack trees not captured", zap.Error(err))
+		if err != nil && logger != nil {
+			logger.Warn("opstack snapshot: stack trees not captured", zap.Error(err))
 		}
 		snap.StackTrees = trees
 		// Best-effort too, and quietly: a resumed step then records no

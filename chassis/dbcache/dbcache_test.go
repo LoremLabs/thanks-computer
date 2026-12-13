@@ -456,3 +456,94 @@ func TestFileMirrorLoaderFailureLeavesNoFile(t *testing.T) {
 		t.Fatalf("half-built generation left behind: %d → %d files", before, after)
 	}
 }
+
+// testHolder records what a Holder is told, and what it could still read
+// from the retiring mirror when it was told.
+type testHolder struct {
+	told    chan *sql.DB
+	readErr error
+}
+
+func (h *testHolder) MirrorRetiring(old *sql.DB) {
+	var n int
+	h.readErr = old.QueryRow(`SELECT count(*) FROM t`).Scan(&n)
+	h.told <- old
+}
+
+// TestHolderIsToldBeforeTheSupersededMirrorCloses: a reader that holds a
+// mirror for longer than one query is told when the mirror is about to be
+// closed, while it can still be read, and the close comes only after. A
+// reader that released first, and one that took the new mirror, are not
+// told. Before 2026-12-13 nothing told a request, and a run still going
+// 30 seconds after any activation died with "sql: database is closed".
+func TestHolderIsToldBeforeTheSupersededMirrorCloses(t *testing.T) {
+	t.Cleanup(SupersededCloseTiming(50*time.Millisecond, 100*time.Millisecond))
+
+	src := newTestSource(t)
+	defer src.Close()
+	dbc, err := New(config.Config{}, zap.NewNop(), context.Background(), src)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := dbc.Reload(); err != nil {
+		t.Fatalf("first load: %v", err)
+	}
+
+	stays := &testHolder{told: make(chan *sql.DB, 1)}
+	leaves := &testHolder{told: make(chan *sql.DB, 1)}
+	old, releaseStays := dbc.Hold(stays)
+	defer releaseStays()
+	oldToo, releaseLeaves := dbc.Hold(leaves)
+	if old != oldToo || dbc.Holders(old) != 2 {
+		t.Fatalf("two holders of one mirror: same=%v holders=%d", old == oldToo, dbc.Holders(old))
+	}
+	releaseLeaves()
+	releaseLeaves() // a second release is nothing
+	if dbc.Holders(old) != 1 {
+		t.Fatalf("holders after a release = %d, want 1", dbc.Holders(old))
+	}
+
+	if err := dbc.Reload(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	late := &testHolder{told: make(chan *sql.DB, 1)}
+	live, releaseLate := dbc.Hold(late)
+	defer releaseLate()
+	if live == old {
+		t.Fatal("a holder taken after the reload got the superseded mirror")
+	}
+
+	select {
+	case got := <-stays.told:
+		if got != old {
+			t.Fatal("the holder was told of a mirror it does not hold")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the holder of a superseded mirror was never told")
+	}
+	if stays.readErr != nil {
+		t.Fatalf("the retiring mirror could not be read when its holder was told: %v", stays.readErr)
+	}
+	if dbc.Holders(old) != 0 {
+		t.Fatalf("holders of a retired mirror = %d, want 0", dbc.Holders(old))
+	}
+
+	// The close comes after the linger, not with the telling.
+	deadline := time.Now().Add(5 * time.Second)
+	for old.Ping() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the superseded mirror was never closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-leaves.told:
+		t.Fatal("a holder that had released was told")
+	case <-late.told:
+		t.Fatal("a holder of the live mirror was told")
+	default:
+	}
+	if err := live.Ping(); err != nil {
+		t.Fatalf("the live mirror is not open: %v", err)
+	}
+}

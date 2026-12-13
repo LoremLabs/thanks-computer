@@ -16,7 +16,8 @@ package processor
 // handle it was built from AND the DbCache generation at build time.
 //   - Reload() swaps dbc.Db to a fresh *sql.DB → pointer mismatch →
 //     lazy rebuild. Requests still pinned to the superseded handle
-//     (ctxKeyOpstackSnap, ≤30s grace) fall back to the SQL path.
+//     (ctxKeyOpstackSnap), and after its close to their private copy of
+//     it (opstack_pin.go), fall back to the SQL path.
 //   - The dev-only system-opstacks hot-reload mutates the LIVE snapshot
 //     in place; it calls dbc.BumpGen() so gen mismatch forces a rebuild.
 //   - Continuation resumes pin a throwaway frozen-opstack DB; its

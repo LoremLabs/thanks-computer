@@ -42,7 +42,45 @@ mutex lock
 // snapshot reads are comparably short). 30s is a ~120x margin and also
 // bounds how many superseded mirrors can be alive at once under bursty
 // (debounced) reloads. A var so tests can shorten it.
+//
+// A reader that keeps the mirror for longer than one query — a request,
+// which sees one set of rules from its first stage to its last — does not
+// rely on this window: it registers with Hold, and is moved off the mirror
+// before the close (see Holder).
 var supersededDBCloseGrace = 30 * time.Second
+
+// supersededDBCloseLinger is how long a superseded mirror stays open after
+// its holders have been told to leave it. It covers the reader that took
+// the handle from a holder an instant before the holder moved and has not
+// yet begun its query. A var so tests can shorten it.
+var supersededDBCloseLinger = 2 * time.Second
+
+// SupersededCloseTiming sets the two windows a superseded mirror is closed
+// by and answers a func that puts them back. It is for a test, in another
+// package, of a reader that holds a mirror across a reload: nothing in the
+// chassis calls it, and it must not be called while a reload is under way.
+func SupersededCloseTiming(grace, linger time.Duration) (restore func()) {
+	g, l := supersededDBCloseGrace, supersededDBCloseLinger
+	supersededDBCloseGrace, supersededDBCloseLinger = grace, linger
+	return func() { supersededDBCloseGrace, supersededDBCloseLinger = g, l }
+}
+
+// Holder is a reader that keeps one mirror generation for longer than a
+// single query. MirrorRetiring is called once, from the reload's own
+// goroutine, when the generation the holder took has been superseded for
+// supersededDBCloseGrace and is about to be closed. old is that generation,
+// still open: the holder copies what it needs from it, or moves to the live
+// mirror, and returns. After every holder has returned the mirror is closed,
+// and a holder still reading old then fails with "sql: database is closed".
+//
+// It is not called for a holder that released first, nor on shutdown, when
+// the mirror is closed at once.
+type Holder interface {
+	MirrorRetiring(old *sql.DB)
+}
+
+// holding is one registration made by Hold.
+type holding struct{ h Holder }
 
 // Mirror storage modes (--db-mirror-mode). See openMirror.
 const (
@@ -218,6 +256,11 @@ type DbCache struct {
 	mirrorGen  atomic.Uint64
 	mirrorPath string
 
+	// holders is who holds each mirror generation for longer than a query
+	// (Hold), by the generation's handle. Guarded by Mu. An entry goes when
+	// its last holder releases or when the generation retires.
+	holders map[*sql.DB]map[*holding]struct{}
+
 	// reloadDebounce coalesces ReloadDebounced() calls (lazily built under
 	// debounceMu so a zero-value DbCache in tests works too).
 	debounceMu     sync.Mutex
@@ -319,6 +362,63 @@ func (dbc *DbCache) Snapshot() *sql.DB {
 	dbc.Mu.Lock()
 	defer dbc.Mu.Unlock()
 	return dbc.Db
+}
+
+// Hold returns the live mirror and registers h as holding it, for a reader
+// that keeps one generation longer than a single query (see Holder). The
+// release ends the registration and must be called when the reader is done;
+// it is safe to call more than once. A reader that never releases is told
+// when its generation retires like any other, so a lost release costs one
+// callback and holds no mirror open.
+func (dbc *DbCache) Hold(h Holder) (*sql.DB, func()) {
+	dbc.Mu.Lock()
+	defer dbc.Mu.Unlock()
+	db := dbc.Db
+	if db == nil || h == nil {
+		return db, func() {}
+	}
+	e := &holding{h: h}
+	if dbc.holders == nil {
+		dbc.holders = make(map[*sql.DB]map[*holding]struct{})
+	}
+	set := dbc.holders[db]
+	if set == nil {
+		set = make(map[*holding]struct{})
+		dbc.holders[db] = set
+	}
+	set[e] = struct{}{}
+	return db, func() {
+		dbc.Mu.Lock()
+		defer dbc.Mu.Unlock()
+		if set := dbc.holders[db]; set != nil {
+			delete(set, e)
+			if len(set) == 0 {
+				delete(dbc.holders, db)
+			}
+		}
+	}
+}
+
+// Holders reports how many readers hold the given mirror generation.
+func (dbc *DbCache) Holders(db *sql.DB) int {
+	dbc.Mu.Lock()
+	defer dbc.Mu.Unlock()
+	return len(dbc.holders[db])
+}
+
+// retireHolders tells every reader still holding prev to leave it, and
+// reports how many were told. The registrations are taken out first, under
+// Mu, so a release that races this finds nothing to remove; the callbacks
+// run outside Mu, so one that builds a copy never blocks Snapshot().
+func (dbc *DbCache) retireHolders(prev *sql.DB) int {
+	dbc.Mu.Lock()
+	set := dbc.holders[prev]
+	delete(dbc.holders, prev)
+	dbc.Mu.Unlock()
+	for e := range set {
+		e.h.MirrorRetiring(prev)
+	}
+	return len(set)
 }
 
 // Reload a db file into Memory. Sources from the runtime DB only — the
@@ -436,8 +536,17 @@ func (dbc *DbCache) Reload() error {
 	// it just before the swap may still be mid-query. The grace need only
 	// exceed the longest in-memory snapshot query (ingress resolver caps at
 	// 250ms; others are similarly short), or close immediately on shutdown.
+	//
+	// A request holds its mirror for as long as it runs, which may be many
+	// minutes. Those readers are registered (Hold): when the grace is over
+	// each is told to leave this generation while it is still open, and the
+	// close waits for them and a short linger. Until 2026-12-13 they were
+	// not told, and a run still going 30 seconds after ANY stack was
+	// activated on the node died at its next stage with "sql: database is
+	// closed".
 	if old != nil && old != dbNew {
 		grace := supersededDBCloseGrace // read here, not in the goroutine (tests shorten it)
+		linger := supersededDBCloseLinger
 		go func(prev *sql.DB, prevPath string) {
 			t := time.NewTimer(grace)
 			defer t.Stop()
@@ -447,6 +556,16 @@ func (dbc *DbCache) Reload() error {
 			}
 			select {
 			case <-t.C:
+				if n := dbc.retireHolders(prev); n > 0 {
+					dbc.Logger.Info("superseded dbcache mirror: holders moved off it",
+						zap.Int("holders", n))
+					lt := time.NewTimer(linger)
+					select {
+					case <-lt.C:
+					case <-ctxDone:
+						lt.Stop()
+					}
+				}
 			case <-ctxDone: // nil channel never fires; timer still does
 			}
 			if cerr := prev.Close(); cerr != nil {
