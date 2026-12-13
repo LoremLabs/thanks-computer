@@ -1108,54 +1108,59 @@ func runPipeline(
 
 	teeCh := make(chan event.Payload, 1)
 	teeDone := make(chan struct{})
-	go func() {
-		defer close(teeDone)
-		// Forward every payload from the processor to the inlet's ResCh
-		// until teeCh closes. A non-streaming request sends exactly one
-		// payload (one iteration, then close) — behavior-identical to the
-		// previous single-receive form. A streamed response sends
-		// StreamHead + N×StreamChunk + StreamEnd; we relay them all and
-		// capture the head (or the lone JSON payload) as finalPayload for
-		// usage sizing + the resolved _txc.tenant. Raw chunk bytes are not
-		// captured (streamed-body sizing is out of scope for v0 usage).
-		relay := func(p event.Payload) {
-			if p.Type != event.StreamChunk {
-				// Read fuel BEFORE strip so the meter survives the
-				// cleanup, then strip the chassis-internal budget
-				// fields so the client never sees them. finalPayload
-				// captures the post-strip bytes so BytesOut on the
-				// usage line reflects what the inlet actually wrote.
-				fuelUsed = processor.FuelUsedFromEnvelope(p.Raw)
-				p.Raw = processor.StripBudgetFromOutbound(p.Raw)
-				finalPayload = []byte(p.Raw)
-			}
-			if envelope.ResCh == nil {
-				// ResultCh inlet: the bus loop answers once, after the
-				// run, with the captured payload (see respond/DispatchResult).
-				return
-			}
-			// An abort cancels the run, not the request: its client is
-			// still waiting, so the processor's answer (503, the code) is
-			// delivered with a bound, where a client that went away or a
-			// deadline leaves nobody to deliver to.
-			if _, aborted := processor.AbortCause(ctx); aborted {
-				select {
-				case envelope.ResCh <- p:
-				case <-time.After(abortAnswerWait):
-				}
-				return
-			}
+	// answered is whether the run has given its inlet anything. Written by
+	// relay only: in the tee goroutine while the run goes, and here once
+	// that goroutine is done.
+	answered := false
+	// Forward every payload from the processor to the inlet's ResCh
+	// until teeCh closes. A non-streaming request sends exactly one
+	// payload (one iteration, then close) — behavior-identical to the
+	// previous single-receive form. A streamed response sends
+	// StreamHead + N×StreamChunk + StreamEnd; we relay them all and
+	// capture the head (or the lone JSON payload) as finalPayload for
+	// usage sizing + the resolved _txc.tenant. Raw chunk bytes are not
+	// captured (streamed-body sizing is out of scope for v0 usage).
+	relay := func(p event.Payload) {
+		answered = true
+		if p.Type != event.StreamChunk {
+			// Read fuel BEFORE strip so the meter survives the
+			// cleanup, then strip the chassis-internal budget
+			// fields so the client never sees them. finalPayload
+			// captures the post-strip bytes so BytesOut on the
+			// usage line reflects what the inlet actually wrote.
+			fuelUsed = processor.FuelUsedFromEnvelope(p.Raw)
+			p.Raw = processor.StripBudgetFromOutbound(p.Raw)
+			finalPayload = []byte(p.Raw)
+		}
+		if envelope.ResCh == nil {
+			// ResultCh inlet: the bus loop answers once, after the
+			// run, with the captured payload (see respond/DispatchResult).
+			return
+		}
+		// An abort cancels the run, not the request: its client is
+		// still waiting, so the processor's answer (503, the code) is
+		// delivered with a bound, where a client that went away or a
+		// deadline leaves nobody to deliver to.
+		if _, aborted := processor.AbortCause(ctx); aborted {
 			select {
 			case envelope.ResCh <- p:
-			case <-ctx.Done():
-				// Nobody is waiting; the answer still counts (it names
-				// the tenant the trace is filed under) if it is taken now.
-				select {
-				case envelope.ResCh <- p:
-				default:
-				}
+			case <-time.After(abortAnswerWait):
+			}
+			return
+		}
+		select {
+		case envelope.ResCh <- p:
+		case <-ctx.Done():
+			// Nobody is waiting; the answer still counts (it names
+			// the tenant the trace is filed under) if it is taken now.
+			select {
+			case envelope.ResCh <- p:
+			default:
 			}
 		}
+	}
+	go func() {
+		defer close(teeDone)
 		for {
 			select {
 			case p, ok := <-teeCh:
@@ -1180,7 +1185,41 @@ func runPipeline(
 	err = pu.Run(ctx, raw, stage, teeCh)
 	close(teeCh)
 	<-teeDone
+	// A RUN THAT FAILED WITHOUT ANSWERING. Run answers its inlet itself on
+	// the ends it knows (a cancel, an abort, the fuel or the hops spent).
+	// Any other error it returns bare: until 2026-12-13 nothing was then
+	// sent to the inlet at all. A web client waited out its own timeout, a
+	// scheduled event waited its minute and was marked failed, and the
+	// trace, whose tenant is read from the final payload, was filed under
+	// no tenant, where nobody looked for it. Found when a run died of a
+	// closed rules mirror: its client heard nothing for 110 seconds. So the
+	// inlet is answered here, with a code, a 500 and the run's tenant.
+	if err != nil && !answered {
+		relay(event.Payload{Raw: failedRunPayload(processor.ObservedTenant(ctx), envelope.Rid), Type: event.ErrorStr})
+	}
 	return finalPayload, fuelUsed, err
+}
+
+// failedRunPayload is what a run that failed without answering tells its
+// inlet: the code, a web status for a response writer, the request's id to
+// find its trace by, and the tenant the run was pinned to so the trace and
+// the usage line are filed under it. The error's own words stay in the
+// trace and the log: they are the chassis's, not the client's.
+func failedRunPayload(tenant, rid string) string {
+	doc := map[string]any{
+		"err": "failed",
+		"error": map[string]string{
+			"code":    "txco_run_failed",
+			"message": "the run failed before it answered; its trace says why",
+			"rid":     rid,
+		},
+		"_txc": map[string]any{"web": map[string]any{"res": map[string]any{"status": 500}}},
+	}
+	if tenant != "" {
+		doc["_txc"].(map[string]any)["tenant"] = tenant
+	}
+	b, _ := json.Marshal(doc)
+	return string(b)
 }
 
 // runTags are the tags the chassis puts on a run's trace. A TCP event's

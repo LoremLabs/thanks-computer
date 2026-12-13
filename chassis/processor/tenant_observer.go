@@ -145,3 +145,13 @@ func tenantObserverFromContext(ctx context.Context) *TenantObserver {
 	o, _ := ctx.Value(ctxKeyTenantObserver{}).(*TenantObserver)
 	return o
 }
+
+// ObservedTenant is the tenant a run was pinned to, as its observer saw it,
+// or "" when the context carries no observer or the run never reached a
+// tenant. For the inlet's own answer to a run that failed without one
+// (server.runPipeline): the answer names the tenant so the run's trace and
+// usage line are filed under it.
+func ObservedTenant(ctx context.Context) string {
+	slug, _ := tenantObserverFromContext(ctx).Tenant()
+	return slug
+}
