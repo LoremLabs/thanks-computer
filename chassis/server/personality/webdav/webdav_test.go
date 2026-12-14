@@ -1251,11 +1251,10 @@ func TestCollectionLinks(t *testing.T) {
 	resp, _ = h.do(t, "LOCK", "/drive/teams/red/Input/drop.txt", nil)
 	want(t, resp, http.StatusOK, "LOCK through a link")
 
-	// Within one drive, everything as ever; across two, a copy, never a move.
+	// Within one drive, everything as ever; across two, a copy (and a move:
+	// TestMoveAcrossLinkedDrives).
 	resp, _ = h.do(t, "MOVE", "/drive/teams/red/Input/drop.txt", nil, hdr("Destination", h.srv.URL+"/drive/teams/red/Input/renamed.txt"))
 	want(t, resp, http.StatusCreated, "MOVE within a linked drive")
-	resp, _ = h.do(t, "MOVE", "/drive/teams/red/Input/renamed.txt", nil, hdr("Destination", h.srv.URL+"/drive/Wiki/renamed.txt"))
-	want(t, resp, http.StatusBadGateway, "MOVE across drives")
 	resp, _ = h.do(t, "COPY", "/drive/teams/red/Input/renamed.txt", nil, hdr("Destination", h.srv.URL+"/drive/Wiki/copied.txt"))
 	want(t, resp, http.StatusCreated, "COPY into the root")
 	if _, ok, _ := h.store.Stat(ctx, h.coll.ID, "Wiki/copied.txt"); !ok {

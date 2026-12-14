@@ -22,9 +22,12 @@ import (
 //
 // What a link is NOT is a place a client can rearrange: the link itself,
 // and a folder that holds one, can't be deleted or moved (that would take
-// a whole collection with it); a MOVE from one collection to another is
-// refused as RFC 4918 §9.9.4's cross-repository case (502 — Finder copies
-// instead); a COPY across is a copy into the destination collection.
+// a whole collection with it). What is IN the collections moves freely: a
+// COPY across is a copy into the destination collection, and a MOVE across
+// is that copy followed by a delete of the source (fs.Move). Until
+// 2026-12-14 a MOVE across was refused as RFC 4918 §9.9.4's
+// cross-repository case (502), on the word that a client then copies;
+// Finder does not, it shows an error.
 
 // target is where a request path lands: the collection that holds it (the
 // principal's own, or one it links), the path inside it, and the link it
@@ -39,8 +42,7 @@ type target struct {
 }
 
 var (
-	errLinkHeld   = errors.New("webdav: that folder holds a linked drive, which can't be deleted, moved or replaced here")
-	errCrossLinks = errors.New("webdav: moving between linked drives isn't possible here; copy instead")
+	errLinkHeld = errors.New("webdav: that folder holds a linked drive, which can't be deleted, moved or replaced here")
 )
 
 // resolve maps a request path — or a COPY/MOVE destination — to its target.
@@ -107,5 +109,4 @@ func (c *Controller) leadInfo(pr principal, norm string) *webdav.FileInfo {
 	return &webdav.FileInfo{Path: pr.prefix + "/" + norm + "/", IsDir: true, ModTime: pr.coll.UpdatedAt}
 }
 
-func errHeld() error  { return webdav.NewHTTPError(http.StatusForbidden, errLinkHeld) }
-func errCross() error { return webdav.NewHTTPError(http.StatusBadGateway, errCrossLinks) }
+func errHeld() error { return webdav.NewHTTPError(http.StatusForbidden, errLinkHeld) }

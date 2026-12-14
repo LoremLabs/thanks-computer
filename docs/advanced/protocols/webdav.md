@@ -127,8 +127,10 @@ others, each at a folder (`links` on `txco://drive/collection`;
 [drive](../drive.md#linking-collections-one-login-several-drives)). The head
 follows them: one mount shows every linked collection under its folder, and
 a request there is the linked collection's own — its bytes, policy, quota and
-events. Copying from one to another works; a move between two answers `502`
-(Finder then copies); the links themselves can't be deleted or moved.
+events. Copying from one to another works, and so does moving: a move
+between two is a copy into the destination and then a delete of the source,
+each end judged by its own collection's policy. The links themselves can't
+be deleted or moved.
 
 ### The drive as it was: `.snapshot`
 

@@ -316,11 +316,9 @@ func (f *fs) Move(ctx context.Context, name, dst string, opts *webdav.MoveOption
 	if from.held(f.pr) || to.held(f.pr) || to.lead(f.pr) {
 		return false, errHeld()
 	}
-	if from.coll.ID != to.coll.ID {
-		return false, errCross()
-	}
 	// A move is two verbs: it removes from one subtree and adds to another,
-	// and a policy may refuse either end.
+	// and a policy may refuse either end. Each end is judged by its OWN
+	// collection's policy, which matters when they are two.
 	if err := f.check(from, chdrive.VerbMoveOut); err != nil {
 		return false, err
 	}
@@ -329,6 +327,23 @@ func (f *fs) Move(ctx context.Context, name, dst string, opts *webdav.MoveOption
 	}
 	overwrite := opts == nil || !opts.NoOverwrite
 	existed := f.exists(ctx, to)
+	if from.coll.ID != to.coll.ID {
+		// Between two collections this login sees (links.go): the store
+		// moves within one collection, so this is a copy into the
+		// destination's and then a delete from the source's. The copy
+		// comes first and the source goes only when it has arrived, so a
+		// move that fails half way leaves the thing where it was (and, at
+		// worst, a copy beside it), never nowhere. What arrives is new in
+		// its collection: new ids, its quota, a `created` event there and
+		// a `deleted` one here.
+		if _, err := f.c.store.CopyAcross(ctx, from.coll.ID, from.rel, to.coll.ID, to.rel, overwrite); err != nil {
+			return false, wrap(err)
+		}
+		if _, err := f.c.store.Delete(ctx, from.coll.ID, from.rel, chdrive.DeleteOpts{}); err != nil {
+			return false, wrap(err)
+		}
+		return !existed, nil
+	}
 	if _, err := f.c.store.Move(ctx, to.coll.ID, from.rel, to.rel, overwrite); err != nil {
 		return false, wrap(err)
 	}

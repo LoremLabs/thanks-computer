@@ -283,8 +283,9 @@ LINKED collection's, exactly as if its own account had made it:
 - its policy holds there: a subtree `red` refuses its clients is refused
   through the link;
 - a COPY from one collection to another is a copy into the destination (new
-  ids, its quota, its events); a MOVE between two is refused with `502` (RFC
-  4918's cross-repository case) — a client copies instead;
+  ids, its quota, its events); a MOVE between two is that copy and then a
+  delete of the source, so what arrives has new ids there too (a `created`
+  event in one collection, a `deleted` one in the other);
 - the link itself, and a folder of `home` that holds one, can't be deleted,
   moved, replaced or written to (`403`/`405`): that would take a whole
   collection with it.
