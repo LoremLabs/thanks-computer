@@ -2,6 +2,7 @@ package drive_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/loremlabs/thanks-computer/chassis/drive"
@@ -100,6 +101,35 @@ func TestSubtreeOperationsKeepToTheirOwnCase(t *testing.T) {
 			t.Errorf("below Docs: %v", paths(rows))
 		}
 	})
+}
+
+// A folder cannot be moved onto a folder that holds it. Found 2026-12-14:
+// with overwrite, the destination was tombstoned with everything in it, the
+// source included, the tombstone was then renamed, and the move answered
+// success with nothing left.
+func TestMoveOntoOwnAncestorIsRefused(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+	c := newColl(t, s)
+	s.Mkdir(ctx, c.ID, "a")
+	s.Mkdir(ctx, c.ID, "a/b")
+	put(t, s, c.ID, "a/b/x.txt", "x")
+	put(t, s, c.ID, "a/keep.txt", "k")
+	for _, overwrite := range []bool{true, false} {
+		if _, err := s.Move(ctx, c.ID, "a/b", "a", overwrite); err == nil {
+			t.Errorf("Move a/b onto a (overwrite=%v) answered success", overwrite)
+		} else if overwrite && !errors.Is(err, drive.ErrCycle) {
+			t.Errorf("Move a/b onto a with overwrite: %v, want ErrCycle", err)
+		}
+	}
+	if _, err := s.Move(ctx, c.ID, "a/b/x.txt", "a", true); !errors.Is(err, drive.ErrCycle) {
+		t.Errorf("Move of a file onto the folder that holds it: %v, want ErrCycle", err)
+	}
+	for _, p := range []string{"a", "a/b", "a/b/x.txt", "a/keep.txt"} {
+		if _, ok, _ := s.Stat(ctx, c.ID, p); !ok {
+			t.Errorf("%q is gone", p)
+		}
+	}
 }
 
 func paths(rows []drive.Resource) []string {

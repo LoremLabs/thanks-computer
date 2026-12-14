@@ -1009,7 +1009,7 @@ func (s *Store) replaceDestination(ctx context.Context, tx txq, c *collState, to
 
 // Move renames the resource at from to to, keeping its resource id (and,
 // for a directory, every descendant's). ErrCycle when to is from or inside
-// it; ErrNoParent when to's parent is missing; ErrExists when to is live
+// it, or when to holds from and would be overwritten; ErrNoParent when to's parent is missing; ErrExists when to is live
 // and overwrite is false — with overwrite the destination subtree is
 // deleted first (its deleted events come first too). Then one moved event
 // for the root and one per file below it.
@@ -1017,6 +1017,13 @@ func (s *Store) Move(ctx context.Context, collID, from, to string, overwrite boo
 	from, to, err := checkMoveCopyPaths(from, to)
 	if err != nil {
 		return Resource{}, err
+	}
+	// A folder cannot replace a folder that holds it: with overwrite the
+	// destination is removed with everything in it, which is the source.
+	// (Found 2026-12-14: that answered success and left nothing. Without
+	// overwrite the destination exists, and that is the refusal.)
+	if overwrite && IsInside(from, to) {
+		return Resource{}, ErrCycle
 	}
 	now := fmtTime(s.now())
 	tx, err := s.dialect.BeginWrite(ctx, s.db)
