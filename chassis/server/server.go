@@ -2526,17 +2526,18 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		maxBytes: int64(conf.DriveOpMaxBytes), prefix: conf.DrivePathPrefix, // nil dialect ⇒ SQLite (the mirror)
 		signer: driveSigner, signBase: signedURLBase(conf)}
 	for name, fn := range map[string]func(context.Context, driveDeps, []byte) (event.Payload, error){
-		"txco://drive/collection": driveCollection,
-		"txco://drive/account":    driveAccount,
-		"txco://drive/put":        drivePut,
-		"txco://drive/get":        driveGet,
-		"txco://drive/stat":       driveStat,
-		"txco://drive/list":       driveList,
-		"txco://drive/delete":     driveDelete,
-		"txco://drive/mkdir":      driveMkdir,
-		"txco://drive/move":       driveMove,
-		"txco://drive/copy":       driveCopy,
-		"txco://drive/sign":       driveSign,
+		"txco://drive/collection":  driveCollection,
+		"txco://drive/collections": driveCollections,
+		"txco://drive/account":     driveAccount,
+		"txco://drive/put":         drivePut,
+		"txco://drive/get":         driveGet,
+		"txco://drive/stat":        driveStat,
+		"txco://drive/list":        driveList,
+		"txco://drive/delete":      driveDelete,
+		"txco://drive/mkdir":       driveMkdir,
+		"txco://drive/move":        driveMove,
+		"txco://drive/copy":        driveCopy,
+		"txco://drive/sign":        driveSign,
 	} {
 		fn := fn
 		pu.Handle([]byte(name), event.OpsHandlerFunc(

@@ -67,7 +67,7 @@ EXEC "txco://drive/account"
 
 ## Operations
 
-All eleven are `txco://drive/*`, tenant-scoped, and answer at `into` (default
+All twelve are `txco://drive/*`, tenant-scoped, and answer at `into` (default
 `_drive`, private to the flow). Errors are `<into>.error.{code, message}`
 with the op's own result absent — handle with `WHEN ._drive.error`. A
 collection is always addressed by `collection` (its name); a resource by
@@ -76,6 +76,7 @@ collection is always addressed by `collection` (its name); a resource by
 | op | WITH | result |
 |---|---|---|
 | `drive/collection` | `name`; `remove` (+ `force` to remove a non-empty one); `policy` (what a CLIENT may do, by subtree — see below); `links` (other collections shown inside this one, each at a folder — see below); `keep` (how many seconds the collection keeps what it was — see below) | `{id, name, sync_token, bytes_used, resource_count, created, policy?, links?, keep, kept_from?}` or `{name, removed}` |
+| `drive/collections` | `after` (a collection's name), `limit` (≤ 500, default 200) | `{items[], count, next}`: the tenant's collections by name, each `{id, name, sync_token, bytes_used, resource_count, keep, kept_from?, bytes_kept}`. `bytes_kept` is what its past holds beyond its live files. It is how a stack that looks after many collections finds them all |
 | `drive/account` | `username`, `collection` (on create), `principal` (on create); `status` `active` \| `disabled` | `{username, created, principal, collection_id, collection, mount}` |
 | `drive/put` | `collection`, `path`; `from` XOR `value` XOR `from_sha` (a sha256 the tenant already holds in the blob store — streamed, not buffered, so the op cap does not apply); `encoding` `base64` (default) \| `utf8`; `content_type`; `if_match`, `if_none_match` (an etag, an RFC 7232 list of them, or `*`); `parents` (create missing ancestors) | `{resource_id, path, etag, size, created, noop, modseq}` — `noop` when the bytes were already there |
 | `drive/get` | `collection`; `path` XOR `resource_id`; `encoding` `base64` (default) \| `utf8` \| `auto`; `max_bytes` | `{resource_id, path, name, etag, size, content_type, modseq, content, encoding}` |
@@ -237,7 +238,8 @@ kept version.
 - **The operator bounds it.** A `keep` over `--drive-history-max` (30 days)
   is brought down to it, and the answer's `keep` says what was set. A
   chassis from before this ignores the argument and answers no `keep`.
-- **The bytes a past holds are outside `bytes_used`** and
+- **The bytes a past holds are outside `bytes_used`** (they are
+  `bytes_kept` in `drive/collections`) and
   `--drive-max-collection-bytes`. `--drive-history-max-bytes` (1 GiB a
   collection) bounds them: over it, the sweeper shortens that collection's
   past from the far end until the newest states fit, and `kept_from` moves

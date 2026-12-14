@@ -353,3 +353,30 @@ func (s *Store) Pins(ctx context.Context, collID string) ([]Pin, error) {
 	}
 	return out, rows.Err()
 }
+
+// HistoryBytes is what each of a tenant's collections' pasts holds beyond
+// its live files, by collection id: the bytes of the replaced and deleted
+// versions (the same count the byte cap uses; a moved state shares its
+// object with a later one). A collection that holds none is not in the map.
+func (s *Store) HistoryBytes(ctx context.Context, tenant string) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, s.rb(`
+		SELECT h.collection_id, CAST(SUM(h.size) AS BIGINT)
+		  FROM drive_history h
+		  JOIN drive_collections c ON c.id = h.collection_id
+		 WHERE c.tenant = ? AND c.deleted_at IS NULL AND h.kind = 'file' AND h.cause IN ('replaced', 'deleted')
+		 GROUP BY h.collection_id`), tenant)
+	if err != nil {
+		return nil, fmt.Errorf("drive: history bytes: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var n int64
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, fmt.Errorf("drive: history bytes: %w", err)
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
+}

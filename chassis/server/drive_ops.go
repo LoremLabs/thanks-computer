@@ -145,6 +145,66 @@ func driveCollection(ctx context.Context, d driveDeps, in []byte) (event.Payload
 	return event.Payload{Raw: out.String(), Type: event.JSON}, nil
 }
 
+// driveCollections lists the tenant's collections, by name: what a stack
+// that looks after many (one a pony, one a team) cannot otherwise ask,
+// since each of the other ops is given a collection's name.
+//
+//	WITH after = "<name>", limit = 200      (both optional; limit ≤ 500)
+//
+// Each item: `{id, name, sync_token, bytes_used, resource_count, keep,
+// kept_from?, bytes_kept}`. `bytes_kept` is what the collection's past
+// holds beyond its live files (drive/history.go), which is outside
+// `bytes_used`. `next` is the name to pass as `after` for the page that
+// follows, "" on the last.
+func driveCollections(ctx context.Context, d driveDeps, in []byte) (event.Payload, error) {
+	tenant, meta, into, ep, ok := drivePrelude(ctx, d)
+	if !ok {
+		return ep, nil
+	}
+	limit := int(gjson.GetBytes(meta, "limit").Int())
+	if limit <= 0 {
+		limit = driveListDefault
+	}
+	if limit > driveCollectionsMax {
+		limit = driveCollectionsMax
+	}
+	after := gjson.GetBytes(meta, "after").String()
+	all, err := d.store.ListCollections(ctx, tenant)
+	if err != nil {
+		return driveStoreErr(into, err), nil
+	}
+	kept, err := d.store.HistoryBytes(ctx, tenant)
+	if err != nil {
+		return driveStoreErr(into, err), nil
+	}
+	items := make([]map[string]any, 0, limit)
+	next := ""
+	for _, c := range all {
+		if after != "" && c.Name <= after {
+			continue
+		}
+		if len(items) == limit {
+			next = items[len(items)-1]["name"].(string)
+			break
+		}
+		it := map[string]any{
+			"id": c.ID, "name": c.Name, "sync_token": c.SyncToken,
+			"bytes_used": c.BytesUsed, "resource_count": c.ResourceCount,
+			"keep": c.Keep, "bytes_kept": kept[c.ID],
+		}
+		if c.Keep > 0 && !c.KeptFrom.IsZero() {
+			it["kept_from"] = c.KeptFrom.UTC().Format(time.RFC3339)
+		}
+		items = append(items, it)
+	}
+	raw, _ := json.Marshal(items)
+	out := jsonx.NewObject()
+	out.SetRaw(into+".items", string(raw))
+	out.Set(into+".count", len(items))
+	out.Set(into+".next", next)
+	return event.Payload{Raw: out.String(), Type: event.JSON}, nil
+}
+
 // driveAccount creates or updates a drive account for the pinned tenant:
 // a Basic-auth login (<local>@<owned domain>, the calendar / contacts
 // rule, so usernames are globally unique by construction) bound to ONE

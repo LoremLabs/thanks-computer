@@ -84,6 +84,9 @@ func driveEnsureParents(ctx context.Context, d driveDeps, collID, path, into str
 // driveListMax caps one txco://drive/list page.
 const driveListMax = 1000
 
+// driveCollectionsMax bounds one page of txco://drive/collections.
+const driveCollectionsMax = 500
+
 // driveListDefault is the page when no limit is given.
 const driveListDefault = 200
 

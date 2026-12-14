@@ -596,3 +596,67 @@ func TestDriveCollectionKeepOp(t *testing.T) {
 		t.Errorf("keep = 0 left %d ended states (%v)", n, err)
 	}
 }
+
+// drive/collections lists a tenant's collections by name, in pages, with
+// what each keeps and what its past holds. It is how a stack that looks
+// after many collections finds them all, and it never shows another
+// tenant's.
+func TestDriveCollectionsOp(t *testing.T) {
+	d := newDriveDeps(t, nil)
+	l := d.store.Limits()
+	l.MaxHistorySeconds = 3600
+	d.store.SetLimits(l)
+	clk := time.Now().UTC().Truncate(time.Second)
+	d.store.SetClock(func() time.Time { return clk })
+
+	out := callDrive(t, driveCollections, d, "acme", `{}`)
+	if gjson.Get(out, "_drive.error").Exists() || gjson.Get(out, "_drive.count").Int() != 0 || gjson.Get(out, "_drive.next").String() != "" || !gjson.Get(out, "_drive.items").IsArray() {
+		t.Fatalf("a tenant with no collections: %s", out)
+	}
+	for _, n := range []string{"milan", "paris", "team_t0123456789abcdef", "berlin"} {
+		callDrive(t, driveCollection, d, "acme", `{"name":"`+n+`"}`)
+	}
+	callDrive(t, driveCollection, d, "other", `{"name":"theirs"}`)
+	callDrive(t, driveCollection, d, "acme", `{"name":"paris","keep":600}`)
+	callDrive(t, drivePut, d, "acme", `{"collection":"paris","path":"a.txt","value":"one","encoding":"utf8"}`)
+	clk = clk.Add(10 * time.Second)
+	callDrive(t, drivePut, d, "acme", `{"collection":"paris","path":"a.txt","value":"two!!","encoding":"utf8"}`)
+
+	out = callDrive(t, driveCollections, d, "acme", `{}`)
+	var names []string
+	for _, it := range gjson.Get(out, "_drive.items").Array() {
+		names = append(names, it.Get("name").String())
+	}
+	if got := strings.Join(names, " "); got != "berlin milan paris team_t0123456789abcdef" || gjson.Get(out, "_drive.count").Int() != 4 || gjson.Get(out, "_drive.next").String() != "" {
+		t.Fatalf("the tenant's collections: %q %s", got, out)
+	}
+	paris := gjson.Get(out, `_drive.items.#(name=="paris")`)
+	if paris.Get("keep").Int() != 600 || paris.Get("kept_from").String() == "" || paris.Get("bytes_kept").Int() != 3 || paris.Get("bytes_used").Int() != 5 || paris.Get("resource_count").Int() != 1 || !strings.HasPrefix(paris.Get("id").String(), "dc_") {
+		t.Errorf("paris: %s", paris.Raw)
+	}
+	milan := gjson.Get(out, `_drive.items.#(name=="milan")`)
+	if !milan.Get("keep").Exists() || milan.Get("keep").Int() != 0 || milan.Get("kept_from").Exists() || milan.Get("bytes_kept").Int() != 0 {
+		t.Errorf("milan, which does not keep: %s", milan.Raw)
+	}
+
+	// In pages: `next` is the name to pass as `after`.
+	out = callDrive(t, driveCollections, d, "acme", `{"limit":2}`)
+	if gjson.Get(out, "_drive.count").Int() != 2 || gjson.Get(out, "_drive.items.1.name").String() != "milan" || gjson.Get(out, "_drive.next").String() != "milan" {
+		t.Fatalf("the first page: %s", out)
+	}
+	out = callDrive(t, driveCollections, d, "acme", `{"limit":2,"after":"milan"}`)
+	if gjson.Get(out, "_drive.count").Int() != 2 || gjson.Get(out, "_drive.items.0.name").String() != "paris" || gjson.Get(out, "_drive.next").String() != "" {
+		t.Fatalf("the second page: %s", out)
+	}
+	// Another tenant sees its own alone.
+	out = callDrive(t, driveCollections, d, "other", `{}`)
+	if gjson.Get(out, "_drive.count").Int() != 1 || gjson.Get(out, "_drive.items.0.name").String() != "theirs" {
+		t.Fatalf("another tenant: %s", out)
+	}
+	// A removed collection is not listed.
+	callDrive(t, driveCollection, d, "acme", `{"name":"berlin","remove":true}`)
+	out = callDrive(t, driveCollections, d, "acme", `{}`)
+	if gjson.Get(out, "_drive.count").Int() != 3 || gjson.Get(out, "_drive.items.0.name").String() != "milan" {
+		t.Fatalf("after a removal: %s", out)
+	}
+}
