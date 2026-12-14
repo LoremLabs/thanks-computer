@@ -281,6 +281,11 @@ func (s *Store) DeleteCollection(ctx context.Context, tenant, name string, force
 		 WHERE id = ?`), now, token, now, c.ID); err != nil {
 		return false, fmt.Errorf("drive: delete collection: %w", err)
 	}
+	// Its past goes with it: nothing can be read as of a time in a
+	// collection that is gone, and the rows would hold their bytes.
+	if _, err := tx.ExecContext(ctx, s.rb(`DELETE FROM drive_history WHERE collection_id = ?`), c.ID); err != nil {
+		return false, fmt.Errorf("drive: delete collection history: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("drive: commit: %w", err)
 	}

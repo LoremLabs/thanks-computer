@@ -129,12 +129,20 @@ func (sc *SweeperController) sweepDrive(ctx context.Context) {
 		zap.Int64("orphan_bytes", rep.OrphanBytes),
 		zap.Int64("tombstones", rep.Tombstones),
 		zap.Int64("collections", rep.Collections),
+		zap.Int64("history", rep.History),
+		zap.Int("history_cut", rep.HistoryCut),
+		zap.Int("collections_ahead_of_clock", rep.Ahead),
 		zap.Int("errors", rep.Errors),
 	}
 	switch {
 	case err != nil:
 		sc.pu.Logger.Warn("drive sweep error", append(fields, zap.Error(err))...)
-	case rep.Orphans+int(rep.Tombstones)+int(rep.Collections)+rep.Errors > 0:
+	case rep.Ahead > 0:
+		// Some node's clock ran fast: those collections' stamps stay ahead
+		// until real time catches up, and what changes there in between is
+		// in no view of the past (chassis/drive/history.go).
+		sc.pu.Logger.Warn("drive sweep: collections are stamped ahead of this node's clock", fields...)
+	case rep.Orphans+int(rep.Tombstones)+int(rep.Collections)+int(rep.History)+rep.HistoryCut+rep.Errors > 0:
 		sc.pu.Logger.Info("drive sweep", fields...)
 	default:
 		sc.pu.Logger.Debug("drive sweep", fields...)

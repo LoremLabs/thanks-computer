@@ -101,6 +101,15 @@ type Limits struct {
 	MaxFileBytes int64
 	// MaxCollectionBytes caps a collection's bytes_used.
 	MaxCollectionBytes int64
+	// MaxHistorySeconds is the longest a collection may keep what it was
+	// (history.go): a stack's `keep` is brought down to it. Zero here means
+	// no collection keeps anything.
+	MaxHistorySeconds int64
+	// MaxHistoryBytes caps the bytes a collection's past holds beyond its
+	// live files (the replaced and deleted versions). They are outside
+	// bytes_used. Over it, the sweep shortens that collection's past from
+	// the far end until it fits. Zero means no cap.
+	MaxHistoryBytes int64
 	// MaxResources caps a collection's live resource_count.
 	MaxResources int64
 }
