@@ -20,6 +20,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/edgeproxy"
 	"github.com/loremlabs/thanks-computer/chassis/event"
 	"github.com/loremlabs/thanks-computer/chassis/processor"
+	"github.com/loremlabs/thanks-computer/chassis/ready"
 )
 
 // --- An edge that keeps the client's socket (edgeproxy/custody.go): the
@@ -419,6 +420,53 @@ func TestHandlerTurnsAConnectionAway(t *testing.T) {
 	_ = edgeproxy.WriteFrame(c, edgeproxy.FrameData, []byte("one\n"))
 	if s := frame(t, r, edgeproxy.FrameData); s != "1 one\n" {
 		t.Errorf("got %q", s)
+	}
+}
+
+// notReady is a handler that was built but can't serve (Unready).
+type notReady struct{}
+
+func (notReady) ServeConn(context.Context, RoutedConn) error { return nil }
+func (notReady) Unready() string                             { return "no store on this node" }
+
+func init() {
+	RegisterHandler("notready", func(*processor.Unit, Env) (Handler, error) { return notReady{}, nil })
+}
+
+// TestUnreadyHandlerGetsNoPort — a listener whose handler can't serve on
+// this node is not opened: a closed port is what tells a load balancer's
+// check, and an edge that would try another node, not to send it
+// connections. The node says it is not all running; its other listeners
+// are as they were.
+func TestUnreadyHandlerGetsNoPort(t *testing.T) {
+	ready.Reset()
+	t.Cleanup(ready.Reset)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := l.Addr().String()
+	_ = l.Close()
+	h := newHarness(t, func(c *config.Config) {
+		c.TCPListenAddrs = []string{"chat=" + closed + ";handler=notready", "edge=127.0.0.1:0;proxy=127.0.0.0/8;handler=keeper"}
+		c.TCPHandshakeTimeout = "300ms"
+	}, nil, func(*event.Envelope) event.DispatchResult { return inKeeper(verdict("", "")) })
+
+	if c, err := net.DialTimeout("tcp", closed, time.Second); err == nil {
+		_ = c.Close()
+		t.Errorf("the unready handler's port is open")
+	}
+	down := ready.State()
+	if len(down) != 1 || down[0].Name != "tcp listener chat" || down[0].Why != "notready: no store on this node" {
+		t.Errorf("the node reports %+v", down)
+	}
+	// The listener beside it serves.
+	c, r := dial(t, h.addr)
+	if _, err := c.Write(append(edgeHeader(t, "keeper.example"), "one\n"...)); err != nil {
+		t.Fatal(err)
+	}
+	if line := readLineT(t, r); line != "1 one\n" {
+		t.Fatalf("got %q", line)
 	}
 }
 

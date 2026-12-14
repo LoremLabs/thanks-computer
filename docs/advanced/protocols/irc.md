@@ -24,10 +24,12 @@ txco serve --personalities web,admin,tcp \
 The handler needs the node's notebook store (history) and KV store (nick
 bindings and topics). Without a KV store it refuses to start. A notebook store
 that failed to open (a database that couldn't be reached when the node
-started) costs the node its chat, not its start: each IRC connection is told
-`ERROR :Closing link: Chat is unavailable on this server; try again`, the log
-says why, and chat comes back when the node restarts. On one node any store
-works; both must be shared once several nodes serve one network.
+started) costs the node its chat, not its start: the node leaves the IRC
+port closed, so clients, and an edge with a session to hand on, go to a
+node that can serve them; it reports itself not ready
+([Health](../serve.md#health)); the log says why; and chat comes back when
+the node restarts. On one node any store works; both must be shared once
+several nodes serve one network.
 
 A connection is routed like any on the TCP head: by hostname (TLS SNI, or the
 edge's PROXY header) into `<stack>/_irc`, or for a plaintext local listener by

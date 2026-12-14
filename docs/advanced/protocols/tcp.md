@@ -308,6 +308,12 @@ func (h *ircHandler) ServeConn(ctx context.Context, rc tcp.RoutedConn) error {
   first. State is at most 1,024 bytes and has passed through the edge:
   keep the session yourself and release a reference to it, good once, as
   `irc` does. Both are nil on a connection nobody keeps.
+- A handler that is also a `tcp.Unready`, and says why, could be built
+  but can't serve on this node: the head opens no port for its listeners,
+  and the node reports itself not ready ([Health](../serve.md#health)). A
+  closed port is what tells a load balancer, and an edge that would try
+  another node, not to send it connections. `irc` uses it when the node
+  has no notebook store.
 - A handler that is also a `tcp.Admitter` may turn a connection away after
   the connect run and before `ServeConn`: `Admit(rc)` returning an error
   closes it with nothing said. Behind an edge that keeps the client's

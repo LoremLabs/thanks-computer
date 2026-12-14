@@ -48,6 +48,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/kv/redisstore"
 	"github.com/loremlabs/thanks-computer/chassis/logging"
 	chnotebook "github.com/loremlabs/thanks-computer/chassis/notebook"
+	"github.com/loremlabs/thanks-computer/chassis/ready"
 	"github.com/loremlabs/thanks-computer/chassis/repl"
 	"github.com/loremlabs/thanks-computer/chassis/scheduled"
 	"github.com/loremlabs/thanks-computer/chassis/secrets"
@@ -290,6 +291,7 @@ func Run(bi BuildInfo) int {
 			logger.Warn("secret store disabled: master key load failed",
 				zap.String("source", mkSource),
 				zap.String("err", mkErr.Error()))
+			ready.Down("secret store", mkErr.Error())
 		} else {
 			store := secrets.NewStoreWithDialect(runtimeDB, mk, registry.DialectForDSN(conf.DbRuntimeDsn))
 			secretsStore = store
@@ -360,6 +362,7 @@ func Run(bi BuildInfo) int {
 	} else if db, dialect, err := openIdentityDB(ctx, logger, conf.DbAuthDsn, schemaFS, schemaBase); err != nil {
 		logger.Warn("identity store not opened on this node: txco://user/* and txco://credential/* answer txco_user_disabled until restart",
 			zap.String("dsn", config.RedactDSN(conf.DbAuthDsn)), zap.String("err", err.Error()))
+		ready.Down("identity store", err.Error())
 	} else {
 		defer db.Close()
 		identityStore = authn.NewStore(db, dialect)
@@ -400,6 +403,7 @@ func Run(bi BuildInfo) int {
 		default:
 			logger.Error("scheduled store open failed — txco://schedule is disabled on this node",
 				zap.String("store", conf.ScheduledStore), zap.String("err", serr.Error()))
+			ready.Down("scheduled store", serr.Error())
 		}
 	default:
 		logger.Info("skipping scheduled store open — scheduled personality not active and the store is node-local",
@@ -440,6 +444,7 @@ func Run(bi BuildInfo) int {
 		case ierr != nil:
 			logger.Warn("imap store open failed; txco://imap/* answer txco_imap_disabled on this node until restart",
 				zap.String("store", conf.IMAPStore), zap.String("err", ierr.Error()))
+			ready.Down("imap store", ierr.Error())
 		default:
 			defer st.Close()
 			imapStore = st
@@ -464,6 +469,7 @@ func Run(bi BuildInfo) int {
 		case cerr != nil:
 			logger.Warn("calendar store open failed; txco://calendar/* answer txco_calendar_disabled on this node until restart",
 				zap.String("store", conf.CalendarStore), zap.String("err", cerr.Error()))
+			ready.Down("calendar store", cerr.Error())
 		default:
 			defer st.Close()
 			calendarStore = st
@@ -486,6 +492,7 @@ func Run(bi BuildInfo) int {
 		case cerr != nil:
 			logger.Warn("contacts store open failed; txco://contacts/* answer txco_contacts_disabled on this node until restart",
 				zap.String("store", conf.ContactsStore), zap.String("err", cerr.Error()))
+			ready.Down("contacts store", cerr.Error())
 		default:
 			defer st.Close()
 			contactsStore = st
@@ -519,6 +526,7 @@ func Run(bi BuildInfo) int {
 		case derr != nil:
 			logger.Warn("drive store open failed; txco://drive/* answer txco_drive_disabled on this node until restart",
 				zap.String("store", conf.DriveStore), zap.String("objects", conf.DriveObjects), zap.String("err", derr.Error()))
+			ready.Down("drive store", derr.Error())
 		default:
 			defer st.Close()
 			st.SetLimits(chdrive.Limits{
@@ -567,6 +575,7 @@ func Run(bi BuildInfo) int {
 		case gerr != nil:
 			logger.Warn("git store open failed; txco://repo/* answer txco_repo_disabled on this node until restart",
 				zap.String("store", conf.GitStore), zap.String("err", gerr.Error()))
+			ready.Down("git store", gerr.Error())
 		default:
 			defer st.Close()
 			gitStore = st
@@ -613,6 +622,7 @@ func Run(bi BuildInfo) int {
 		}
 		logger.Warn("notebook store open failed; txco://notebook/* answer txco_notebook_disabled on this node until restart",
 			zap.String("store", conf.NotebookStore), zap.String("err", nerr.Error()))
+		ready.Down("notebook store", nerr.Error())
 	} else {
 		defer st.Close()
 		st.SetLimits(chnotebook.Limits{
@@ -639,6 +649,7 @@ func Run(bi BuildInfo) int {
 		case serr != nil:
 			logger.Warn("state store open failed; txco://state/* answer txco_state_disabled on this node until restart",
 				zap.String("store", conf.StateStore), zap.String("err", serr.Error()))
+			ready.Down("state store", serr.Error())
 		default:
 			defer st.Close()
 			st.SetMaxDataBytes(conf.StateMaxDataBytes)

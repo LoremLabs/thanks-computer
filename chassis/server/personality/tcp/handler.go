@@ -62,6 +62,17 @@ type Admitter interface {
 	Admit(rc RoutedConn) error
 }
 
+// Unready is a handler that could be built on this node but cannot serve
+// on it: it lacks something it needs, and will until the node restarts.
+// Unready returns why, or "" for a handler that is fine. The head opens no
+// port for a listener whose handler is unready, and the node reports
+// itself not ready (chassis/ready). A factory returns such a handler,
+// where it could return an error, when the fault should cost the node
+// this protocol and not its start.
+type Unready interface {
+	Unready() string
+}
+
 // HandlerFactory builds a handler once, at Start, from the node's Env. An
 // error stops the node from starting, as a port it cannot bind does.
 type HandlerFactory func(pu *processor.Unit, env Env) (Handler, error)

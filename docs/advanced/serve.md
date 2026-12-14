@@ -155,6 +155,40 @@ specific range with `--egress-allow-cidrs`) only when your own rules must
 reach internal/localhost services. `txco dev` and `start.sh` opt into
 `open` for local development.
 
+## Health
+
+`GET /_txc/healthz` on the web head is the node's health check: point a
+load balancer at it. It is answered by the `_sys` boot stack, so it is
+yours to edit.
+
+A chassis starts with whatever it can. A store that fails to open is
+logged and left off until the node restarts, and the rest of the node
+serves. So the check asks first whether everything the node was meant to
+run is running:
+
+| Op (`OPS/_sys/boot`) | What it does |
+|---|---|
+| `0/healthz.txcl` | `EXEC "txco://node/ready"`: writes `@node.ready`, and `@node.down`, the names of what isn't running |
+| `50/healthz.txcl` | `@node.ready == true`: `200 ok` |
+| `50/healthz-not-ready.txcl` | Otherwise: `not ready` |
+
+As shipped, a node that is not ready still answers `200`: it reports, and
+nothing treats it differently. Change that op's status to `503` to have a
+load balancer stop sending it work and a deploy stop at it. Weigh it
+first: a node that fails its check is out of rotation for everything it
+serves, not only for what is down.
+
+What counts is what was meant to run and isn't: a store that failed to
+open (secret, identity, scheduled, imap, calendar, contacts, drive, git,
+notebook, state), the dataset cache, the cron queue, and a tcp listener
+whose handler can't serve (its port is left closed; `irc` without a
+notebook store). A head that is switched off never counts. Why each is
+down is in the node's log, not in the answer: `txco://node/ready` tells
+only a run still in `_sys`, and names without reasons.
+
+`GET /healthz` is the older, fixed check: `ok` whenever the web head is
+up and the node is not draining.
+
 ## Shutdown
 
 On `SIGTERM` or `SIGINT` the chassis drains before it stops. New work from

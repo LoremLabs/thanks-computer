@@ -1,0 +1,19 @@
+# _sys/boot scope 50 — the health endpoint, for a node some of which is
+# not running: something it was meant to run failed to start, and stays
+# off until the node restarts (`@node.down` names what; the node's log
+# says why).
+#
+# REPORTING ONLY, for now: it says so in the body and still answers 200,
+# so nothing that checks this endpoint treats the node differently yet.
+# To have a load balancer stop sending such a node work, and a deploy stop
+# at it, make the status 503. That one number is the whole decision, and
+# it is the operator's: a node that fails its check is out of rotation for
+# everything it serves, not only for what is down.
+#
+# `!= true` and not `== false`: a chassis without txco://node/ready leaves
+# `@node.ready` unset, and must not be left without an answer.
+WHEN @src == "http" && @web.req.url.path == "/_txc/healthz" && @node.ready != true
+  EMIT @web.res.status = 200,
+       @web.res.headers.content-type.0 = "text/plain; charset=utf-8",
+       @web.res.body = b64"not ready\n",
+       @halt = true

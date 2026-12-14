@@ -76,6 +76,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/outlet"
 	outletpg "github.com/loremlabs/thanks-computer/chassis/outlet/postgres" // registers the "postgres" outlet driver
 	"github.com/loremlabs/thanks-computer/chassis/processor"
+	"github.com/loremlabs/thanks-computer/chassis/ready"
 	"github.com/loremlabs/thanks-computer/chassis/registry"
 	"github.com/loremlabs/thanks-computer/chassis/rungrant"
 	"github.com/loremlabs/thanks-computer/chassis/scheduled"
@@ -557,6 +558,22 @@ func resolveForDetect(resolver ingress.Resolver, key ingress.RouteKey) (ingress.
 	}
 	t, ok := resolver.Resolve(key)
 	return t, ok, nil
+}
+
+// nodeReadyBody is the txco://node/ready transform: the node's readiness
+// as `_txc.node.*`, for a run pinned to `_sys`, and nothing for any other.
+func nodeReadyBody(pinned string) string {
+	if pinned != "" && pinned != tenants.SystemTenantSlug {
+		return "{}"
+	}
+	names := []string{}
+	for _, it := range ready.State() {
+		names = append(names, it.Name)
+	}
+	b, _ := json.Marshal(map[string]any{"_txc": map[string]any{"node": map[string]any{
+		"ready": len(names) == 0, "down": names,
+	}}})
+	return string(b)
 }
 
 // routeBody is the txco://route transform — the EXECUTE half of the
@@ -1671,6 +1688,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		if dcErr != nil {
 			logger.Error("dataset cache init failed; txco://dataset disabled",
 				zap.String("dir", conf.DatasetCacheDir), zap.Error(dcErr))
+			ready.Down("dataset cache", dcErr.Error())
 		} else {
 			logger.Info("dataset cache ready",
 				zap.String("dir", conf.DatasetCacheDir),
@@ -1722,6 +1740,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	if cqErr != nil {
 		logger.Error("cron queue failed to load; cron disabled (data plane unaffected)",
 			zap.String("queue", conf.CronQueue), zap.Error(cqErr))
+		ready.Down("cron queue", cqErr.Error())
 		cq = nil
 	} else {
 		logger.Info("cron queue loaded", zap.String("queue", cq.Name()))
@@ -2032,6 +2051,18 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	pu.Handle([]byte("txco://detect-tenant"), event.OpsHandlerFunc(
 		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
 			return event.Payload{Raw: negotiateMarkdown(detectTenantBody(resolver, in), in, resolver, mdFiles), Type: event.JSON}, nil
+		}))
+
+	// `txco://node/ready` says whether everything this node was meant to
+	// run is running (chassis/ready): `@node.ready`, and `@node.down`, the
+	// names of what isn't. It is the fact the `_sys` boot stack's health
+	// op decides on; what the answer is, and whether a node that isn't
+	// ready says so with a 503, is that op's to say, in txcl. Only a run
+	// still pinned to `_sys` is told: what is down on a node is not a
+	// tenant's to know.
+	pu.Handle([]byte("txco://node/ready"), event.OpsHandlerFunc(
+		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
+			return event.Payload{Raw: nodeReadyBody(processor.TenantScope(ctx)), Type: event.JSON}, nil
 		}))
 
 	// `txco://route` is the EXECUTE half (scope 100): pure mechanism

@@ -230,6 +230,11 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 // connection is told so, and can try again, perhaps through another node.
 type unavailable struct{}
 
+// Unready keeps the node from opening the irc port at all (tcp.Unready):
+// a connection sent here, a session another node is handing on above all,
+// is better sent to a node that can serve it.
+func (unavailable) Unready() string { return "no notebook store on this node" }
+
 func (unavailable) ServeConn(_ context.Context, rc tcp.RoutedConn) error {
 	_ = rc.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, err := io.WriteString(rc.Conn, "ERROR :Closing link: Chat is unavailable on this server; try again\r\n")

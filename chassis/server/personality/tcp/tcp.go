@@ -24,6 +24,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/hxid"
 	"github.com/loremlabs/thanks-computer/chassis/jsonx"
 	"github.com/loremlabs/thanks-computer/chassis/processor"
+	"github.com/loremlabs/thanks-computer/chassis/ready"
 	"github.com/loremlabs/thanks-computer/chassis/server/ingress"
 	"github.com/loremlabs/thanks-computer/chassis/tenants"
 	txtls "github.com/loremlabs/thanks-computer/chassis/tls"
@@ -322,25 +323,6 @@ func (tcp *TCPController) Start() {
 					zap.String("hint", "the bundled cert manager needs --web-tls-addr or --imap-tls-addrs (with the dns personality); for local development use ';self-signed'"))
 			}
 		}
-		l, err := net.Listen("tcp", spec.Addr)
-		if err != nil {
-			tcp.pu.Logger.Fatal("tcp port already in use (or otherwise unbindable)",
-				zap.String("listen", spec.Addr),
-				zap.String("name", spec.Name),
-				zap.String("err", err.Error()),
-				zap.String("hint", "lsof -iTCP"+spec.Addr+" -sTCP:LISTEN"))
-		}
-		// A no-op without `;proxy=`. The header read shares the handshake
-		// budget: both are "the peer has this long to say who it is".
-		l = edgeproxy.Wrap(l, spec.Proxy, tcp.lim.HandshakeTimeout)
-		if cfg != nil {
-			l = tls.NewListener(l, cfg)
-		}
-		tcp.mu.Lock()
-		tcp.listeners = append(tcp.listeners, l)
-		tcp.addrs = append(tcp.addrs, l.Addr())
-		tcp.mu.Unlock()
-
 		h, ok := handlers[spec.Handler]
 		if !ok {
 			// parseListenerSpec already refused an unknown handler= name.
@@ -360,6 +342,39 @@ func (tcp *TCPController) Start() {
 			tcp.handlers[spec.Handler] = h
 			tcp.mu.Unlock()
 		}
+		// A handler that was built but can't serve (Unready) gets no port:
+		// a closed port is what tells whatever sends connections here, a
+		// load balancer's check or an edge that would try another node,
+		// that this node is not the place for them. The node itself says
+		// so too (chassis/ready).
+		if u, ok := h.(Unready); ok {
+			if why := u.Unready(); why != "" {
+				tcp.pu.Logger.Error("tcp listener not opened: its handler can't serve on this node",
+					zap.String("listen", spec.Addr), zap.String("name", spec.Name),
+					zap.String("handler", spec.Handler), zap.String("why", why))
+				ready.Down("tcp listener "+spec.Name, spec.Handler+": "+why)
+				continue
+			}
+		}
+
+		l, err := net.Listen("tcp", spec.Addr)
+		if err != nil {
+			tcp.pu.Logger.Fatal("tcp port already in use (or otherwise unbindable)",
+				zap.String("listen", spec.Addr),
+				zap.String("name", spec.Name),
+				zap.String("err", err.Error()),
+				zap.String("hint", "lsof -iTCP"+spec.Addr+" -sTCP:LISTEN"))
+		}
+		// A no-op without `;proxy=`. The header read shares the handshake
+		// budget: both are "the peer has this long to say who it is".
+		l = edgeproxy.Wrap(l, spec.Proxy, tcp.lim.HandshakeTimeout)
+		if cfg != nil {
+			l = tls.NewListener(l, cfg)
+		}
+		tcp.mu.Lock()
+		tcp.listeners = append(tcp.listeners, l)
+		tcp.addrs = append(tcp.addrs, l.Addr())
+		tcp.mu.Unlock()
 
 		tcp.pu.Logger.Info("tcp controller started",
 			zap.String("listen", spec.Addr),
