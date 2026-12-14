@@ -516,7 +516,11 @@ and either store node-local.
   `--irc-rebalance-after` hands the excess on the same way, a few a second,
   while it goes on serving. It goes on listing each for a minute, until the
   node that took it has said so, and nobody sees anyone leave. `0` or `off`
-  turns it off. Connections no edge keeps are never moved.
+  turns it off. Connections no edge keeps are never moved. Where one lands
+  is the edge's upstream's choice, and a load balancer that doesn't count
+  connections sends as many back as on: so for five seconds the node turns
+  away a connection it has just handed on, and the edge tries again. After
+  that it takes it back, if nowhere else would.
 - **A node cut off** from KV, or stalled, for longer than its lease is counted
   dead by the others while it may still be serving: they see its people
   leave. When it renews its lease again it lists itself, rewrites its

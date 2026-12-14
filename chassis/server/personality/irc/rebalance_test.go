@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,7 +17,7 @@ import (
 func evenSettings(s *settings) {
 	clusterSettings(s)
 	s.rebalanceEvery, s.rebalanceAfter, s.rebalancePace = 100*time.Millisecond, 300*time.Millisecond, 2*time.Millisecond
-	s.moveHold = 1500 * time.Millisecond
+	s.moveHold, s.moveRefuse = 1500*time.Millisecond, 400*time.Millisecond
 }
 
 func newEvenHarness(t *testing.T, tune func(*settings), nodes int) (*harness, []*server) {
@@ -86,13 +87,20 @@ func (e *ear) hears(t *testing.T, who, want string) {
 }
 
 // follow is the edge's part: each time a node hands the client back, it
-// is taken to the node pick names.
+// is taken to the node pick names, and to the next pick names if that one
+// turns it away.
 func (hc *held) follow(pick func() *server) {
 	go func() {
 		for {
 			select {
 			case <-hc.released:
-				hc.resumeOn(pick())
+				for i := 0; !hc.resumeOn(pick()); i++ {
+					if i > 200 {
+						hc.t.Errorf("%s: no node would take the connection", hc.name)
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
 			case <-hc.ended:
 				return
 			case <-hc.h.ctx.Done():
@@ -271,6 +279,35 @@ func TestEmptyNodeTakesItsShare(t *testing.T) {
 	}
 }
 
+// TestEveningOutPastABalancerThatDoesNotCount — the edge's upstream sends
+// every other connection back to the node that handed it on, as one that
+// doesn't count connections does. The node turns those away, so each is
+// tried again and lands on the other: one round, and they are even.
+func TestEveningOutPastABalancerThatDoesNotCount(t *testing.T) {
+	h, nodes := newEvenHarness(t, evenSettings, 2)
+	a, b := nodes[0], nodes[1]
+	crowd, ears := h.crowd(a, 16)
+	var turn atomic.Int32
+	for _, hc := range crowd {
+		hc.follow(func() *server { return nodes[turn.Add(1)%2] })
+	}
+	for i := 0; here(b) != 8 || here(a) != 8; i++ {
+		if i > 800 {
+			t.Fatalf("ended with %d and %d, want 8 each", here(a), here(b))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(4 * h.cfg.rebalanceAfter)
+	if na, nb := here(a), here(b); na != 8 || nb != 8 {
+		t.Errorf("didn't stay even: %d and %d", na, nb)
+	}
+	for i, e := range ears {
+		if bad := e.with(" QUIT ", " PART ", "ERROR"); len(bad) > 0 {
+			t.Errorf("%s heard %q", crowd[i].name, bad)
+		}
+	}
+}
+
 // TestHandedOnWhileServing — a node that goes on serving hands one
 // connection on: lines said to a channel and in a conversation all
 // through it reach the mover once each, in order; and nobody sees it go,
@@ -369,7 +406,16 @@ func TestHandedOnComesBack(t *testing.T) {
 
 	handOn(t, a, "alice")
 	alice.wasReleased()
-	alice.resumeOn(a)
+	// Straight back, it is turned away, untouched: the edge would try
+	// another node. With none to take it, it comes home a moment later.
+	if alice.resumeOn(a) {
+		t.Fatal("the node took straight back a connection it had just handed on")
+	}
+	bob.quiet()
+	time.Sleep(h.cfg.moveRefuse)
+	if !alice.resumeOn(a) {
+		t.Fatal("the node still turns away a connection it handed on, past the time it does")
+	}
 	bob.send("PRIVMSG #lobby :still there")
 	alice.expect("bob!bob@user/bob PRIVMSG #lobby :still there", "ERROR", " JOIN ", " 353 ")
 	alice.send("PRIVMSG #lobby :still here")

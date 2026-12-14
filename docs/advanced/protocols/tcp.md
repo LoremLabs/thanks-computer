@@ -308,6 +308,13 @@ func (h *ircHandler) ServeConn(ctx context.Context, rc tcp.RoutedConn) error {
   first. State is at most 1,024 bytes and has passed through the edge:
   keep the session yourself and release a reference to it, good once, as
   `irc` does. Both are nil on a connection nobody keeps.
+- A handler that is also a `tcp.Admitter` may turn a connection away after
+  the connect run and before `ServeConn`: `Admit(rc)` returning an error
+  closes it with nothing said. Behind an edge that keeps the client's
+  connection the edge has not yet been sent `accepted`, so it takes the
+  connection, and the state it carries, to another node. `irc` uses it to
+  refuse, briefly, a session it has just handed on to even its nodes out.
+  `Admit` must not act on `rc.Resumed`.
 - The stack's verdict for a new source needs its own author-writable
   subtree (`@irc.res.*`), allow-listed alongside `tcp.res` when the
   handler lands. Names another head owns (`mail`, `http`, `cron`, …) are

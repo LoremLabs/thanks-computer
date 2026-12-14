@@ -50,6 +50,18 @@ type Drainer interface {
 	Drain(ctx context.Context) error
 }
 
+// Admitter is a handler that may turn a connection away before it is its
+// own: after the connect run has routed it, and before ServeConn. An
+// error closes the connection with nothing said on it. It is for a
+// handler whose node is the wrong place for this connection just now,
+// when there is another: where an edge keeps the client's connection
+// (RoutedConn.Park), the edge has not yet been told the connection
+// reached a handler, so it takes it, and the state it carries, to another
+// node. Admit must not act on rc.Resumed: only ServeConn does.
+type Admitter interface {
+	Admit(rc RoutedConn) error
+}
+
 // HandlerFactory builds a handler once, at Start, from the node's Env. An
 // error stops the node from starting, as a port it cannot bind does.
 type HandlerFactory func(pu *processor.Unit, env Env) (Handler, error)

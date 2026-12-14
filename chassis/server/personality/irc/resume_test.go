@@ -112,8 +112,10 @@ func (h *harness) whyNot() {
 }
 
 // serveOn gives a node the connection: new, or with what the node before
-// it released.
-func (hc *held) serveOn(srv *server, token, unread []byte) {
+// it released. false: the node turned it away before taking it, as the
+// head lets a handler do (tcp.Admitter), and it is still the edge's to
+// take elsewhere.
+func (hc *held) serveOn(srv *server, token, unread []byte) bool {
 	conn := &heldConn{Conn: hc.edge, pre: unread}
 	_ = hc.edge.SetReadDeadline(time.Time{})
 	handed := false
@@ -131,6 +133,9 @@ func (hc *held) serveOn(srv *server, token, unread []byte) {
 			return nil
 		},
 	}
+	if srv.Admit(rc) != nil {
+		return false
+	}
 	go func() {
 		_ = srv.ServeConn(hc.h.ctx, rc)
 		if handed {
@@ -140,6 +145,7 @@ func (hc *held) serveOn(srv *server, token, unread []byte) {
 		_ = hc.edge.Close() // the head closes a connection nobody released
 		close(hc.ended)
 	}()
+	return true
 }
 
 // wasReleased waits for the node to hand the connection back.
@@ -155,12 +161,12 @@ func (hc *held) wasReleased() {
 }
 
 // resumeOn gives the next node what the last one released.
-func (hc *held) resumeOn(srv *server) {
+func (hc *held) resumeOn(srv *server) bool {
 	hc.t.Helper()
 	hc.mu.Lock()
 	token, unread := hc.token, hc.unread
 	hc.mu.Unlock()
-	hc.serveOn(srv, token, unread)
+	return hc.serveOn(srv, token, unread)
 }
 
 // move hands the client from a node that is stopping to another.

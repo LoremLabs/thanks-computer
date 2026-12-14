@@ -685,6 +685,12 @@ func (tcp *TCPController) serve(c *connection) {
 		return
 	}
 	tcp.pin(c, res)
+	if a, ok := c.handler.(Admitter); ok {
+		if err := a.Admit(tcp.routedConn(c)); err != nil {
+			tcp.decided(c, "turned away")
+			return
+		}
+	}
 	tcp.decided(c, "accepted")
 	if c.custody != nil {
 		// The edge learns the connection reached a handler: before this,

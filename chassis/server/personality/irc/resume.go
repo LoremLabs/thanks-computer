@@ -250,6 +250,11 @@ func (c *client) release(unread []byte, tooLong bool) {
 		_ = c.srv.kv.Delete(ctx, c.rc.Tenant, clusterNS, resumeKey(hash))
 		return
 	}
+	if c.evening.Load() && !c.srv.draining.Load() {
+		// Handed on so that another node has it: this one turns it away
+		// if it comes straight back (rebalance.go).
+		c.srv.sentOn(hash)
+	}
 	if err := c.rc.Release([]byte(token), unread); err != nil {
 		c.log.Info("irc: ending a connection that couldn't be handed on", zap.String("why", "release: "+err.Error()))
 		_ = c.srv.kv.Delete(ctx, c.rc.Tenant, clusterNS, resumeKey(hash))

@@ -3,10 +3,13 @@ package irc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/loremlabs/thanks-computer/chassis/server/personality/tcp"
 )
 
 // Evening out: a node that holds more than its share hands connections on.
@@ -33,9 +36,17 @@ import (
 // the slack, for rebalanceAfter without a break, it hands on the excess,
 // a few a second, and looks again next time. The wait is longer than the
 // pause between nodes in a rolling restart, so a restart half done is not
-// evened out. Where a connection lands is the edge's upstream's choice,
-// not this node's: one that comes straight back is carried on here
-// (takeBack), and counted again.
+// evened out.
+//
+// Where a connection lands is the edge's upstream's choice, not this
+// node's, and a load balancer that doesn't count connections sends as
+// many back as it sends on. So for a few seconds (moveRefuse) the node
+// turns away a connection it has just handed on (Admit), before the head
+// has said it reached a handler: the edge dials again, and it lands on
+// another node. Only for those few seconds, and only its own: if there
+// is nowhere else, the connection comes home and is carried on here
+// (takeBack), and a connection another node hands on, stopping or not,
+// is never turned away.
 //
 // A node that goes on serving can't hand a connection on the way one
 // that is stopping does, by saying nothing: it would go on writing
@@ -142,6 +153,41 @@ func (n *network) settled(id string) {
 	s := n.setConnLocked(n.away, id, nil)
 	n.mu.Unlock()
 	n.show([]show{s})
+}
+
+// sentOn notes a ticket this node made for a connection it handed on to
+// even things out.
+func (s *server) sentOn(hash string) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for h, until := range s.sent {
+		if !now.Before(until) {
+			delete(s.sent, h)
+		}
+	}
+	s.sent[hash] = now.Add(s.cfg.moveRefuse)
+}
+
+var errOwnTicket = errors.New("irc: this node has just handed that connection on")
+
+var _ tcp.Admitter = (*server)(nil)
+
+// Admit turns away a connection this node handed on moments ago to even
+// things out (tcp.Admitter): the point was for another node to have it.
+// The ticket is not read, and stays good.
+func (s *server) Admit(rc tcp.RoutedConn) error {
+	if rc.Resumed == nil || s.draining.Load() {
+		return nil
+	}
+	hash := linkHash(string(rc.Resumed))
+	s.mu.Lock()
+	until, ok := s.sent[hash]
+	s.mu.Unlock()
+	if ok && s.now().Before(until) {
+		return errOwnTicket
+	}
+	return nil
 }
 
 // ---- who is serving

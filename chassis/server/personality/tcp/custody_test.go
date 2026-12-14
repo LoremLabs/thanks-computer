@@ -34,6 +34,19 @@ type keeper struct {
 	conns map[string]RoutedConn
 	ended sync.WaitGroup
 	seen  chan RoutedConn // each connection as it arrives
+
+	// away, while set, turns connections away before they are taken
+	// (Admitter), and asked counts the times it was asked.
+	away  atomic.Bool
+	asked atomic.Int32
+}
+
+func (k *keeper) Admit(rc RoutedConn) error {
+	k.asked.Add(1)
+	if k.away.Load() {
+		return errors.New("not here, not now")
+	}
+	return nil
 }
 
 func (k *keeper) ServeConn(ctx context.Context, rc RoutedConn) error {
@@ -364,6 +377,48 @@ func TestCustodyMovesAConnectionBetweenNodes(t *testing.T) {
 	_ = client.Close()
 	if err := <-done; err != nil {
 		t.Errorf("the edge's holder ended with %v", err)
+	}
+}
+
+// TestHandlerTurnsAConnectionAway — a handler may turn a connection away
+// after the connect run and before it is its own (Admitter): the
+// connection is closed with nothing said, the edge is not told it reached
+// a handler, so it may take it elsewhere, and ServeConn never sees it.
+func TestHandlerTurnsAConnectionAway(t *testing.T) {
+	var runs atomic.Int32
+	h := newHarness(t, keeperListener, nil, func(*event.Envelope) event.DispatchResult {
+		runs.Add(1)
+		return inKeeper(verdict("", ""))
+	})
+	k := lastKeeper()
+	k.away.Store(true)
+	c, r := dial(t, h.addr)
+	if _, err := c.Write(custodyHeader(t, []byte("ticket"))); err != nil {
+		t.Fatal(err)
+	}
+	expectEOF(t, r)
+	if runs.Load() != 1 || k.asked.Load() != 1 {
+		t.Errorf("%d runs and asked %d times, want the connect run and one asking", runs.Load(), k.asked.Load())
+	}
+	select {
+	case rc := <-k.seen:
+		t.Errorf("a connection turned away was served: %+v", rc)
+	default:
+	}
+
+	// The same connection, tried again once the handler will have it.
+	k.away.Store(false)
+	c, r = dial(t, h.addr)
+	if _, err := c.Write(custodyHeader(t, []byte("ticket"))); err != nil {
+		t.Fatal(err)
+	}
+	frame(t, r, edgeproxy.FrameAccepted)
+	if rc := <-k.seen; string(rc.Resumed) != "ticket" {
+		t.Errorf("the handler was given %q", rc.Resumed)
+	}
+	_ = edgeproxy.WriteFrame(c, edgeproxy.FrameData, []byte("one\n"))
+	if s := frame(t, r, edgeproxy.FrameData); s != "1 one\n" {
+		t.Errorf("got %q", s)
 	}
 }
 

@@ -127,12 +127,19 @@ func (h *harness) run(raw string) event.DispatchResult {
 // each time it is released.
 func (h *harness) dialEdge(name string, heads ...*head) (*testClient, *atomic.Int32) {
 	h.t.Helper()
+	return h.dialEdgeVia(name, func(dial int) *head { return heads[min(dial, len(heads)-1)] })
+}
+
+// dialEdgeVia is dialEdge with the edge's upstream as a function: the
+// head each of the client's dials reaches, counted from 0.
+func (h *harness) dialEdgeVia(name string, upstream func(dial int) *head) (*testClient, *atomic.Int32) {
+	h.t.Helper()
 	var dials, moved atomic.Int32
 	holder := &edgeproxy.Holder{
 		Retry: 10 * time.Millisecond,
 		Moved: func(time.Duration) { moved.Add(1) },
 		Dial: func(ctx context.Context, state []byte) (net.Conn, error) {
-			to := heads[min(int(dials.Add(1))-1, len(heads)-1)]
+			to := upstream(int(dials.Add(1)) - 1)
 			var d net.Dialer
 			conn, err := d.DialContext(ctx, "tcp", to.addr)
 			if err != nil {
@@ -276,5 +283,60 @@ func TestHeldConnectionSpeaksAsItsNodeStops(t *testing.T) {
 			t.Fatalf("the edge moved alice's connection %d times, want once", moved.Load())
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestHeldConnectionsEvenOut — the path whole, for evening out. Everyone
+// is on one node of two, behind an edge whose upstream doesn't count: it
+// sends every other connection back to the node that handed it on. That
+// node turns those away at the head, the edge dials again, and one round
+// leaves the two nodes even, with everyone connected and nobody the
+// wiser.
+func TestHeldConnectionsEvenOut(t *testing.T) {
+	h, nodes := newEvenHarness(t, evenSettings, 2)
+	a, b := nodes[0], nodes[1]
+	heads := []*head{h.startHead(a), h.startHead(b)}
+	const people = 16
+	var clients []*testClient
+	var ears []*ear
+	var moved []*atomic.Int32
+	for i := range people {
+		nick := fmt.Sprintf("user%02d", i)
+		// Its first dial reaches node a; after that they alternate, a first.
+		c, n := h.dialEdgeVia(nick, func(dial int) *head { return heads[max(dial-1, 0)%2] })
+		c.signIn(nick, h.token(nick, "pause"))
+		c.join("#lobby")
+		clients, ears, moved = append(clients, c), append(ears, c.listen()), append(moved, n)
+	}
+	before := h.runs("LOGIN", "JOIN", "QUIT")
+	for i := 0; here(a) != people/2 || here(b) != people/2; i++ {
+		if i > 1000 {
+			t.Fatalf("ended with %d and %d, want %d each", here(a), here(b), people/2)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(4 * h.cfg.rebalanceAfter)
+	if na, nb := here(a), here(b); na != people/2 || nb != people/2 {
+		t.Errorf("didn't stay even: %d and %d", na, nb)
+	}
+	total := 0
+	for _, n := range moved {
+		total += int(n.Load())
+	}
+	if total != people/2 {
+		t.Errorf("the edge moved %d connections, want %d", total, people/2)
+	}
+
+	clients[0].send("PRIVMSG #lobby :roll call")
+	for i, e := range ears[1:] {
+		e.hears(t, clients[i+1].name, "user00!user00@user/user00 PRIVMSG #lobby :roll call")
+	}
+	for i, e := range ears {
+		if bad := e.with(" QUIT ", " PART ", "ERROR", " 001 "); len(bad) > 0 {
+			t.Errorf("%s heard %q", clients[i].name, bad)
+		}
+	}
+	if after := h.runs("LOGIN", "JOIN", "QUIT"); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Errorf("the stack was run for evening out: %v, then %v", before, after)
 	}
 }

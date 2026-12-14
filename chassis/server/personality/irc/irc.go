@@ -77,6 +77,7 @@ type settings struct {
 	rebalanceEvery time.Duration // how often it looks
 	rebalancePace  time.Duration // the pause between two it hands on
 	moveHold       time.Duration // how long a connection handed on stays listed here
+	moveRefuse     time.Duration // how long this node turns away one it handed on itself
 
 	surfaceRecheck time.Duration // how often a shared room's members are re-read (surface.go); 0: the default
 }
@@ -87,6 +88,7 @@ func clusterDefaults(s *settings) {
 	s.resyncEvery, s.syncRetry, s.settle = 5*time.Minute, time.Second, time.Second
 	s.snapTTL, s.snapEvery = 24*time.Hour, 6*time.Hour
 	s.rebalanceEvery, s.rebalancePace, s.moveHold = 30*time.Second, 200*time.Millisecond, resumeTTL
+	s.moveRefuse = 5 * time.Second
 }
 
 func parseSettings(conf config.Config) (settings, error) {
@@ -158,6 +160,10 @@ type server struct {
 	mu      sync.Mutex
 	nets    map[string]*network // by tenant
 	clients map[*client]struct{}
+	// sent are the tickets this node made for connections it handed on to
+	// even things out, by the token's hash, each until it would take the
+	// connection back (rebalance.go).
+	sent map[string]time.Time
 }
 
 func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
@@ -237,6 +243,7 @@ func newServer(log *zap.Logger, cfg settings, env tcp.Env, v verifier) *server {
 		accts: accounts{kv: env.KV, now: now}, topics: topics{kv: env.KV}, kv: env.KV,
 		logs: env.Notebook, now: now, start: now(),
 		nets: map[string]*network{}, clients: map[*client]struct{}{},
+		sent: map[string]time.Time{},
 	}
 }
 
