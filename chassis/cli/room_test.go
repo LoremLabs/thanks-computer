@@ -29,7 +29,7 @@ func TestRunRoomPipe(t *testing.T) {
 	t.Setenv("TXCO_HOME", t.TempDir())
 	var got []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/tenants/default/rooms/bot/messages" {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/tenants/default/rooms/pipe/messages" {
 			http.NotFound(w, r)
 			return
 		}
@@ -66,7 +66,8 @@ func TestRunRoomPipe(t *testing.T) {
 	defer func() { os.Stdin = old }()
 
 	var out, errb bytes.Buffer
-	if code := runRoom([]string{"--room", "bot", "--addr", srv.URL}, &out, &errb); code != 0 {
+	// No --room: a program's lines go to the room "pipe".
+	if code := runRoom([]string{"--addr", srv.URL}, &out, &errb); code != 0 {
 		t.Fatalf("exit = %d, want 0; stderr %q", code, errb.String())
 	}
 	if want := "echo: {\"a\":1}\necho: last\n"; out.String() != want {

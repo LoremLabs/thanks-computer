@@ -74,6 +74,7 @@ txco ui dev                                 # open the dev admin UI
 | `txco serve` | Boot the chassis ([runtime reference](./serve.md)) |
 | `txco dev` | The dev loop: boots your `txco.yaml` apps + an ephemeral chassis, watches `OPS/*.txcl`, the files they [`&include`](./txcl/txcl.md#including-files--include) and compute `.js/.ts` files, re-applies on save. Registers a keyless [`dev` profile](#local-dev-no-key-required) for the chassis. Flags below |
 | `txco demo` | Ephemeral chassis + browser playground with a guided curriculum (build/web/mail/async/mcp tracks) |
+| `txco pipe [<dir>] [--room <name>]` | A workspace's `_room` stack as a program: each stdin line a room message, each reply a stdout line, on a chassis of its own ([rooms](./protocols/room.md#from-a-program-one-line-in-one-line-out)) |
 | `txco init <stack>` | Scaffold `OPS/<stack>/…`; `--from github:…\|oci:…\|dir:…` scaffolds from a template |
 | `txco doctor` | Diagnose local setup: home dir, profile, keys, chassis reachability, version sync (`--offline` skips remote checks) |
 
@@ -240,7 +241,7 @@ is a package on the default registry ([sharing stacks](../packages.md)).
 | `txco version` / `update check` / `upgrade` | Version info / check / self-update |
 | `txco completion <shell>` | bash/zsh/fish completion script |
 | `txco plugin` | List external `txco-<name>` plugins (kubectl convention) |
-| `txco room [--room <name>] <message>` (also `thanks …`) | Send a message to a room: it becomes an `@src == "room"` event that runs through the tenant's `_room` stack like any other (default room: `general`); with no message, the live feed ([rooms](./protocols/room.md)) |
+| `txco room [--room <name>] <message>` (also `thanks …`) | Send a message to a room: it becomes an `@src == "room"` event that runs through the tenant's `_room` stack like any other (default room: `general`); with no message, the live feed ([rooms](./protocols/room.md)), or, from a pipe, each line a message to the room `pipe` and each reply a line |
 
 ## Environment
 

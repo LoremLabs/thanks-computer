@@ -2893,6 +2893,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	surfaceLim := surface.Limits{
 		Asks: conf.SurfaceAsks, PerAccount: conf.SurfaceWatchConns, DayBytes: int64(conf.SurfaceDayBytes), Rate: conf.SurfaceRate,
 		Input: conf.SurfaceInput,
+		Self:  conf.SurfaceSelf,
 	}
 	if v := strings.TrimSpace(conf.SurfaceMaxAge); v != "" {
 		d, derr := time.ParseDuration(v)

@@ -66,10 +66,11 @@ func surfaceTicketKey(hash string) string { return "surface." + hash }
 
 func (c *client) surfaceCmd(m ircmsg.Message) error {
 	verb := strings.ToUpper(param(m, 0))
-	if verb == "LIST" {
+	self := param(m, 1) == selfMark // with your own account, not a room (surface_self.go)
+	if verb == "LIST" && !self {
 		return c.surfaceList(param(m, 1))
 	}
-	if verb != "SHARE" && verb != "WATCH" {
+	if verb != "SHARE" && verb != "WATCH" && verb != "LIST" {
 		if verb == "" {
 			c.fail("SURFACE", "NEED_MORE_PARAMS", "Missing parameters")
 			return nil
@@ -90,6 +91,12 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 	if !hub.Ask(c.net.tenant, c.account) {
 		c.fail("SURFACE", "TOO_MANY", verb, "Too many requests to share or watch; try again in a few minutes")
 		return nil
+	}
+	if self {
+		if verb == "LIST" {
+			return c.surfaceSelfList()
+		}
+		return c.surfaceSelf(verb, param(m, 2))
 	}
 	doc, ok := c.roomFor("SURFACE", verb, param(m, 1))
 	if !ok {
@@ -210,6 +217,10 @@ func (c *client) surfaceList(name string) error {
 // nodes. A frame the relay loses is made up for by SURFACE LIST, which a
 // client asks as it joins.
 func (g surfaceGrants) Shared(grant surface.Grant, on bool) {
+	if isSelfRoom(grant.Room) {
+		g.selfShared(grant, on)
+		return
+	}
 	s := g.s
 	if n := s.existing(grant.Tenant); n != nil {
 		n.surfaceShared(grant.Room, grant.Gen, grant.Account, on)
@@ -224,6 +235,12 @@ func (g surfaceGrants) Shared(grant surface.Grant, on bool) {
 // generation of it, that account began sharing a screen there, or
 // stopped.
 func (n *network) surfaceShared(folded string, gen int64, account string, on bool) {
+	if isSelfRoom(folded) {
+		// Not a room: the account's own (surface_self.go), told by a node
+		// the share isn't on.
+		n.surfaceSelfShared(account, strings.TrimPrefix(folded, selfMark), on)
+		return
+	}
 	n.mu.Lock()
 	ch := n.channels[folded]
 	n.mu.Unlock()
@@ -307,6 +324,12 @@ func (g surfaceGrants) member(ctx context.Context, grant surface.Grant) (bool, e
 
 // memberIn is member, and the room's mode as it is now.
 func (g surfaceGrants) memberIn(ctx context.Context, grant surface.Grant) (ok bool, mode string, err error) {
+	if isSelfRoom(grant.Room) {
+		// An account's own: it is the only member, and what it watches
+		// is its own. While the node allows it at all.
+		hub := g.s.surf
+		return hub != nil && hub.Self() && (grant.Verb != surface.VerbWatch || grant.Of == grant.Account), "", nil
+	}
 	doc, found, err := g.s.network(grant.Tenant).room(ctx, grant.Room)
 	if err != nil {
 		return false, "", err
@@ -318,6 +341,12 @@ func (g surfaceGrants) memberIn(ctx context.Context, grant surface.Grant) (ok bo
 }
 
 func (g surfaceGrants) Watch(ctx context.Context, grant surface.Grant, gone func(reason string)) (func(), error) {
+	if isSelfRoom(grant.Room) {
+		// Nobody can be removed from their own account: there is nothing
+		// to watch for. The grant still runs its time (Limits.MaxAge), and
+		// is asked for again then.
+		return func() {}, nil
+	}
 	w := &surfaceWatch{g: grant, gone: gone}
 	ws := &g.s.watches
 	ws.add(g.s, w)

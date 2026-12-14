@@ -53,6 +53,7 @@ type share struct {
 
 	// Typing (hand.go).
 	inputFrom string    // the watcher whose input the publisher will hear
+	handsAll  bool      // and every watcher's hands, not only that one's
 	inq       [][]byte  // what it typed, waiting for the publisher
 	handq     [][]byte  // its words about the handover, which go first
 	notes     allowance // the notes the publisher may send

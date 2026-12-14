@@ -28,10 +28,15 @@ import (
 // From the publisher:
 //
 //	{"type":"open","to":id}             whose input it will hear: one watcher's, or (no id) nobody's
+//	{"type":"open","to":id,"hands":true}  and the hands of every watcher, not only that one's
 //	{"type":"note","to":id,"data":…}    for that watcher alone, which gets {"type":"note","data":…}
 //
 // What a watcher sends while it isn't the one named is dropped on the
-// publisher's node. Nothing here is kept or sent twice: a message over an
+// publisher's node; unless the publisher asked for every watcher's hands,
+// when a hand from any of them is passed on, and still no input but the
+// named one's. That is for a share whose watchers may each ask for the
+// keyboard unprompted (a screen shared with one's own account), where
+// the publisher can't name who will ask before they have. Nothing here is kept or sent twice: a message over an
 // allowance, or for a queue that is full, is gone, and it is for the two
 // ends to notice (they number what they send).
 const (
@@ -73,8 +78,9 @@ type upDoc struct {
 
 // noteDoc is a note, between hubs.
 type noteDoc struct {
-	To   string `json:"to"`
-	Data string `json:"data"`
+	To    string `json:"to"`
+	Data  string `json:"data"`
+	Hands bool   `json:"hands"` // an open's: hear every watcher's hands
 }
 
 // handControl is the publisher's open or note.
@@ -93,9 +99,15 @@ func (s *share) handControl(typ string, data []byte) error {
 	}
 	if typ == "open" {
 		if m.To != s.inputFrom {
-			// What the one named before sent, and wasn't read, is nobody's.
-			s.inputFrom, s.inq, s.handq = m.To, nil, nil
+			// What the one named before sent, and wasn't read, is nobody's:
+			// but a hand from anyone, where every watcher's are heard, is
+			// still the publisher's to read.
+			s.inputFrom, s.inq = m.To, nil
+			if !s.handsAll || !m.Hands {
+				s.handq = nil
+			}
 		}
+		s.handsAll = m.Hands
 		return nil
 	}
 	if !s.notes.take(1, noteRate, noteBurst, s.hub.now()) {
@@ -200,9 +212,10 @@ func (w *Sub) typed(hand bool, data []byte) error {
 }
 
 // inputLocked queues, for the publisher, what the watcher called id sent,
-// if id is the one the publisher named and there is room.
+// if id is the one the publisher named (or it is a hand, and the
+// publisher hears every watcher's) and there is room.
 func (s *share) inputLocked(id string, hand bool, data string) {
-	if id == "" || id != s.inputFrom {
+	if id == "" || (id != s.inputFrom && !(hand && s.handsAll)) {
 		return
 	}
 	typ, q, room := "input", &s.inq, s.hub.lim.InputQueue

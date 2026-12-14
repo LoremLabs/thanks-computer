@@ -284,3 +284,60 @@ func TestTypingAcrossNodes(t *testing.T) {
 	a.deliver(Message{Kind: MsgInput, Tenant: pub.s.tenant, Share: pub.s.id, From: "b", Data: up})
 	pr.silent(t, 50*time.Millisecond)
 }
+
+// TestHandsFromAnyone: a publisher that asks for every watcher's hands
+// hears a hand from any of them, named or not, and still no input but
+// the named one's. One that doesn't ask hears as before. Naming another
+// watcher then keeps the hands that were waiting, and drops the input.
+func TestHandsFromAnyone(t *testing.T) {
+	h := newHub(t, newMemStore(), "a", typing(Limits{}))
+	pub, pr := sealedShare(t, h)
+	if tw := pr.told(t, 0); tw.Type != "watchers" {
+		t.Fatalf("told %+v", tw)
+	}
+	pat := keyed(t, h, pub, pr, "pat")
+	sam := keyed(t, h, pub, pr, "sam")
+	rp, rs := read(pat), read(sam)
+	rp.until(t, "pat's box", isKeyMsg)
+	rs.until(t, "sam's box", isKeyMsg)
+
+	// As it was: nobody named, nothing heard, a hand included.
+	say(t, sam, "hand", `{"type":"hand","data":"take"}`)
+	pr.silent(t, 50*time.Millisecond)
+
+	// Every watcher's hands, and nobody's input.
+	say(t, pub, "open", `{"type":"open","hands":true}`)
+	say(t, sam, "input", `{"type":"input","data":"not-heard"}`)
+	say(t, sam, "hand", `{"type":"hand","data":"sam-asks"}`)
+	if got := pr.heard(t); !strings.Contains(got, `"type":"hand"`) || !strings.Contains(got, `"sam-asks"`) || !strings.Contains(got, sam.id) {
+		t.Fatalf("heard %s, want sam's hand", got)
+	}
+	// sam is named: its input is heard now, and pat's hand still is, and
+	// pat's input still isn't.
+	say(t, pub, "open", `{"type":"open","to":"`+sam.id+`","hands":true}`)
+	say(t, pat, "input", `{"type":"input","data":"pat-typed"}`)
+	say(t, sam, "input", `{"type":"input","data":"sam-typed"}`)
+	if got := pr.heard(t); !strings.Contains(got, `"sam-typed"`) {
+		t.Fatalf("heard %s, want sam's input", got)
+	}
+	say(t, pat, "hand", `{"type":"hand","data":"pat-asks"}`)
+	if got := pr.heard(t); !strings.Contains(got, `"pat-asks"`) || !strings.Contains(got, pat.id) {
+		t.Fatalf("heard %s, want pat's hand", got)
+	}
+
+	// A hand waiting when another is named is kept; input waiting isn't.
+	pub.s.mu.Lock()
+	pub.s.inputLocked(sam.id, false, "stale-input")
+	pub.s.inputLocked(sam.id, true, "kept-hand")
+	pub.s.mu.Unlock()
+	say(t, pub, "open", `{"type":"open","to":"`+pat.id+`","hands":true}`)
+	if got := pr.heard(t); !strings.Contains(got, `"kept-hand"`) {
+		t.Fatalf("heard %s, want the hand that was waiting", got)
+	}
+	pr.silent(t, 50*time.Millisecond)
+
+	// Asked for no longer: only the named one's.
+	say(t, pub, "open", `{"type":"open","to":"`+pat.id+`"}`)
+	say(t, sam, "hand", `{"type":"hand","data":"too-late"}`)
+	pr.silent(t, 50*time.Millisecond)
+}

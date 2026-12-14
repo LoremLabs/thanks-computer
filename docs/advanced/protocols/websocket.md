@@ -381,6 +381,32 @@ byte 1   kind bits: 0x01 full screen | 0x02 its first part | 0x04 its last | 0x0
 What is sealed, how, and what that does and doesn't protect is the
 client's to say: for pause, its `docs/0017-screen-share-encryption.md`.
 
+**With yourself** (`--surface-self`, off by default;
+`chassis/server/personality/irc/surface_self.go`). An account may share
+a screen with its own other connections and nobody else. It is asked for
+over IRC like a room's share, with `@` where the room would be and an id
+the client made for that screen (two runs of 16 hex digits):
+
+| Asked | Answered, to that account's connections only |
+|---|---|
+| `SURFACE SHARE @ <id>` | `SURFACE TICKET @ share <id> <token> <seconds>`, then `SURFACE SHARING @ <id>` once it is up |
+| `SURFACE WATCH @ <id>` | `SURFACE TICKET @ watch <id> <token> <seconds>`, or `FAIL SURFACE NOT_SHARING WATCH @ <id>` |
+| `SURFACE LIST @` | `SURFACE SHARING @ <id>` for each one up, then `SURFACE END @` |
+
+- The ticket names the room `@<id>`, which no room can be called. The
+  hub hashes a room's name and never reads it, so it carries the share
+  as any other, and one account may have several at once.
+- Only the same account is given a ticket to watch, and there is no
+  member to be removed, so nothing ends the grant but its time
+  (`--surface-max-age`), when it is asked for again.
+- The tenant's rules are asked with `self` true, `room` false and no
+  `private`, so rules that allow screens in private rooms and deny the
+  rest deny this until they say otherwise.
+- This proves a connection is signed in as the account, and nothing
+  about which of its machines it is. Which connections are given the
+  screen's key is decided by the one sharing, from keys the server never
+  holds: for pause, its `docs/0020-your-own-machines.md`.
+
 **Typing** (`--surface-input`, off by default; `chassis/surface/hand.go`).
 The publisher of a sealed share may hand its keyboard to one watcher.
 What that watcher types goes to the publisher, and the publisher's notes
@@ -393,6 +419,7 @@ frame type here is refused as unknown, and `watchers` doesn't say
 |---|---|
 | chassis → publisher | `watchers` gains `"input":true`: it may hand its keyboard over |
 | publisher → chassis | `{"type":"open","to":"<id>"}`: the one watcher it will hear from; with no `to`, nobody |
+| publisher → chassis | `{"type":"open","to":"<id>","hands":true}`: the same, and a `hand` from any watcher is passed on, not only that one's. For a share whose watchers may each ask for the keyboard unprompted. An `input` is still passed on only from the one named |
 | watcher → chassis | `{"type":"input","data":"…"}`: what it typed. `{"type":"hand","data":"…"}`: its word about the handover (taking it, giving it back) |
 | chassis → publisher | `{"type":"input","from":"<id>","data":"…"}` and `{"type":"hand","from":"<id>","data":"…"}`, each kind in the order sent, a `hand` before any `input` that is waiting |
 | publisher → chassis | `{"type":"note","to":"<id>","data":"…"}` |

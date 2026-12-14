@@ -20,6 +20,12 @@ import (
 // landing room keeps `thanks "…"` working before anyone names a room.
 const defaultRoom = "general"
 
+// pipeRoom is the room a program's lines go to when --room is omitted:
+// `program | thanks`, and txco pipe. A program talks in a room of its own,
+// apart from the one people type into, so a stack's rules can tell the two
+// apart by @room.name without anyone naming a room.
+const pipeRoom = "pipe"
+
 // runRoom routes `txco room ...` — and `thanks ...`, which is the same binary
 // dispatched by argv[0] (see chassis/app.roomAlias).
 //
@@ -45,18 +51,23 @@ func runRoom(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	room := strings.TrimSpace(*roomName)
-	if room == "" {
-		room = defaultRoom
-	}
 	// Flags come first; everything after them is the message (`thanks --room
 	// support "why did ticket 184 fail?"`).
 	msg := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	piped := msg == "" && !isTerminal(os.Stdin)
+	room := strings.TrimSpace(*roomName)
+	switch {
+	case room != "":
+	case piped:
+		room = pipeRoom
+	default:
+		room = defaultRoom
+	}
 	if msg == "" {
 		// No message → the interactive feed (render room activity + read
 		// stdin) on a terminal; from a pipe, each line is a message and each
 		// reply a line (roomPipe).
-		if !isTerminal(os.Stdin) {
+		if piped {
 			return roomPipe(rf.client(), room, os.Stdin, stdout, stderr)
 		}
 		return runRoomInteractive(rf, room, stdout, stderr)
@@ -236,15 +247,16 @@ the same tenant, capability, audit, and fuel checks as any other inlet.
   thanks --room support "why did ticket 184 fail?"   # one-shot send
   txco room --room dns "acme.com is not propagating"
   thanks --room support                              # live feed; type to send, Ctrl-D to leave
-  program | thanks --room bot                        # each line a message, each reply a line
+  program | thanks                                   # each line a message, each reply a line
 
 From a pipe, each line of stdin is a message, sent once the one before it
 has been answered; each reply is written to stdout as it comes, and a
 message nothing answers writes nothing. A stack that answers a program
-answers in one line, as EMIT .text = &to_json(...) does.
+answers in one line, as EMIT .text = &to_json(...) does. A program's
+lines go to the room "pipe" unless --room names another.
 
 Flags:
-  --room <name>     Room to post to (default: general)
+  --room <name>     Room to post to (default: general; from a pipe, pipe)
   --tenant <slug>   Tenant (defaults to your profile's tenant)
   --profile <name>  Signing profile
   --addr <url>      Chassis admin endpoint (else your profile's chassis)

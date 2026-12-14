@@ -3,7 +3,7 @@ package cli
 // `txco pipe [<dir>]` — a workspace's _room stack as a program, one line in
 // and one line out. It boots a chassis of its own, with only the admin head
 // (where the room inlet is) on a free port, loads the workspace's _room
-// stack and no other, and then does what `thanks --room R` does from a pipe
+// stack and no other, and then does what `thanks` does from a pipe
 // (roomPipe): each line of stdin is a room message, an `@src == "room"`
 // event for `_room`, and each reply is a line of stdout. When stdin ends, so
 // does the chassis. Started on a workspace whose _room it has already
@@ -13,7 +13,8 @@ package cli
 // chat bot (`pause bot -- txco pipe ./mybot`), a filter in a shell pipeline —
 // with no `txco dev` in another terminal, no profile, and no hosted tenant.
 // The same stack runs unchanged on a tenant: `txco push` it there, and use
-// `thanks --room R` in place of `txco pipe`.
+// `thanks` in place of `txco pipe`. Both send a program's lines to the room
+// "pipe" (pipeRoom) unless --room names another.
 //
 // stdout carries replies and nothing else. What the chassis says goes to
 // <dir>/.txco/pipe/chassis.log; its state (KV, notebooks) is kept in
@@ -44,7 +45,7 @@ import (
 func runPipe(args []string, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("pipe", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
-	room := fs.String("room", defaultRoom, "the room each line is a message to: @room.name in the rules")
+	room := fs.String("room", pipeRoom, "the room each line is a message to: @room.name in the rules")
 	keep := fs.Bool("keep-data", true, "keep the chassis's state in <dir>/.txco/pipe/ between runs; false: a scratch directory, removed at the end")
 	fs.Usage = func() {
 		banner.PrintLogo(stderr)
@@ -61,7 +62,8 @@ port, with the _room stack and no other, and stops it when stdin ends.
   pause bot -- txco pipe ./mybot         # rules answer a chat bot
 
 stdout carries only replies; the chassis's log is <dir>/.txco/pipe/chassis.log.
-The same stack runs on a tenant with `+"`thanks --room <name>`"+` reading the pipe.
+Lines go to the room "pipe" unless --room names another. The same stack
+runs on a tenant with `+"`thanks`"+` reading the pipe in place of txco pipe.
 
 Flags:
 `)

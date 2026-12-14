@@ -60,6 +60,12 @@ type Limits struct {
 	InputRate  int  // characters of input one watcher's connection may send a second, on average
 	InputBurst int  // and at once
 	InputQueue int  // inputs that may wait for the publisher
+
+	// Self says an account may share a screen with itself: with its own
+	// other connections and nobody else. It is whoever grants shares that
+	// acts on it (the IRC personality); the hub carries such a share as it
+	// does any other.
+	Self bool
 }
 
 func (l Limits) withDefaults() Limits {
@@ -275,6 +281,10 @@ func (h *Hub) SetGrants(g Grants) {
 	h.grants = g
 	h.mu.Unlock()
 }
+
+// Self reports whether an account may share a screen with itself here
+// (Limits.Self).
+func (h *Hub) Self() bool { return h.lim.Self }
 
 // Grants is what SetGrants installed, or nil.
 func (h *Hub) Grants() Grants {

@@ -22,6 +22,40 @@ Over the admin API, a message is `POST /v1/tenants/{tenant}/rooms/{room}/message
 and the feed is `GET /v1/tenants/{tenant}/rooms/{room}/stream` (server-sent events).
 Any member of the tenant may post to and read its rooms.
 
+## From a program: one line in, one line out
+
+From a pipe, `thanks` takes each line of stdin as a message, and writes each reply
+as a line of stdout. A message nothing answers writes nothing; one that fails is
+said on stderr, and the next goes on. Messages go one at a time: each is sent once
+the one before it has been answered.
+
+```sh
+program | thanks | other-program
+```
+
+A program's lines go to the room `pipe` unless `--room` names another, so they stay
+apart from `general`, where people type, and a stack's rules tell the two apart by
+`@room.name` without anyone naming a room.
+
+A stack that answers a program answers in one line: `EMIT .text = &to_json(...)`
+does. A program can send JSON the same way, a line at a time, and a rule parses it:
+`EMIT .msg = &try_json(@room.text)` hands it to the scopes after.
+
+`txco pipe [<dir>]` does the same with no tenant at all. It starts a chassis of its
+own (only the admin head, where the room inlet is, on a free port), loads the
+workspace's `_room` stack and no other, and stops the chassis when stdin ends:
+
+```sh
+echo hello | txco pipe examples/room-hello         # echo: hello
+```
+
+stdout carries only replies; the chassis's log and state are in
+`<dir>/.txco/pipe/` (`--keep-data=false` for a scratch directory instead). It
+answers within about a second the first time and after an edit, and within a fifth
+of a second otherwise. The same stack runs on a tenant unchanged: `txco push _room`
+it there and read the pipe with `thanks`. pause's chat bots are
+built this way (`pause bot -- txco pipe ./mybot`).
+
 ## The event
 
 The chassis routes every room message to the tenant's `_room/0`; no hostname binding
