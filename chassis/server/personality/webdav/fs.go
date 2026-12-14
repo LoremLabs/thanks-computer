@@ -64,15 +64,22 @@ func (f *fs) dest(ctx context.Context, p string) (target, error) {
 	if p != f.pr.prefix && !strings.HasPrefix(p, f.pr.prefix+"/") {
 		return target{}, webdav.NewHTTPError(http.StatusForbidden, errOutsidePrefix)
 	}
+	// Nothing is copied or moved INTO the drive as it was (snapshot.go).
+	if f.c.snapshotOf(f.pr, p).under {
+		return target{}, errSnapshotWrite()
+	}
 	return f.at(ctx, p)
 }
 
 func (f *fs) Stat(ctx context.Context, name string) (*webdav.FileInfo, error) {
+	if f.snapshotRoot(name) {
+		return f.c.snapshotRootInfo(f.pr), nil
+	}
 	t, err := f.at(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	res, found, err := f.c.store.Stat(ctx, t.coll.ID, t.rel)
+	res, found, err := f.c.statFor(ctx, f.pr, t)
 	if err != nil {
 		return nil, wrap(err)
 	}
@@ -86,11 +93,14 @@ func (f *fs) Stat(ctx context.Context, name string) (*webdav.FileInfo, error) {
 }
 
 func (f *fs) Open(ctx context.Context, name string) (io.ReadCloser, error) {
+	if f.snapshotRoot(name) {
+		return nil, wrap(chdrive.ErrIsDirectory)
+	}
 	t, err := f.at(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	rc, _, err := f.c.store.Open(ctx, t.coll.ID, t.rel)
+	rc, err := f.c.openFor(ctx, f.pr, t)
 	if err != nil {
 		return nil, wrap(err)
 	}
@@ -104,11 +114,14 @@ func (f *fs) Open(ctx context.Context, name string) (io.ReadCloser, error) {
 // drive, or a folder on the way to one — in place of anything of the
 // collection's own at or below their names.
 func (f *fs) ReadDir(ctx context.Context, name string, recursive bool) ([]webdav.FileInfo, error) {
+	if f.snapshotRoot(name) {
+		return f.snapshotList(ctx)
+	}
 	t, err := f.at(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	dir, found, err := f.c.store.Stat(ctx, t.coll.ID, t.rel)
+	dir, found, err := f.c.statFor(ctx, f.pr, t)
 	if err != nil {
 		return nil, wrap(err)
 	}
@@ -126,12 +139,19 @@ func (f *fs) ReadDir(ctx context.Context, name string, recursive bool) ([]webdav
 	}
 	links := f.pr.coll.Links
 	own := t.own() && len(links) > 0 && (t.norm != "" || strings.Trim(t.rel, "/") == "")
+	// The top of the principal's own drive, as it is now, in a collection
+	// that keeps: `.snapshot` is listed there (snapshot.go), in place of
+	// any row of that name. Never inside a snapshot.
+	top := t.own() && f.pr.at.IsZero() && f.pr.coll.Keep > 0 && strings.Trim(t.rel, "/") == ""
 	if found {
-		rows, err := f.c.store.List(ctx, t.coll.ID, chdrive.ListOpts{Path: t.rel, Recursive: recursive})
+		rows, err := f.c.listFor(ctx, f.pr, t, recursive)
 		if err != nil {
 			return nil, wrap(err)
 		}
 		for _, r := range rows {
+			if top && (r.Path == snapshotDir || strings.HasPrefix(r.Path, snapshotDir+"/")) {
+				continue // the folder of the head's own is in its place
+			}
 			if own {
 				if _, _, _, hidden := links.Resolve(r.Path); hidden {
 					continue // a link is in its place
@@ -139,6 +159,9 @@ func (f *fs) ReadDir(ctx context.Context, name string, recursive bool) ([]webdav
 			}
 			out = append(out, *f.info(t, r))
 		}
+	}
+	if top {
+		out = append(out, *f.c.snapshotRootInfo(f.pr))
 	}
 	if !own {
 		return out, nil
@@ -156,7 +179,9 @@ func (f *fs) ReadDir(ctx context.Context, name string, recursive bool) ([]webdav
 		if err != nil {
 			continue // linked to nothing (yet): not shown
 		}
-		root, ok, err := f.c.store.Stat(ctx, lt.coll.ID, "")
+		// As of the request's time when it has one: a linked drive that
+		// does not reach back that far is not shown.
+		root, ok, err := f.c.statFor(ctx, f.pr, lt)
 		if err != nil || !ok {
 			continue
 		}

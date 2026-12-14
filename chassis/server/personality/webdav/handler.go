@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/emersion/go-webdav"
 	"go.uber.org/zap"
@@ -34,8 +36,13 @@ type principal struct {
 	// prefix is the mount prefix this REQUEST used — the bare one, or the
 	// one that names the collection (mountPrefix). Every rel/href on the
 	// request reads it, so a session's URLs stay in the form the client
-	// mounted with.
+	// mounted with. A request for the drive as it was at a time
+	// (snapshot.go) has that time's folder at its end.
 	prefix string
+	// at is the time a request reads the drive as of: zero for the drive
+	// as it is. Set for a read below `.snapshot/<time>`, and for nothing
+	// else: every read of the store then goes through its as-of form.
+	at time.Time
 }
 
 type ctxKeyPrincipal struct{}
@@ -82,6 +89,23 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The drive as it was (snapshot.go). Judged here, before the method
+	// switch, because PUT and LOCK never reach the fs: nothing under
+	// `.snapshot` is changed by anyone, and a read below `.snapshot/<time>`
+	// becomes a read of the drive at that time.
+	if sr := c.snapshotOf(pr, r.URL.Path); sr.under {
+		if !readMethod(r.Method) {
+			http.Error(w, errSnapshotReadOnly.Error(), http.StatusForbidden)
+			return
+		}
+		if sr.name != "" {
+			if !sr.ok || sr.prefix == "" {
+				http.Error(w, errSnapshotName.Error(), http.StatusNotFound)
+				return
+			}
+			pr.at, pr.prefix = sr.at, sr.prefix
+		}
+	}
 	// A read-only credential lists and fetches. Everything else is refused
 	// here, before any handler: 403 and not 401, because the password is
 	// right and asking for it again would only make a client prompt.
@@ -107,7 +131,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// budget the deadline from the file's size before the library
 		// streams it.
 		if t, err := c.resolve(ctx, pr, r.URL.Path); err == nil {
-			if res, found, err := c.store.Stat(ctx, t.coll.ID, t.rel); err == nil && found && !res.IsDir() {
+			if res, found, err := c.statFor(ctx, pr, t); err == nil && found && !res.IsDir() {
 				_ = http.NewResponseController(w).SetWriteDeadline(c.now().Add(bodyBudget(res.Size)))
 			}
 		}
@@ -424,7 +448,7 @@ func (c *Controller) servePut(w http.ResponseWriter, r *http.Request, pr princip
 // storeStatus maps a drive error to the WebDAV status it answers with.
 func storeStatus(err error) int {
 	switch {
-	case errors.Is(err, chdrive.ErrNotFound):
+	case errors.Is(err, chdrive.ErrNotFound), errors.Is(err, chdrive.ErrNoPast):
 		return http.StatusNotFound
 	case errors.Is(err, chdrive.ErrNoParent), errors.Is(err, chdrive.ErrNotDirectory):
 		return http.StatusConflict
@@ -450,4 +474,30 @@ func serveStoreError(w http.ResponseWriter, err error) {
 		msg = "store temporarily unavailable"
 	}
 	http.Error(w, msg, code)
+}
+
+// statFor, listFor and openFor are the three reads of the store, as of the
+// request's time when it has one (snapshot.go).
+func (c *Controller) statFor(ctx context.Context, pr principal, t target) (chdrive.Resource, bool, error) {
+	if pr.at.IsZero() {
+		return c.store.Stat(ctx, t.coll.ID, t.rel)
+	}
+	return c.store.StatAt(ctx, t.coll.ID, t.rel, pr.at)
+}
+
+func (c *Controller) listFor(ctx context.Context, pr principal, t target, recursive bool) ([]chdrive.Resource, error) {
+	if pr.at.IsZero() {
+		return c.store.List(ctx, t.coll.ID, chdrive.ListOpts{Path: t.rel, Recursive: recursive})
+	}
+	// One level: the head refuses PROPFIND Depth infinity before this.
+	return c.store.ListAt(ctx, t.coll.ID, t.rel, pr.at)
+}
+
+func (c *Controller) openFor(ctx context.Context, pr principal, t target) (io.ReadCloser, error) {
+	if pr.at.IsZero() {
+		rc, _, err := c.store.Open(ctx, t.coll.ID, t.rel)
+		return rc, err
+	}
+	rc, _, err := c.store.OpenAt(ctx, t.coll.ID, t.rel, pr.at)
+	return rc, err
 }
