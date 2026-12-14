@@ -142,6 +142,33 @@ type RoutedConn struct {
 	// is billed on the connection's next event (see meter). Costs follow
 	// docs/advanced/fuel.md: 1 fuel ≈ 100µs of chassis work.
 	AddFuel func(fuel int64)
+
+	// Custody. Something in front of the head may hold the client's socket
+	// itself, and be able to hand this connection on to another node when
+	// this one stops, without the client reconnecting. Then Park and
+	// Release are set; on a connection nobody holds they are nil, and a
+	// handler ends it in its protocol's words, as before.
+	//
+	// Park asks for the client's input to stop. Conn.Read then returns
+	// ErrParked once every byte the client had sent has been read, so the
+	// handler knows where the stream stands. It may be called from any
+	// goroutine, and more than once.
+	//
+	// Release hands the connection back, and is the last thing a handler
+	// does with it: state is what the next handler needs to carry on
+	// (opaque to the head and to whoever holds the socket; a handler
+	// keeps it small, a reference to what it stored), and unread is what
+	// was read but not acted on, part of a line or more, which the next
+	// handler reads first. After an error the connection is closed, as it
+	// is when a handler returns without releasing.
+	Park    func(ctx context.Context) error
+	Release func(state, unread []byte) error
+
+	// Resumed is the state the handler before this one released: this
+	// connection is one a client already holds. nil on a new connection.
+	// It has passed through whoever holds the socket, so a handler treats
+	// it as a claim to check, not a fact.
+	Resumed []byte
 }
 
 // RouteStamp is a connection's pinned route: what `_txc.route.*` carries
@@ -176,6 +203,10 @@ var (
 	ErrRunTimeout = errors.New("response timeout")
 	ErrRunFailed  = errors.New("run failed")
 )
+
+// ErrParked is what Conn.Read returns after RoutedConn.Park: the client's
+// input has stopped, and every byte of it has been read.
+var ErrParked = errors.New("parked")
 
 // DeniedError is the admission gate refusing one event (a suspended
 // tenant, a rate limit). The handler says so in its protocol's words and

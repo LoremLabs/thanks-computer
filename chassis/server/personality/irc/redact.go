@@ -260,7 +260,9 @@ func (cv *convo) redactLocked(e notebook.Entry) {
 	}
 	id := msgid(cv.id, cv.gen, d.Seq)
 	for _, m := range cv.net.clientsOf(cv.a, cv.b) {
-		m.sendRedact(d.By, d.sentTo(cv.a, cv.b), id, e.At, "")
+		if m.hearsDM(cv.id) {
+			m.sendRedact(d.By, d.sentTo(cv.a, cv.b), id, e.At, "")
+		}
 	}
 }
 

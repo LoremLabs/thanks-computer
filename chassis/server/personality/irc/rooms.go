@@ -1131,23 +1131,36 @@ func (ch *channel) modeLocked(e notebook.Entry) {
 	if json.Unmarshal(e.Data, &md) != nil {
 		return
 	}
-	params := []string{ch.name, md.Mode}
+	params, ok := ch.modeParams(md)
+	if !ok {
+		return
+	}
 	switch md.Mode {
 	case "+i":
 		ch.private = true
 	case "-i":
 		ch.private = false
-	case "+b", "-b":
-		if md.Target == "" {
-			return
-		}
-		params = append(params, banMask(md.Target))
-	default:
-		return
 	}
 	for m := range ch.members {
 		m.sendFrom(md.By, "MODE", params...)
 	}
+}
+
+// modeParams is a mode change as MODE says it; false for one this node
+// doesn't know.
+func (ch *channel) modeParams(md modeDoc) ([]string, bool) {
+	params := []string{ch.name, md.Mode}
+	switch md.Mode {
+	case "+i", "-i":
+	case "+b", "-b":
+		if md.Target == "" {
+			return nil, false
+		}
+		params = append(params, banMask(md.Target))
+	default:
+		return nil, false
+	}
+	return params, true
 }
 
 // banMask is how a ban on an account is written: its nick, from

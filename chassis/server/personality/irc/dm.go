@@ -104,7 +104,7 @@ func (cv *convo) deliverLocked(e notebook.Entry) {
 	}
 	id := msgid(cv.id, cv.gen, e.Seq)
 	for _, m := range cv.net.clientsOf(cv.a, cv.b) {
-		if s.Conn == m.rc.RID && !m.has(capEchoMessage) {
+		if !m.hearsDM(cv.id) || !m.hears(s) {
 			continue
 		}
 		m.sendSaid(s.To, e, s, id, "")

@@ -77,12 +77,32 @@ type client struct {
 	log  *zap.Logger
 	host string // the server's name, as this connection reaches it
 
+	// id names the connection to the network: in what the other nodes are
+	// told of it, and on what it says. It is its connect run's rid, or,
+	// for a connection another node handed on, the one it had there
+	// (resume.go). Set before anyone else can see the connection.
+	id string
+
 	out      chan []byte   // the send queue
 	done     chan struct{} // closed when the connection is ending
 	doneOnce sync.Once
 	wrote    sync.WaitGroup
 	ended    chan struct{}          // closed when ServeConn returns
 	kicked   atomic.Pointer[string] // why the node is ending the connection (Drain)
+
+	// Handing the connection on to another node (resume.go). detached and
+	// handed are the reader's; flushed is the writer's, read once it has
+	// ended.
+	detached bool // out of its channels and conversations already
+	handed   bool // released: another node carries the session on
+	flushed  bool // the writer ended with nothing left to send
+
+	// dms, while dmsOn, are the only conversations that deliver to this
+	// connection: one being released or resumed hears each conversation up
+	// to an exact seq, or from one (resume.go).
+	dmMu  sync.Mutex
+	dmsOn bool
+	dms   map[string]struct{}
 
 	caps atomic.Uint32 // read by others
 
@@ -108,7 +128,7 @@ func newClient(s *server, ctx context.Context, rc tcp.RoutedConn) *client {
 		host = "irc.thanks.computer"
 	}
 	return &client{
-		srv: s, ctx: ctx, rc: rc, host: host,
+		srv: s, ctx: ctx, rc: rc, host: host, id: rc.RID,
 		log:      s.log.With(zap.String("rid", rc.RID)),
 		out:      make(chan []byte, s.cfg.sendQ),
 		done:     make(chan struct{}),
@@ -123,6 +143,12 @@ func (c *client) serve() error {
 	c.wrote.Add(1)
 	go c.writer()
 	defer c.finish()
+
+	// A connection another node handed on carries its session on from
+	// where that node left it, or is ended (resume.go).
+	if c.rc.Resumed != nil && !c.resume(c.rc.Resumed) {
+		return nil
+	}
 
 	r := bufio.NewReaderSize(c.rc.Conn, 4096)
 	registerBy := c.srv.now().Add(c.srv.cfg.registerTimeout)
@@ -142,10 +168,15 @@ func (c *client) serve() error {
 			c.bye(*why)
 			return nil
 		}
-		line, tooLong, err := readLine(r)
+		line, tooLong, rest, err := readLine(r)
 		if err != nil {
 			var ne net.Error
 			switch {
+			case errors.Is(err, tcp.ErrParked):
+				// Every whole line the client sent has been answered:
+				// the session can be handed on (resume.go).
+				c.release(rest, tooLong)
+				return nil
 			case errors.As(err, &ne) && ne.Timeout():
 				switch {
 				case c.kicked.Load() != nil:
@@ -188,14 +219,22 @@ func (c *client) serve() error {
 			if errors.Is(err, errQuit) {
 				return nil
 			}
+			// The node began to stop before the stack could be asked
+			// about this line: it goes on with the session, unanswered
+			// (resume.go), where the connection can be handed on.
+			if errors.Is(err, tcp.ErrStopping) && c.handOnWith(r, line) {
+				return nil
+			}
 			return err
 		}
 	}
 }
 
 // readLine reads one line without its CRLF. A line longer than maxLine is
-// read to its end and reported as tooLong.
-func readLine(r *bufio.Reader) (line string, tooLong bool, err error) {
+// read to its end and reported as tooLong. With an error, rest is the
+// part of a line read before it, and tooLong says that part was already
+// past maxLine, so rest is not all of it.
+func readLine(r *bufio.Reader) (line string, tooLong bool, rest []byte, err error) {
 	var buf []byte
 	for {
 		chunk, err := r.ReadSlice('\n')
@@ -208,14 +247,14 @@ func readLine(r *bufio.Reader) (line string, tooLong bool, err error) {
 			continue
 		}
 		if err != nil {
-			return "", false, err
+			return "", tooLong, buf, err
 		}
 		break
 	}
 	if tooLong {
-		return "", true, nil
+		return "", true, nil, nil
 	}
-	return string(bytes.TrimRight(buf, "\r\n")), false, nil
+	return string(bytes.TrimRight(buf, "\r\n")), false, nil, nil
 }
 
 // handle answers one message. An error ends the connection.
@@ -879,7 +918,7 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 		c.shadow(typ, ch.name, ch.chanID, text) // sent, as far as the sender can tell (shadow.go)
 		return nil
 	}
-	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.rc.RID})
+	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.id})
 	var gen int64 // a room's log is written only at its generation (rooms.go)
 	if ch.room {
 		gen = ch.generation()
@@ -1001,7 +1040,7 @@ func (c *client) sayTo(cmd, target, text string) error {
 	if notice {
 		typ = typeNotice
 	}
-	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.rc.RID, To: peer})
+	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.id, To: peer})
 	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
 		Ref: cv.ref, Type: typ, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL,
 	})
@@ -1323,8 +1362,18 @@ func (c *client) bye(why string) {
 // stack's QUIT run, and the send queue flushed before the head closes the
 // socket.
 func (c *client) finish() {
+	if c.handed {
+		// Another node carries the session on (resume.go): nobody left,
+		// the stack hears no QUIT, and the socket is not this node's to
+		// say goodbye on.
+		c.doneOnce.Do(func() { close(c.done) })
+		c.wrote.Wait()
+		return
+	}
 	if c.registered {
-		c.leaveAll()
+		if !c.detached {
+			c.leaveAll()
+		}
 		facts := map[string]any{"cmd": "QUIT", "reason": c.why, "account": c.account, "nick": c.account}
 		_, _ = c.rc.Emit(c.ctx, tcp.Event{Facts: facts}) // after the fact; nothing it says can matter
 	}
@@ -1403,6 +1452,7 @@ func (c *client) writer() {
 						return
 					}
 				default:
+					c.flushed = true
 					return
 				}
 			}

@@ -22,7 +22,7 @@ func (c *client) shadow(typ, target, base, text string) {
 	if !c.has(capEchoMessage) {
 		return
 	}
-	s := said{Nick: c.account, Account: c.account, Text: text, Conn: c.rc.RID}
+	s := said{Nick: c.account, Account: c.account, Text: text, Conn: c.id}
 	c.sendSaid(target, notebook.Entry{At: c.srv.now(), Type: typ}, s, shadowID(base), "")
 }
 

@@ -254,6 +254,10 @@ func (s *server) shuttingDown() {
 // and waits for them to go. With a relay, the node says nothing about
 // them to the other nodes: its snapshot stands until its lease runs out,
 // so a client back on another node by then was never seen to leave.
+//
+// A connection whose socket something in front of the node holds is
+// handed on instead, at the same pace, and its client never reconnects
+// (resume.go).
 func (s *server) Drain(ctx context.Context) error {
 	s.shuttingDown()
 	if s.cl != nil {
@@ -274,7 +278,9 @@ func (s *server) Drain(ctx context.Context) error {
 		step = window / time.Duration(len(clients)-1)
 	}
 	for i, c := range clients {
-		c.kick("Server restarting")
+		if !c.park(ctx) {
+			c.kick("Server restarting")
+		}
 		if i < len(clients)-1 && step > 0 {
 			select {
 			case <-time.After(step):

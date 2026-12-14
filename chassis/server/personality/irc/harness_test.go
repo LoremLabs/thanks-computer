@@ -79,6 +79,8 @@ type harness struct {
 
 	rules atomic.Value // rules
 
+	saysWhy sync.Once // resume_test.go: a failed test is told why a connection wasn't handed on
+
 	mu     sync.Mutex
 	events []string // every event's facts, as JSON
 	fuel   atomic.Int64

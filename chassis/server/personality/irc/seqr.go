@@ -150,6 +150,81 @@ func (s *seqr) armFillLocked() {
 	}
 }
 
+// advanceLocked reads the log up to upTo and delivers it, with the lock
+// held: for a caller that needs delivery here to have reached a seq before
+// it goes on (resume.go). A seq the log no longer has is skipped, as
+// gapFill skips it. Delivery may have stopped by the time it returns.
+func (s *seqr) advanceLocked(ctx context.Context, upTo int64) error {
+	for s.next != 0 && s.next <= upTo {
+		req := notebook.ReadReq{Ref: s.ref, UpTo: upTo, Limit: 500}
+		if s.next > 1 {
+			req.After = notebook.Cursor{Generation: s.gen, Seq: s.next - 1}
+		}
+		res, err := s.srv.logs.Read(ctx, req)
+		if err != nil {
+			return err
+		}
+		for _, e := range res.Entries {
+			if e.Seq >= s.next && e.Seq <= upTo {
+				s.next = e.Seq
+				s.deliver(e)
+				if s.next == 0 {
+					return nil
+				}
+				s.next++
+			}
+		}
+		if res.Next.IsZero() {
+			if s.next <= upTo {
+				s.next = upTo + 1
+			}
+			break
+		}
+	}
+	if s.next != 0 {
+		s.flushLocked()
+	}
+	return nil
+}
+
+// errTooFarBehind is a log with more to read again than a resumed
+// connection is given (resume.go).
+var errTooFarBehind = errors.New("irc: too much was said to read again")
+
+// rereadLocked reads the log from the seq from up to what has been
+// delivered here, with the lock held, and hands each entry to say: for
+// one listener that is behind the others here (resume.go). It reads at
+// most max entries.
+func (s *seqr) rereadLocked(ctx context.Context, from int64, max int, say func(notebook.Entry)) error {
+	to := s.next - 1
+	if from < 1 {
+		from = 1
+	}
+	if to-from+1 > int64(max) {
+		return errTooFarBehind
+	}
+	for from <= to {
+		req := notebook.ReadReq{Ref: s.ref, UpTo: to, Limit: 500}
+		if from > 1 {
+			req.After = notebook.Cursor{Generation: s.gen, Seq: from - 1}
+		}
+		res, err := s.srv.logs.Read(ctx, req)
+		if err != nil {
+			return err
+		}
+		for _, e := range res.Entries {
+			if e.Seq >= from && e.Seq <= to {
+				say(e)
+				from = e.Seq + 1
+			}
+		}
+		if res.Next.IsZero() {
+			break
+		}
+	}
+	return nil
+}
+
 // catchUp reads what the log has beyond what was delivered: after the
 // relay may have lost frames, with nothing yet pending to show it.
 func (s *seqr) catchUp(ctx context.Context) {

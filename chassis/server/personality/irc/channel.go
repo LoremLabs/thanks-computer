@@ -79,7 +79,7 @@ func (s *server) existing(tenant string) *network {
 func (n *network) connect(ctx context.Context, c *client) {
 	n.mu.Lock()
 	n.conns[c.account]++
-	d := &connDoc{ID: c.rc.RID, Account: c.account}
+	d := &connDoc{ID: c.id, Account: c.account}
 	n.local[d.ID] = d
 	activating := !n.active
 	n.active = true
@@ -106,7 +106,7 @@ func (n *network) connect(ctx context.Context, c *client) {
 // is in.
 func (n *network) disconnect(c *client, why string) bool {
 	n.mu.Lock()
-	if d := n.local[c.rc.RID]; d != nil {
+	if d := n.local[c.id]; d != nil {
 		delete(n.local, d.ID)
 		n.changedLocked(d, true, why, false)
 	}
@@ -131,7 +131,7 @@ func (n *network) disconnect(c *client, why string) bool {
 func (n *network) joined(c *client, folded string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if d := n.local[c.rc.RID]; d != nil {
+	if d := n.local[c.id]; d != nil {
 		d.Channels = append(d.Channels, folded)
 		n.changedLocked(d, false, "", false)
 	}
@@ -142,7 +142,7 @@ func (n *network) joined(c *client, folded string) {
 func (n *network) parted(c *client, folded, why string, kick bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	d := n.local[c.rc.RID]
+	d := n.local[c.id]
 	if d == nil {
 		return
 	}
@@ -207,6 +207,14 @@ type channel struct {
 // one recorded after it is in the log past that point, so it reaches c.
 // Its mode, owner and topic are the record's when delivery starts here.
 func (n *network) join(ctx context.Context, c *client, name, mark string, rj *roomJoin) (*channel, error) {
+	return n.joinAt(ctx, c, name, mark, rj, nil)
+}
+
+// joinAt is join, or, with at, putting back a connection another node
+// handed on (resume.go): it was in the channel all along, so nobody
+// hears a JOIN, and it hears what the channel's log gained since at, then
+// only what else changed.
+func (n *network) joinAt(ctx context.Context, c *client, name, mark string, rj *roomJoin, at *resumeLog) (*channel, error) {
 	f := fold(name)
 	n.mu.Lock()
 	ch := n.channels[f]
@@ -289,10 +297,19 @@ func (n *network) join(ctx context.Context, c *client, name, mark string, rj *ro
 		}
 		since = doc.Members[c.account].Since
 	}
+	if at != nil {
+		if err := ch.catchUpLocked(ctx, c, since, at); err != nil {
+			return fail(err)
+		}
+	}
 	ch.members[c] = since
 	ch.accounts[c.account]++
 	n.joined(c, f)
 	ch.reconcileLocked(c.account)
+	if at != nil {
+		ch.sayChangedLocked(c, at)
+		return ch, nil
+	}
 	c.sendFrom(c.account, "JOIN", ch.name)
 	if ch.topic.Text != "" {
 		c.sendTopic(ch.name, ch.topic)
@@ -495,7 +512,7 @@ func (ch *channel) deliverLocked(e notebook.Entry) {
 	}
 	id := msgid(ch.chanID, ch.gen, e.Seq)
 	for m, since := range ch.members {
-		if e.Seq < since || (s.Conn == m.rc.RID && !m.has(capEchoMessage)) {
+		if e.Seq < since || !m.hears(s) {
 			continue
 		}
 		m.sendSaid(ch.name, e, s, id, "")
