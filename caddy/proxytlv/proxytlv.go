@@ -100,13 +100,15 @@ func (h *Handler) Handle(cx *layer4.Connection, next layer4.Handler) error {
 }
 
 // Header formats the PROXY v2 header for one connection. cs nil means the
-// client leg was not TLS: addresses only, no TLVs. Exported so the
-// receiving side can test against exactly what the edge writes.
-func Header(src, dst net.Addr, cs *tls.ConnectionState) ([]byte, error) {
+// client leg was not TLS: addresses only, no TLS TLVs. more are TLVs of the
+// caller's own, after those (proxy_custody's). Exported so the receiving
+// side can test against exactly what the edge writes.
+func Header(src, dst net.Addr, cs *tls.ConnectionState, more ...proxyproto.TLV) ([]byte, error) {
 	h := proxyproto.HeaderProxyFromAddrs(2, src, dst)
 	if h.TransportProtocol == proxyproto.UNSPEC {
 		return nil, fmt.Errorf("unsupported address pair %v → %v", src, dst)
 	}
+	var tlvs []proxyproto.TLV
 	if cs != nil {
 		ssl, err := tlvparse.PP2SSL{
 			Client: tlvparse.PP2_BITFIELD_CLIENT_SSL,
@@ -120,13 +122,15 @@ func Header(src, dst net.Addr, cs *tls.ConnectionState) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		tlvs := []proxyproto.TLV{ssl}
+		tlvs = append(tlvs, ssl)
 		if cs.ServerName != "" {
 			tlvs = append(tlvs, proxyproto.TLV{Type: proxyproto.PP2_TYPE_AUTHORITY, Value: []byte(cs.ServerName)})
 		}
 		if cs.NegotiatedProtocol != "" {
 			tlvs = append(tlvs, proxyproto.TLV{Type: proxyproto.PP2_TYPE_ALPN, Value: []byte(cs.NegotiatedProtocol)})
 		}
+	}
+	if tlvs = append(tlvs, more...); len(tlvs) > 0 {
 		if err := h.SetTLVs(tlvs); err != nil {
 			return nil, err
 		}

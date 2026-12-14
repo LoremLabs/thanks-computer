@@ -689,14 +689,25 @@ Flags:
 // runApply's push path so dev and apply share the same write model.
 // The legacy flat ImportOps endpoint is retired.
 func devApply(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, staticOnly bool, stdout, stderr io.Writer) error {
+	_, err := applyStacks(ctx, ws, resolved, staticOnly, true, stdout, stderr)
+	return err
+}
+
+// applyStacks is devApply's body, which says how many stacks it activated.
+// record says whether the workspace keeps track of what was pushed where
+// (.txco/<stack>.state.json, for the divergence check): txco dev's chassis
+// is the workspace's, and its admin UI may move ahead of the files; txco
+// pipe's is its own for one run, on a port of its own, so it records
+// nothing.
+func applyStacks(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, staticOnly, record bool, stdout, stderr io.Writer) (activated int, err error) {
 	dir := ws.Dir
 	out, builtComputes, cerr := resolveOpRefsColocated(ws.Ops, buildOpRefMap(resolved), dir, stderr)
 	if cerr != nil {
-		return cerr
+		return 0, cerr
 	}
 	for i := range out {
 		if _, err := txcl.Resonator(out[i].Txcl); err != nil {
-			return fmt.Errorf("parse error at %s (%s/%d/%s): %w",
+			return 0, fmt.Errorf("parse error at %s (%s/%d/%s): %w",
 				out[i].SourcePath, out[i].Stack, out[i].Scope, out[i].Name, err)
 		}
 	}
@@ -708,7 +719,7 @@ func devApply(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, 
 
 	c := client.New(resolved.AsClientTarget())
 	if err := uploadComputes(ctx, c, builtComputes, stdout, stderr); err != nil {
-		return err
+		return 0, err
 	}
 	keepSource := chassisKeepsComputeSource(ctx, c, builtComputes, stderr, "dev")
 	stacks, allStacks := devStacks(ws, out, staticOnly, stderr)
@@ -722,7 +733,7 @@ func devApply(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, 
 			Data: true, Derived: true, KeepSource: keepSource, Built: builtComputes, AllStacks: allStacks,
 		}))
 		if berr != nil {
-			return fmt.Errorf("%s: %w", stack, berr)
+			return activated, fmt.Errorf("%s: %w", stack, berr)
 		}
 		files := build.Files
 		localHash := build.Hash()
@@ -743,7 +754,10 @@ func devApply(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, 
 		}
 		if getErr == nil && st != nil && st.ActiveVersion != nil {
 			active := *st.ActiveVersion
-			saved, _ := state.Load(dir, stack, stateKeyFor(c))
+			var saved *state.State
+			if record {
+				saved, _ = state.Load(dir, stack, stateKeyFor(c))
+			}
 			if saved != nil && active > saved.VersionNumber {
 				fmt.Fprintf(stderr,
 					"[txco] %s: chassis active v%d is ahead of locally-pulled v%d — admin UI edits not pulled.\n",
@@ -761,11 +775,13 @@ func devApply(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, 
 					stack, active, localHash[:8])
 				// Refresh the local state pointer so subsequent restarts
 				// see the active number as the parent.
-				_ = state.Save(dir, stack, stateKeyFor(c), state.State{
-					VersionNumber:       active,
-					ParentVersionNumber: active,
-					ManifestHash:        vd.ManifestHash,
-				})
+				if record {
+					_ = state.Save(dir, stack, stateKeyFor(c), state.State{
+						VersionNumber:       active,
+						ParentVersionNumber: active,
+						ManifestHash:        vd.ManifestHash,
+					})
+				}
 				totalFiles += len(files)
 				skipped++
 				continue
@@ -776,14 +792,14 @@ func devApply(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, 
 		// current active version when one exists, otherwise start an
 		// empty draft. Mirrors runApply (apply.go:134).
 		if err := build.ensureResident(ctx, c, stdout, stderr); err != nil {
-			return fmt.Errorf("%s: %w", stack, err)
+			return activated, fmt.Errorf("%s: %w", stack, err)
 		}
 		versionNumber, err := c.CreateDraft(ctx, stack, "active")
 		if err != nil {
-			return fmt.Errorf("%s: create draft: %w", stack, err)
+			return activated, fmt.Errorf("%s: create draft: %w", stack, err)
 		}
 		if _, err := c.PutDraftFiles(ctx, stack, versionNumber, files); err != nil {
-			return fmt.Errorf("%s: put files for v%d: %w", stack, versionNumber, err)
+			return activated, fmt.Errorf("%s: put files for v%d: %w", stack, versionNumber, err)
 		}
 		// Pre-activate validation: surface parse / ref / graph errors
 		// before the pointer flips. The chassis already runs these on
@@ -805,16 +821,19 @@ func devApply(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, 
 			continue
 		}
 		if _, err := c.ActivateWith(ctx, stack, versionNumber, client.ActivateOpts{ExpectedActive: expectedActive}); err != nil {
-			return fmt.Errorf("%s: activate v%d: %w", stack, versionNumber, err)
+			return activated, fmt.Errorf("%s: activate v%d: %w", stack, versionNumber, err)
 		}
+		activated++
 		// Persist the new pointer so a future restart will skip when
 		// nothing changed, and so the divergence check has a baseline.
-		if err := state.Save(dir, stack, stateKeyFor(c), state.State{
-			VersionNumber:       versionNumber,
-			ParentVersionNumber: versionNumber,
-			ManifestHash:        localHash,
-		}); err != nil {
-			fmt.Fprintf(stderr, "[txco] %s: warn: save state: %v\n", stack, err)
+		if record {
+			if err := state.Save(dir, stack, stateKeyFor(c), state.State{
+				VersionNumber:       versionNumber,
+				ParentVersionNumber: versionNumber,
+				ManifestHash:        localHash,
+			}); err != nil {
+				fmt.Fprintf(stderr, "[txco] %s: warn: save state: %v\n", stack, err)
+			}
 		}
 		fmt.Fprintf(stdout, "[txco] %s v%d activated (%d files)\n", stack, versionNumber, len(files))
 		totalFiles += len(files)
@@ -824,7 +843,7 @@ func devApply(ctx context.Context, ws *localWorkspace, resolved ResolvedTarget, 
 	} else {
 		fmt.Fprintf(stdout, "[txco] applied %d stack(s), %d file(s)\n", len(stacks), totalFiles)
 	}
-	return nil
+	return activated, nil
 }
 
 // devWatchState holds the per-stack draft version_number that the
@@ -1194,8 +1213,15 @@ const devAttachListenAddr = ":8090"
 // here, never another parameter.
 type chassisOpts struct {
 	// Workspace is the directory the chassis runs in; its state lands under
-	// <Workspace>/.txco/dev.
+	// <Workspace>/.txco/dev, unless StateDir names another directory.
 	Workspace string
+	StateDir  string
+	// Personalities, if set, are the heads the chassis starts in place of
+	// the base ones (cron, web, admin, websocket); Heads still adds to them.
+	Personalities []string
+	// HealthEvery is how often to ask whether the chassis is up; every
+	// 500ms if 0.
+	HealthEvery time.Duration
 	// AdminAddr and WebAddr override the canonical :8081 and :8080.
 	AdminAddr, WebAddr string
 	Heads              devHeads
@@ -1254,7 +1280,10 @@ func startChassis(ctx context.Context, o chassisOpts) (adminURL, webURL string, 
 		}
 	}
 
-	devDir := filepath.Join(o.Workspace, ".txco", "dev")
+	devDir := o.StateDir
+	if devDir == "" {
+		devDir = filepath.Join(o.Workspace, ".txco", "dev")
+	}
 	dbDir := filepath.Join(devDir, "db")
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
 		return "", "", fmt.Errorf("mkdir %s: %w", dbDir, err)
@@ -1357,7 +1386,11 @@ func startChassis(ctx context.Context, o chassisOpts) (adminURL, webURL string, 
 
 	adminURL = "http://localhost" + adminAddr
 	webURL = "http://localhost" + webAddr
-	if err := devpkg.WaitHealthy(ctx, adminURL+"/healthz", 30*time.Second, 500*time.Millisecond); err != nil {
+	every := o.HealthEvery
+	if every == 0 {
+		every = 500 * time.Millisecond
+	}
+	if err := devpkg.WaitHealthy(ctx, adminURL+"/healthz", 30*time.Second, every); err != nil {
 		return "", "", fmt.Errorf("chassis health: %w", err)
 	}
 	return adminURL, webURL, nil
@@ -1426,6 +1459,9 @@ func chassisEnv(o chassisOpts, a chassisAddrs, devDir, schemaDir string, parent 
 	// until a stack accepts an upgrade, so dev turns it on by default; prod
 	// opts in via TXCO_PERSONALITIES.
 	heads = []string{"cron", "web", "admin", "websocket"}
+	if o.Personalities != nil {
+		heads = append([]string(nil), o.Personalities...)
+	}
 	if o.Heads.TCP {
 		heads = append(heads, "tcp")
 		env = append(env, "TXCO_TCP_LISTEN_ADDRS="+a.TCP)

@@ -2,7 +2,9 @@
 
 A [caddy-l4](https://github.com/mholt/caddy-l4) handler,
 `layer4.handlers.proxy_tlv`, for a Caddy that terminates TLS in front of a
-TCP service and needs to tell that service what it saw.
+TCP service and needs to tell that service what it saw. And a second,
+[`proxy_custody`](#proxy_custody-keep-the-client-when-the-upstream-restarts),
+which also keeps the client's connection when the upstream restarts.
 
 It writes one **PROXY protocol v2** header ahead of the client's stream:
 
@@ -60,12 +62,68 @@ options.
 The upstream must only accept this header from the edge's addresses; on
 the chassis that is the listener's `;proxy=CIDR|CIDR` list.
 
+## proxy_custody: keep the client when the upstream restarts
+
+With `proxy`, the client's connection lasts as long as the upstream's: a
+node that restarts disconnects everyone on it. `proxy_custody` keeps the
+client's connection itself. A node that is stopping hands each session
+back, the handler opens a connection to another node, and the client
+never reconnects. It is the edge's side of the chassis's
+[custody contract](../../docs/advanced/protocols/tcp.md#an-edge-that-keeps-the-clients-connection).
+
+It ends a route, in place of `proxy_tlv` and `proxy`, and writes the same
+header `proxy_tlv` does, with the contract's TLV:
+
+```caddyfile
+route {
+	tls
+	proxy_custody chassis.internal:16697
+}
+```
+
+```caddyfile
+proxy_custody {
+	upstream     chassis.internal:16697
+	wait         15s     # how long a released connection waits for a node
+	dial_timeout 5s
+	max_held     4000    # across every proxy_custody in the process; 0: no limit
+}
+```
+
+- **One upstream, a name that reaches whichever node is serving** (a load
+  balancer's, Flycast's). There is no node list and no health check: a
+  node that refuses a released connection is passed over, and the name is
+  dialled again.
+- **While a connection is between nodes** the client hears nothing and
+  its keepalive goes unanswered, so `wait` stays well under a client's
+  own timeout. Past it the client's connection is closed, and the client
+  reconnects, as it would have without this handler.
+- **Only the upstream's handler can hand a session on.** One that can't
+  ends the connection as before, and so does a node that dies: the
+  client reconnects.
+- **A config reload keeps held connections.** They belong to the handler
+  that took them, and `max_held` counts them across reloads.
+- **The upstream must speak the contract.** A chassis that doesn't know
+  the TLV closes the connection, so the chassis is deployed first.
+
+Metrics, on Caddy's registry: `caddy_layer4_proxy_custody_held`,
+`_moved_total`, `_parked_seconds` and `_ended_total{how}` (`closed`,
+`no_node`, `full`, `error`).
+
+Measured on one build, a plaintext route with 1,000 idle connections: about
+33 KB a connection, against about 58 KB for `proxy_tlv` + `proxy`.
+Measure on the machine it will run on before relying on that.
+
 ## Notes
 
 - A nested Go module on purpose: `xcaddy --with` resolves only this
   directory's `go.mod` (Caddy, caddy-l4, go-proxyproto), never the chassis's
   dependency graph. It imports nothing from `chassis/`. Tags take the
   nested-module form, `caddy/proxytlv/v0.1.0`.
+- `internal/edgeproxy` is therefore a copy of the chassis's own
+  `chassis/edgeproxy/custody.go` and `holder.go`: the contract's wire and
+  the edge's side of it. A test compares them. After changing either in
+  the chassis: `cp chassis/edgeproxy/{custody,holder}.go caddy/proxytlv/internal/edgeproxy/`.
 - Built against Caddy v2.11.4 and caddy-l4 v0.1.2, the pair the edge
   builds. xcaddy refuses a module that wants a newer Caddy than the one
   it builds, so this `go.mod` moves only when the edge's Caddy does.
@@ -88,3 +146,11 @@ The root `make test` runs this too. For a live check, point `upstream` at
 `openssl s_client -connect localhost:6697 -servername irc.example.test`:
 the dump starts with the v2 signature (`0d0a0d0a000d0a515549540a`) and
 carries the `0x20`, `0x02` and `0x01` TLVs.
+
+`proxy_custody` has a test that runs it inside a Caddy built with this
+module, through its upstream's node being replaced and a config reload.
+It is skipped unless there is one to run:
+
+```sh
+PROXYTLV_CADDY=/path/to/caddy go test -run TestRealCaddy ./...
+```

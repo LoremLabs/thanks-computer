@@ -135,6 +135,10 @@ func Dispatch(args []string, stdout, stderr io.Writer) (status int, ok bool) {
 		return runDev(rest, stdout, stderr), true
 	case "demo":
 		return runDemo(rest, stdout, stderr), true
+	case "pipe":
+		// A workspace's _room stack as a program, one line in and one out.
+		// See chassis/cli/pipe.go.
+		return runPipe(rest, stdout, stderr), true
 	case "sandbox":
 		// Start a program inside named sandboxes, opened with this command's
 		// own run grant. Runs inside a workspace; see chassis/cli/sandbox.go.
@@ -382,6 +386,7 @@ func printUsage(w io.Writer) {
 			{"serve", muted("Run the chassis server")},
 			{"dev", muted("Spawn apps + chassis, watch for changes (add --apply for startup push)")},
 			{"demo", muted("Boot a chassis and open the txcl demo in your browser")},
+			{"pipe [<dir>]", muted("A workspace's _room stack as a program: each stdin line a room message, each reply a stdout line")},
 		}},
 		{"Author & deploy", []row{
 			{"init <stack> [<dir>]", muted("Scaffold a local OPS/<stack>/.../ tree")},

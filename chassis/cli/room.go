@@ -27,7 +27,9 @@ const defaultRoom = "general"
 // TxCo event (`@src == "room"`) that enters the same rule engine as web, mail,
 // and cron — there is no privileged "assistant path." With a message it is a
 // one-shot send; with none, on a terminal, it opens the room's live feed and
-// reads messages from stdin (runRoomInteractive).
+// reads messages from stdin (runRoomInteractive); with none, from a pipe,
+// each line of stdin is a message, and each reply a line of stdout
+// (roomPipe).
 func runRoom(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "help" || args[0] == "-h" || args[0] == "--help") {
 		printRoomUsage(stdout)
@@ -52,12 +54,10 @@ func runRoom(args []string, stdout, stderr io.Writer) int {
 	msg := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if msg == "" {
 		// No message → the interactive feed (render room activity + read
-		// stdin). Requires a terminal; a non-TTY (piped) stdin with no message
-		// is a usage error rather than a hung read.
+		// stdin) on a terminal; from a pipe, each line is a message and each
+		// reply a line (roomPipe).
 		if !isTerminal(os.Stdin) {
-			fmt.Fprintln(stderr, `room: no message and stdin is not a terminal — pass a message, e.g. `+
-				"`thanks --room support \"why did ticket 184 fail?\"`")
-			return 2
+			return roomPipe(rf.client(), room, os.Stdin, stdout, stderr)
 		}
 		return runRoomInteractive(rf, room, stdout, stderr)
 	}
@@ -113,6 +113,44 @@ func roomSend(f roomFlags, room, text string, stdout, stderr io.Writer) int {
 	}
 	if t := strings.TrimSpace(resp.Text); t != "" {
 		fmt.Fprintln(stdout, t)
+	}
+	return 0
+}
+
+// roomPipeMax is the longest line roomPipe reads: one message.
+const roomPipeMax = 1 << 20
+
+// roomPipe sends each line of in to the room as a message, one after
+// another, and writes each reply to out as it comes: a program at either
+// end talks with the room's stack, one line in and one line out. A
+// message nothing answers writes nothing. One that fails is said on
+// stderr, and the next goes on. It ends with in. A reply is written as
+// the stack gave it, so a stack that answers a program answers in one
+// line: `EMIT .text = &to_json(...)` does.
+func roomPipe(c *client.Client, room string, in io.Reader, out, stderr io.Writer) int {
+	suffix := "/rooms/" + url.PathEscape(room) + "/messages"
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 0, 64*1024), roomPipeMax)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var resp roomMessageResp
+		if err := c.DoScoped(context.Background(), "POST", suffix, roomMessageReq{Text: line}, &resp); err != nil {
+			fmt.Fprintf(stderr, "room: %v\n", err)
+			continue
+		}
+		if t := strings.TrimSpace(resp.Text); t != "" {
+			if _, err := fmt.Fprintln(out, t); err != nil {
+				fmt.Fprintf(stderr, "room: %v\n", err)
+				return 1
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(stderr, "room: reading stdin: %v\n", err)
+		return 1
 	}
 	return 0
 }
@@ -198,6 +236,12 @@ the same tenant, capability, audit, and fuel checks as any other inlet.
   thanks --room support "why did ticket 184 fail?"   # one-shot send
   txco room --room dns "acme.com is not propagating"
   thanks --room support                              # live feed; type to send, Ctrl-D to leave
+  program | thanks --room bot                        # each line a message, each reply a line
+
+From a pipe, each line of stdin is a message, sent once the one before it
+has been answered; each reply is written to stdout as it comes, and a
+message nothing answers writes nothing. A stack that answers a program
+answers in one line, as EMIT .text = &to_json(...) does.
 
 Flags:
   --room <name>     Room to post to (default: general)

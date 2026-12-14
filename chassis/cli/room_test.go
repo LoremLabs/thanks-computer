@@ -2,6 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -19,28 +22,60 @@ func TestRunRoomUsage(t *testing.T) {
 	}
 }
 
-func TestRunRoomNoMessageNonTTY(t *testing.T) {
-	// No message + non-terminal stdin → a usage error, not a hung interactive
-	// read. Point stdin at a pipe so the test is deterministic regardless of
-	// how `go test` was launched.
-	rp, _, err := os.Pipe()
+func TestRunRoomPipe(t *testing.T) {
+	// No message + piped stdin → each line is a message, each reply a line
+	// of stdout; a message with no reply writes nothing, and a failed one is
+	// said on stderr without ending the rest.
+	t.Setenv("TXCO_HOME", t.TempDir())
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/tenants/default/rooms/bot/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("body: %v", err)
+		}
+		got = append(got, req.Text)
+		switch req.Text {
+		case "quiet":
+			_, _ = w.Write([]byte(`{"message_id":"m"}`))
+		case "fail":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte(`{"error":"room_timeout"}`))
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]string{"text": "echo: " + req.Text})
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	rp, wp, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rp.Close()
+	go func() {
+		_, _ = wp.WriteString("{\"a\":1}\n\nquiet\nfail\n  last  \n")
+		wp.Close()
+	}()
 	old := os.Stdin
 	os.Stdin = rp
 	defer func() { os.Stdin = old }()
 
 	var out, errb bytes.Buffer
-	code := runRoom([]string{"--room", "support"}, &out, &errb)
-	if code != 2 {
-		t.Fatalf("runRoom no-message exit = %d, want 2", code)
+	if code := runRoom([]string{"--room", "bot", "--addr", srv.URL}, &out, &errb); code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr %q", code, errb.String())
 	}
-	if !strings.Contains(errb.String(), "terminal") {
-		t.Fatalf("expected a non-terminal notice on stderr, got %q", errb.String())
+	if want := "echo: {\"a\":1}\necho: last\n"; out.String() != want {
+		t.Errorf("stdout %q, want %q", out.String(), want)
 	}
-	if out.Len() != 0 {
-		t.Fatalf("expected no stdout, got %q", out.String())
+	if want := []string{`{"a":1}`, "quiet", "fail", "last"}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	if !strings.Contains(errb.String(), "room:") {
+		t.Errorf("stderr %q, want the failed message said", errb.String())
 	}
 }
