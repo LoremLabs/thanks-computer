@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 
@@ -43,6 +44,18 @@ import (
 // ops never do. Like policy: passing it REPLACES all of them, `&object()`
 // clears them, absent leaves them alone. A link names a collection that
 // need not exist yet (the head shows nothing there until it does).
+//
+// `keep` (optional) is how long, in seconds, the collection keeps what it
+// was (drive/history.go): a WebDAV client can then read it as it was at a
+// time, under `.snapshot/<time>/`.
+//
+//	keep = 604800
+//
+// 0 turns it off and drops what was kept. Absent leaves it alone. The
+// chassis brings it down to --drive-history-max, so the answer's `keep` is
+// what was set, and `kept_from` is when the collection's past begins. A
+// chassis from before this ignores the argument and answers no `keep`,
+// which is how a stack tells. Passing the same value again changes nothing.
 func driveCollection(ctx context.Context, d driveDeps, in []byte) (event.Payload, error) {
 	tenant, meta, into, ep, ok := drivePrelude(ctx, d)
 	if !ok {
@@ -100,6 +113,19 @@ func driveCollection(ctx context.Context, d driveDeps, in []byte) (event.Payload
 		}
 		c = updated
 	}
+	if kr := gjson.GetBytes(meta, "keep"); kr.Exists() {
+		if kr.Type != gjson.Number || kr.Num < 0 || kr.Num != float64(int64(kr.Num)) {
+			return driveErr(into, "txco_drive_invalid_arg", "`keep` must be a whole number of seconds, 0 or more"), nil
+		}
+		updated, kerr := d.store.SetCollectionKeep(ctx, tenant, name, int64(kr.Num))
+		if kerr != nil {
+			if errors.Is(kerr, chdrive.ErrNotFound) {
+				return driveStoreErr(into, kerr), nil
+			}
+			return driveErr(into, "txco_drive_invalid_arg", kerr.Error()), nil
+		}
+		c = updated
+	}
 	out.Set(into+".id", c.ID)
 	out.Set(into+".name", c.Name)
 	out.Set(into+".sync_token", c.SyncToken)
@@ -111,6 +137,10 @@ func driveCollection(ctx context.Context, d driveDeps, in []byte) (event.Payload
 	}
 	if s := c.Links.String(); s != "" {
 		out.SetRaw(into+".links", s)
+	}
+	out.Set(into+".keep", c.Keep)
+	if c.Keep > 0 && !c.KeptFrom.IsZero() {
+		out.Set(into+".kept_from", c.KeptFrom.UTC().Format(time.RFC3339))
 	}
 	return event.Payload{Raw: out.String(), Type: event.JSON}, nil
 }

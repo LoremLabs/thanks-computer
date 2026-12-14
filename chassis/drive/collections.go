@@ -245,6 +245,82 @@ func (s *Store) ListCollections(ctx context.Context, tenant string) ([]Collectio
 	return out, rows.Err()
 }
 
+// SetCollectionKeep sets how long, in seconds, a collection keeps what it
+// was (history.go); 0 turns that off. It is brought down to
+// Limits.MaxHistorySeconds, so a stack asks and the operator bounds; the
+// collection it returns says what was set. A stack calls this on every
+// ensure, so the same value again changes nothing, and the collection's
+// past does not begin again.
+//
+//   - from 0: its past begins now, and every change so far is accounted for
+//     (hist_token).
+//   - raised: its past does not reach further back than it did. The states
+//     that ended more than the OLD keep ago may already be swept, so the
+//     past begins no earlier than that; the longer window fills as time
+//     passes.
+//   - lowered: nothing to do here. The horizon is counted from now.
+//   - to 0: its history goes, and its bytes at the next sweep.
+func (s *Store) SetCollectionKeep(ctx context.Context, tenant, name string, seconds int64) (Collection, error) {
+	if seconds < 0 {
+		return Collection{}, ErrBadKeep
+	}
+	if max := s.limits.MaxHistorySeconds; seconds > max {
+		seconds = max
+	}
+	tx, err := s.dialect.BeginWrite(ctx, s.db)
+	if err != nil {
+		return Collection{}, fmt.Errorf("drive: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	c, err := scanCollection(tx.QueryRowContext(ctx, s.rb(`
+		SELECT `+collectionCols+` FROM drive_collections
+		 WHERE tenant = ? AND name = ? AND deleted_at IS NULL`+lock(s)), tenant, strings.TrimSpace(name)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Collection{}, ErrNotFound
+	}
+	if err != nil {
+		return Collection{}, fmt.Errorf("drive: lock collection: %w", err)
+	}
+	if seconds == c.Keep {
+		return c, nil
+	}
+	// The collection's own stamp, as a change takes it: its past must not
+	// begin before a change that is already stamped.
+	now := s.stampFor(c.UpdatedAt)
+	switch {
+	case seconds == 0:
+		if _, err := tx.ExecContext(ctx, s.rb(`UPDATE drive_collections SET keep_seconds = 0, kept_from = '' WHERE id = ?`), c.ID); err != nil {
+			return Collection{}, fmt.Errorf("drive: set collection keep: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, s.rb(`DELETE FROM drive_history WHERE collection_id = ?`), c.ID); err != nil {
+			return Collection{}, fmt.Errorf("drive: clear collection history: %w", err)
+		}
+	case c.Keep == 0:
+		if _, err := tx.ExecContext(ctx, s.rb(`
+			UPDATE drive_collections SET keep_seconds = ?, kept_from = ?, hist_token = sync_token WHERE id = ?`), seconds, now, c.ID); err != nil {
+			return Collection{}, fmt.Errorf("drive: set collection keep: %w", err)
+		}
+	default:
+		from := fmtTime(c.KeptFrom)
+		if seconds > c.Keep {
+			if reach := fmtTime(parseTime(now).Add(-time.Duration(c.Keep) * time.Second)); reach > from {
+				from = reach
+			}
+		}
+		if _, err := tx.ExecContext(ctx, s.rb(`UPDATE drive_collections SET keep_seconds = ?, kept_from = ? WHERE id = ?`), seconds, from, c.ID); err != nil {
+			return Collection{}, fmt.Errorf("drive: set collection keep: %w", err)
+		}
+	}
+	got, err := scanCollection(tx.QueryRowContext(ctx, s.rb(`SELECT `+collectionCols+` FROM drive_collections WHERE id = ?`), c.ID))
+	if err != nil {
+		return Collection{}, fmt.Errorf("drive: reread collection: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return Collection{}, fmt.Errorf("drive: commit: %w", err)
+	}
+	return got, nil
+}
+
 // DeleteCollection soft-deletes the tenant's collection of that name and
 // tombstones its live resources. Refuses (ErrNotEmpty) when the collection
 // holds live resources unless force. Returns false (no error) when there is

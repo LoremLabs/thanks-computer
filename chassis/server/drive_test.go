@@ -534,3 +534,65 @@ func TestDriveCollectionLinksOp(t *testing.T) {
 		t.Fatalf("empty links did not clear: %s", out)
 	}
 }
+
+// The `keep` argument is how a stack tells a collection to keep what it
+// was. It follows policy and links: given, it is set; left out, it stays.
+// The answer says what was set, which a chassis from before it never does.
+func TestDriveCollectionKeepOp(t *testing.T) {
+	d := newDriveDeps(t, nil)
+	l := d.store.Limits()
+	l.MaxHistorySeconds = 3600
+	d.store.SetLimits(l)
+
+	out := callDrive(t, driveCollection, d, "acme", `{"name":"paris"}`)
+	if gjson.Get(out, "_drive.error").Exists() || !gjson.Get(out, "_drive.keep").Exists() || gjson.Get(out, "_drive.keep").Int() != 0 || gjson.Get(out, "_drive.kept_from").Exists() {
+		t.Fatalf("a new collection: %s", out)
+	}
+	out = callDrive(t, driveCollection, d, "acme", `{"name":"paris","keep":600}`)
+	from := gjson.Get(out, "_drive.kept_from").String()
+	if gjson.Get(out, "_drive.error").Exists() || gjson.Get(out, "_drive.keep").Int() != 600 || from == "" {
+		t.Fatalf("keep = 600: %s", out)
+	}
+	// Recorded by an op's own change: every writer records.
+	// The store's clock is stepped by hand: a state needs a second to have
+	// a length, and a test should not sleep for one.
+	clk := time.Now().UTC().Truncate(time.Second)
+	d.store.SetClock(func() time.Time { return clk })
+	for _, body := range []string{"one", "two!"} {
+		if out := callDrive(t, drivePut, d, "acme", `{"collection":"paris","path":"a.txt","value":"`+body+`","encoding":"utf8"}`); gjson.Get(out, "_drive.error").Exists() {
+			t.Fatalf("put: %s", out)
+		}
+		clk = clk.Add(10 * time.Second)
+	}
+	var n int
+	if err := d.store.DB().QueryRow(`SELECT COUNT(*) FROM drive_history WHERE cause = 'replaced' AND path = 'a.txt'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("an op's replace left %d ended states (%v)", n, err)
+	}
+	// A plain ensure, and the same value again, leave it and its beginning alone.
+	for _, meta := range []string{`{"name":"paris"}`, `{"name":"paris","keep":600}`} {
+		out = callDrive(t, driveCollection, d, "acme", meta)
+		if gjson.Get(out, "_drive.keep").Int() != 600 || gjson.Get(out, "_drive.kept_from").String() != from {
+			t.Fatalf("%s changed keep or its beginning: %s", meta, out)
+		}
+	}
+	// Above the operator's maximum: the answer says what was set.
+	out = callDrive(t, driveCollection, d, "acme", `{"name":"paris","keep":999999}`)
+	if gjson.Get(out, "_drive.keep").Int() != 3600 {
+		t.Fatalf("above the maximum: %s", out)
+	}
+	// Not a whole number of seconds, 0 or more.
+	for _, bad := range []string{`"600"`, `-1`, `1.5`, `true`, `{}`} {
+		out = callDrive(t, driveCollection, d, "acme", `{"name":"paris","keep":`+bad+`}`)
+		if gjson.Get(out, "_drive.error.code").String() != "txco_drive_invalid_arg" {
+			t.Errorf("keep = %s: %s", bad, out)
+		}
+	}
+	// Off.
+	out = callDrive(t, driveCollection, d, "acme", `{"name":"paris","keep":0}`)
+	if gjson.Get(out, "_drive.error").Exists() || gjson.Get(out, "_drive.keep").Int() != 0 || gjson.Get(out, "_drive.kept_from").Exists() {
+		t.Fatalf("keep = 0: %s", out)
+	}
+	if err := d.store.DB().QueryRow(`SELECT COUNT(*) FROM drive_history`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("keep = 0 left %d ended states (%v)", n, err)
+	}
+}

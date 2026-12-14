@@ -525,6 +525,8 @@ func Run(bi BuildInfo) int {
 				MaxFileBytes:       int64(conf.DriveMaxFileBytes),
 				MaxCollectionBytes: int64(conf.DriveMaxCollectionBytes),
 				MaxResources:       int64(conf.DriveMaxResources),
+				MaxHistorySeconds:  int64(conf.DriveHistoryMax),
+				MaxHistoryBytes:    int64(conf.DriveHistoryMaxBytes),
 			})
 			st.SetSinkErrorHandler(func(m chdrive.Mutation, err error) {
 				logger.Warn("drive mutation event not enqueued (the mutation stands)",

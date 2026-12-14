@@ -38,7 +38,9 @@ learns every change since, deletions included, in one page.
 Deleted resources leave a **tombstone** (their row with `deleted_at` set
 and a bumped `modseq`) for `--drive-tombstone-retention` (7 days) so a
 `since` listing can report the deletion; the path is free at once, and the
-bytes are reclaimed after `--drive-sweep-grace` regardless.
+bytes are reclaimed after `--drive-sweep-grace` regardless, unless the
+collection keeps what it was (below): then the bytes of a deleted or
+replaced file stay for as long as it keeps.
 
 ## Collections and accounts
 
@@ -73,7 +75,7 @@ collection is always addressed by `collection` (its name); a resource by
 
 | op | WITH | result |
 |---|---|---|
-| `drive/collection` | `name`; `remove` (+ `force` to remove a non-empty one); `policy` (what a CLIENT may do, by subtree — see below); `links` (other collections shown inside this one, each at a folder — see below) | `{id, name, sync_token, bytes_used, resource_count, created, policy?, links?}` or `{name, removed}` |
+| `drive/collection` | `name`; `remove` (+ `force` to remove a non-empty one); `policy` (what a CLIENT may do, by subtree — see below); `links` (other collections shown inside this one, each at a folder — see below); `keep` (how many seconds the collection keeps what it was — see below) | `{id, name, sync_token, bytes_used, resource_count, created, policy?, links?, keep, kept_from?}` or `{name, removed}` |
 | `drive/account` | `username`, `collection` (on create), `principal` (on create); `status` `active` \| `disabled` | `{username, created, principal, collection_id, collection, mount}` |
 | `drive/put` | `collection`, `path`; `from` XOR `value` XOR `from_sha` (a sha256 the tenant already holds in the blob store — streamed, not buffered, so the op cap does not apply); `encoding` `base64` (default) \| `utf8`; `content_type`; `if_match`, `if_none_match` (an etag, an RFC 7232 list of them, or `*`); `parents` (create missing ancestors) | `{resource_id, path, etag, size, created, noop, modseq}` — `noop` when the bytes were already there |
 | `drive/get` | `collection`; `path` XOR `resource_id`; `encoding` `base64` (default) \| `utf8` \| `auto`; `max_bytes` | `{resource_id, path, name, etag, size, content_type, modseq, content, encoding}` |
@@ -193,6 +195,68 @@ Client bookkeeping is exempt from `write`: a dot-file (`.DS_Store`, and the
 displays) is always allowed, or browsing a reserved folder in Finder would
 be a stream of error dialogs.
 
+## Keeping what a collection was
+
+A delete is final and a put over a file forgets the old bytes, unless the
+collection is told to keep:
+
+```
+WHEN …
+  WITH name = "paris",
+       keep = 604800,
+       into = "_drvcoll"
+  EXEC "txco://drive/collection"
+# → _drvcoll = {…, keep: 604800, kept_from: "2026-12-14T12:00:00Z"}
+```
+
+`keep` is a number of seconds. From then on the collection can be read
+**as it was at any second** of that window. Nothing is copied on a timer:
+each change records the state it ends, and a view of a time is put together
+when it is asked for. A drive nobody changes stores nothing more.
+
+| what a change ends | what is recorded | what it holds |
+|---|---|---|
+| a put over a file | the old version | the old bytes |
+| a delete (a file, or a folder with everything in it) | each of them | the files' bytes |
+| a move | the path it left | nothing: the bytes are the live file's |
+| a move or copy that overwrites | what was at the destination | its bytes |
+
+Every writer records, a stack's ops and a WebDAV client alike, because a
+view of the past is only right if every change is in it. A live file keeps
+its `resource_id` through all of it, and `drive/list since` never shows a
+kept version.
+
+- **Given again, it changes nothing.** A stack sets it on every ensure;
+  the collection's past does not begin again. Left out, it stays as it is.
+- **`kept_from` is when the collection's past begins**: when it was first
+  told to keep. A time before it is refused. It moves forward when `keep`
+  is raised long after (the states the old window had let go are not
+  claimed back) and when the past is cut for space.
+- **`0` turns it off** and drops what was kept; the bytes go at the next
+  sweep.
+- **The operator bounds it.** A `keep` over `--drive-history-max` (30 days)
+  is brought down to it, and the answer's `keep` says what was set. A
+  chassis from before this ignores the argument and answers no `keep`.
+- **The bytes a past holds are outside `bytes_used`** and
+  `--drive-max-collection-bytes`. `--drive-history-max-bytes` (1 GiB a
+  collection) bounds them: over it, the sweeper shortens that collection's
+  past from the far end until the newest states fit, and `kept_from` moves
+  to where it now begins. A view is never given holes: before the new
+  beginning it is refused, after it it is whole.
+- **Deleted is not gone** while the collection keeps. Whoever can read the
+  collection can read what was in it, for the whole window, and nothing
+  empties it early except `keep = 0`.
+- **Times are whole seconds,** the collection's own, and they never run
+  backwards: a change is stamped under the collection's lock, with the
+  clock or the collection's last stamp if that is later. A view at a time
+  is the collection after every change stamped at or before it. A change
+  that began and ended within one second leaves nothing to show.
+- **A rolling deploy cannot leave a wrong past.** A node from before this
+  changes a collection without recording; the next node that records sees
+  it and begins that collection's past again there.
+
+A stack does not read the past itself yet: there is no op for it.
+
 ## Linking collections: one login, several drives
 
 An account sees ONE collection. When one person should reach several — a
@@ -277,6 +341,7 @@ is enqueued after commit and boot says so.
 | `--drive-op-max-bytes` | 32 MiB | `put` / `get` through the ops |
 | `--signed-url-base` | derived | public origin `drive/sign` mints URLs on |
 | `--drive-sweep-period` / `--drive-sweep-grace` / `--drive-tombstone-retention` | 900 s / 1 h / 7 d | the sweeper, on `webdav` nodes |
+| `--drive-history-max` / `--drive-history-max-bytes` | 30 d / 1 GiB | the longest a collection may keep what it was, and the bytes its past may hold |
 
 An object backend implements `Put`, `Get`, `Stat`, `List`, `Delete`. It may
 also implement `GetRange` (`drive.RangeReader`) to open part of an object;

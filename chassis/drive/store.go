@@ -65,6 +65,8 @@ var (
 	ErrNotDirectory = errors.New("drive: not a directory")
 	// ErrIsDirectory is a file operation on a directory.
 	ErrIsDirectory = errors.New("drive: is a directory")
+	// ErrBadKeep is a `keep` that is not a number of seconds, 0 or more.
+	ErrBadKeep = errors.New("drive: keep must be a number of seconds, 0 or more")
 	// ErrNoPast is a read of a collection as it was at a time it cannot
 	// show: it does not keep its past, the time is before its past begins,
 	// or the time is still to come.
