@@ -164,7 +164,8 @@ cp -r ~/drive/.snapshot/2026-12-13T0900Z/Files/project ~/drive/Files/
   the time is listed under `.snapshot/` from then on, by the name it was
   asked for. A credential that only reads may send it; it is the one thing
   besides reading that it may. A refused ask is a 403 with a sentence that
-  says how far back the drive goes; a mount shows only "permission denied".
+  says how far back the drive goes; a mount shows only an error of its own
+  (an `rclone mount`: `mkdir: Input/output error`).
 - **Asked-for times are few and short-lived**: sixteen a collection (the
   one used longest ago gives way), each listed for an hour after it was
   last read, shared by every client of the collection. Every tool that
@@ -174,6 +175,11 @@ cp -r ~/drive/.snapshot/2026-12-13T0900Z/Files/project ~/drive/Files/
   MOVE, COPY (out of it or into it), LOCK and PROPPATCH answer 403. A
   desktop client that writes its own files wherever it looks (`.DS_Store`)
   is refused there too.
+  Through an `rclone mount` with no write cache, `cp`, `rm`, `mkdir` and
+  `mv` there fail with an input/output error; a shell redirect (`echo x >
+  file`) exits 0 and saves nothing, because the refusal comes when the file
+  is closed and a shell does not read that. After a refused `mv` the mount
+  may show that folder wrongly until its listing cache runs out.
 - **Linked drives** are followed as they are anywhere else, each read by
   its own past: `.snapshot/<time>/teams/red/…` is collection `red` at that
   time. One that does not keep, or does not reach back that far, is not

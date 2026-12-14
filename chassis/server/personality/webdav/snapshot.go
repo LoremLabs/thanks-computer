@@ -149,7 +149,8 @@ func (f *fs) snapshotList(ctx context.Context) ([]webdav.FileInfo, error) {
 // drive at that time. Nothing is made. The time is remembered and listed
 // under `.snapshot/` for a while (chassis/drive/history.go), which is what
 // lets a client that only opens what a folder lists get to it. A mount
-// shows a refusal as a bare "permission denied", so the sentence is for a
+// shows a refusal as an error of its own (an rclone mount: `mkdir:
+// Input/output error`, measured 2026-12-14), so the sentence is for a
 // client that shows a server's words.
 func (c *Controller) servePin(w http.ResponseWriter, r *http.Request, pr principal, sr snapshotReq) {
 	if !sr.ok {
