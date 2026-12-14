@@ -1052,12 +1052,16 @@ func (s *Store) Move(ctx context.Context, collID, from, to string, overwrite boo
 		// Descendants: rewrite the `from` prefix of path and parent_path
 		// (a descendant's parent_path is `from` or `from/…`), shift depth.
 		// SUBSTR(x, n) is 1-based and `||` concatenates on both engines.
+		// It counts CHARACTERS on both, so the prefix is measured in
+		// characters: measured in bytes, a folder named `café` moved with
+		// every path below it one character short (found 2026-12-14).
+		cut := utf8.RuneCountInString(from) + 1
 		if _, err := tx.ExecContext(ctx, s.rb(`
 			UPDATE drive_resources
 			   SET path = CAST(? AS TEXT) || SUBSTR(path, ?), parent_path = CAST(? AS TEXT) || SUBSTR(parent_path, ?), depth = depth + ?,
 			       modseq = ?, updated_at = ?
 			 WHERE collection_id = ? AND deleted_at IS NULL AND path LIKE ?`+likeEscape),
-			to, len(from)+1, to, len(from)+1, Depth(to)-Depth(from), c.SyncToken, now, collID, LikePrefix(from)); err != nil {
+			to, cut, to, cut, Depth(to)-Depth(from), c.SyncToken, now, collID, LikePrefix(from)); err != nil {
 			if s.dialect.IsUniqueViolationGeneric(err) {
 				return Resource{}, ErrExists
 			}
