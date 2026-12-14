@@ -65,6 +65,10 @@ var (
 	ErrNotDirectory = errors.New("drive: not a directory")
 	// ErrIsDirectory is a file operation on a directory.
 	ErrIsDirectory = errors.New("drive: is a directory")
+	// ErrNoPast is a read of a collection as it was at a time it cannot
+	// show: it does not keep its past, the time is before its past begins,
+	// or the time is still to come.
+	ErrNoPast = errors.New("drive: the collection keeps nothing from that time")
 	// ErrPrecondition is a failed If-Match / If-None-Match.
 	ErrPrecondition = errors.New("drive: precondition failed")
 	// ErrQuota is a write that would exceed the collection's byte or
