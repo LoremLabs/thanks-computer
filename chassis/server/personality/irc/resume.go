@@ -214,10 +214,12 @@ func (c *client) release(unread []byte, tooLong bool) {
 	case tooLong:
 		end("part of an overlong line was read")
 		return
-	case !c.srv.draining.Load():
-		// Only a node that is stopping says nothing of who leaves it
-		// (cluster.draining): from any other, the others would see a QUIT.
-		end("the node isn't stopping")
+	case !c.srv.draining.Load() && !c.evening.Load():
+		// A node that is stopping says nothing of who leaves it
+		// (cluster.draining), and one that goes on serving must have
+		// chosen this connection to hand on (rebalance.go), and go on
+		// listing it: otherwise the others would see a QUIT.
+		end("the node isn't stopping, and didn't choose this connection")
 		return
 	}
 	// The node's own context has ended by now (ServeConn).
@@ -264,6 +266,12 @@ func (c *client) release(unread []byte, tooLong bool) {
 // log's lock.
 func (c *client) detach() resumeTicket {
 	t := resumeTicket{V: resumeV, ID: c.id, Account: c.account, Caps: c.caps.Load()}
+	if !c.srv.draining.Load() {
+		// This node goes on serving: it goes on listing the connection
+		// too, and counts it present elsewhere from before it leaves the
+		// first channel, so nobody here is told it left one.
+		c.net.hold(c)
+	}
 	c.detachDMs(&t)
 	c.detachChannels(&t)
 	c.net.disconnect(c, "")
@@ -391,7 +399,15 @@ func (c *client) resume(token []byte) bool {
 	c.dmMu.Lock()
 	c.dmsOn, c.dms = true, map[string]struct{}{}
 	c.dmMu.Unlock()
-	n.connect(ctx, c)
+	// A connection this node handed on itself, come back to it: its entry
+	// is taken up again as it was, so the other nodes see nothing change.
+	back := n.takeBack(ctx, c)
+	if !back {
+		n.connect(ctx, c)
+	}
+
+	// Put back or not, it is no longer counted as present elsewhere.
+	defer n.settled(c.id)
 
 	for i := range t.Chans {
 		if err := c.resumeChannel(ctx, &t.Chans[i]); err != nil {

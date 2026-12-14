@@ -398,16 +398,23 @@ func TestHolderMovesAConnection(t *testing.T) {
 				return
 			}
 			all = all[n:]
-			switch i {
-			case 60:
-				a.stop()
-			case 200:
-				b.stop()
-			}
+			time.Sleep(20 * time.Microsecond) // so that answers are read as lines are sent
 		}
 	}()
+	// Each node is stopped by what the client has heard, not by what it
+	// has sent: the second only once the first move is done, or it would
+	// be stopping a node the connection has yet to reach.
+	moved := func(n int32) {
+		t.Helper()
+		for i := 0; e.moved.Load() < n; i++ {
+			if i > 1000 {
+				t.Fatalf("moved %d times, want %d", e.moved.Load(), n)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
 	r := bufio.NewReader(client)
-	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = client.SetReadDeadline(time.Now().Add(20 * time.Second))
 	for i := 1; i <= total; i++ {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -416,7 +423,15 @@ func TestHolderMovesAConnection(t *testing.T) {
 		if want := fmt.Sprintf("%d line %d\n", i, i); line != want {
 			t.Fatalf("got %q, want %q", line, want)
 		}
+		switch i {
+		case total / 4:
+			a.stop()
+		case total / 2:
+			moved(1)
+			b.stop()
+		}
 	}
+	moved(2)
 	if a.served.Load() != 1 || b.served.Load() != 1 || c.served.Load() != 1 || e.moved.Load() != 2 {
 		t.Errorf("served a=%d b=%d c=%d, moved %d", a.served.Load(), b.served.Load(), c.served.Load(), e.moved.Load())
 	}

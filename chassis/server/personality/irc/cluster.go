@@ -67,6 +67,10 @@ type cluster struct {
 	// renewal a lease's length after the last one means the lease ran out
 	// in between, and the others may have counted this node dead.
 	renewed time.Time
+
+	// evened is when the loop last looked at whether this node holds more
+	// than its share (rebalance.go): the loop's own.
+	evened time.Time
 }
 
 type leaseDoc struct {
@@ -201,6 +205,7 @@ func (cl *cluster) tick() {
 			}
 		}
 	}
+	cl.evenOut(ctx, nets)
 	now := cl.srv.now()
 	for _, n := range nets {
 		n.mu.Lock()
@@ -495,9 +500,14 @@ func (n *network) writeSnapshot() {
 			n.mu.Unlock()
 			return
 		}
-		doc := snapDoc{Inst: cl.inst, Node: cl.node, Ver: n.ver, At: n.srv.now().UTC(), Conns: make([]connDoc, 0, len(n.local))}
+		doc := snapDoc{Inst: cl.inst, Node: cl.node, Ver: n.ver, At: n.srv.now().UTC(), Conns: make([]connDoc, 0, len(n.local)+len(n.held))}
 		for _, d := range n.local {
 			doc.Conns = append(doc.Conns, connDoc{ID: d.ID, Account: d.Account, Channels: slices.Clone(d.Channels)})
+		}
+		// Those handed on while this node serves are still listed as its
+		// own, until whoever took each has been heard from (rebalance.go).
+		for _, h := range n.held {
+			doc.Conns = append(doc.Conns, connDoc{ID: h.doc.ID, Account: h.doc.Account, Channels: slices.Clone(h.doc.Channels)})
 		}
 		n.snap.dirty = false
 		announce := n.snap.announce
@@ -553,6 +563,7 @@ func (n *network) deactivateLocked() {
 		}
 	}
 	n.peers, n.inChan, n.onNet = map[string]*peer{}, map[string]map[string]int{}, map[string]int{}
+	n.overSince = time.Time{}
 }
 
 // ---- the other nodes, derived

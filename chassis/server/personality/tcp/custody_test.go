@@ -300,23 +300,30 @@ func TestCustodyMovesAConnectionBetweenNodes(t *testing.T) {
 	for i := 1; i <= total; i++ {
 		fmt.Fprintf(&sent, "line %d\n", i)
 	}
-	stopped := make(chan struct{})
+	// The node is stopped by what the client has heard, a quarter of the
+	// way in, with lines still being sent; and the second half is sent
+	// only once the next node has the connection, so the session it is
+	// given is always one with lines still to come.
+	stopped, moved := make(chan struct{}), make(chan struct{})
+	var second RoutedConn
+	go func() { second = <-kb.seen; close(moved) }()
 	go func() {
 		all := sent.String()
+		half := strings.Index(all, fmt.Sprintf("line %d\n", total/2))
 		for i := 0; len(all) > 0; i++ {
+			if len(sent.String())-len(all) >= half {
+				<-moved
+			}
 			n := min(len(all), 1+(i*5)%19)
 			if _, err := client.Write([]byte(all[:n])); err != nil {
 				return
 			}
 			all = all[n:]
-			if i == 80 {
-				// The node stops, as the server stops it.
-				go func() { a.cancel(); a.ctrl.Stop(); close(stopped) }()
-			}
+			time.Sleep(20 * time.Microsecond) // so that answers are read as lines are sent
 		}
 	}()
 	r := bufio.NewReader(client)
-	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = client.SetReadDeadline(time.Now().Add(20 * time.Second))
 	for i := 1; i <= total; i++ {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -325,6 +332,10 @@ func TestCustodyMovesAConnectionBetweenNodes(t *testing.T) {
 		if want := fmt.Sprintf("%d line %d\n", i, i); line != want {
 			t.Fatalf("got %q, want %q", line, want)
 		}
+		if i == total/4 {
+			// The node stops, as the server stops it.
+			go func() { a.cancel(); a.ctrl.Stop(); close(stopped) }()
+		}
 	}
 	select {
 	case <-stopped:
@@ -332,7 +343,8 @@ func TestCustodyMovesAConnectionBetweenNodes(t *testing.T) {
 		t.Fatal("the first node never finished stopping")
 	}
 
-	first, second := <-ka.seen, <-kb.seen
+	first := <-ka.seen
+	<-moved
 	if first.Resumed != nil || first.Park == nil || first.Release == nil {
 		t.Errorf("the first handler's connection: resumed %q, park %v, release %v", first.Resumed, first.Park != nil, first.Release != nil)
 	}

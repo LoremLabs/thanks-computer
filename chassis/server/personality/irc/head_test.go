@@ -206,8 +206,11 @@ func TestHeldConnectionSurvivesItsNodeStopping(t *testing.T) {
 		}
 	}
 	<-said
-	if moved.Load() != 1 {
-		t.Fatalf("the edge moved alice's connection %d times, want once", moved.Load())
+	for i := 0; moved.Load() != 1; i++ {
+		if i > 600 {
+			t.Fatalf("the edge moved alice's connection %d times, want once", moved.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	alice.send("PRIVMSG #lobby :still here")
@@ -268,7 +271,10 @@ func TestHeldConnectionSpeaksAsItsNodeStops(t *testing.T) {
 			t.Fatalf("bob heard %q where %q was next", l, want)
 		}
 	}
-	if moved.Load() != 1 {
-		t.Fatalf("the edge moved alice's connection %d times, want once", moved.Load())
+	for i := 0; moved.Load() != 1; i++ {
+		if i > 600 {
+			t.Fatalf("the edge moved alice's connection %d times, want once", moved.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

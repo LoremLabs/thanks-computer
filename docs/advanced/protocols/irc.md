@@ -502,6 +502,21 @@ and either store node-local.
   restarting`, spread over `--tcp-drain-timeout`, and says nothing more about
   them. A client that reconnects to another node before the lease runs out is
   never seen to leave.
+- **Behind an edge that keeps the client's connection**
+  ([tcp](tcp.md#an-edge-that-keeps-the-clients-connection)), a node that
+  stops hands each session on instead, and the client never reconnects:
+  another node carries it on, with the same account, capabilities and
+  channels, from the exact message it had reached. The stack hears no QUIT,
+  LOGIN or JOIN. A session that can't be handed on exactly is ended with
+  `ERROR :Server restarting`, as above.
+- **Evening out.** Such connections stay where they land, so after every
+  node has restarted in turn they are all on one, and a node that joins
+  takes none. A node that has held more than its share of a network (the
+  connections over the nodes serving, give or take a tenth) for
+  `--irc-rebalance-after` hands the excess on the same way, a few a second,
+  while it goes on serving. It goes on listing each for a minute, until the
+  node that took it has said so, and nobody sees anyone leave. `0` or `off`
+  turns it off. Connections no edge keeps are never moved.
 - **A node cut off** from KV, or stalled, for longer than its lease is counted
   dead by the others while it may still be serving: they see its people
   leave. When it renews its lease again it lists itself, rewrites its

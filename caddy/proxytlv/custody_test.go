@@ -204,11 +204,26 @@ func TestCustodyKeepsTheClientThroughANodeStopping(t *testing.T) {
 				return
 			}
 			all = all[n:]
-			if i == 50 || i == 150 {
-				u.replace()
-			}
+			time.Sleep(20 * time.Microsecond) // so that answers are read as lines are sent
 		}
 	}()
+	// A node is replaced by what the client has heard, and the second
+	// only once the first move is done.
+	nodes := func(n int) {
+		t.Helper()
+		for i := 0; ; i++ {
+			u.mu.Lock()
+			got := len(u.served)
+			u.mu.Unlock()
+			if got >= n {
+				return
+			}
+			if i > 1000 {
+				t.Fatalf("%d nodes have served the client, want %d", got, n)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
 	r := bufio.NewReader(conn)
 	for i := 1; i <= total; i++ {
 		line, err := r.ReadString('\n')
@@ -218,7 +233,15 @@ func TestCustodyKeepsTheClientThroughANodeStopping(t *testing.T) {
 		if want := fmt.Sprintf("%d line %d\n", i, i); line != want {
 			t.Fatalf("got %q, want %q", line, want)
 		}
+		switch i {
+		case total / 4:
+			u.replace()
+		case total / 2:
+			nodes(2)
+			u.replace()
+		}
 	}
+	nodes(3)
 	_ = conn.Close()
 	select {
 	case err := <-done:

@@ -3,6 +3,7 @@ package irc
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -40,14 +41,24 @@ type network struct {
 	// connections, as the other nodes see them; ver counts changes to it.
 	// peers are the other instances' connections, derived from their
 	// snapshots and frames; inChan and onNet are what they add up to.
-	local  map[string]*connDoc       // by connection id
-	ver    int64                     // never reset while the process lives
-	active bool                      // has local connections, so holds peers
-	peers  map[string]*peer          // by instance
-	inChan map[string]map[string]int // folded channel → account → connections elsewhere
-	onNet  map[string]int            // account → connections elsewhere
-	snap   snapWriter                // this node's snapshot for the tenant
-	synced time.Time                 // the last full resync
+	local map[string]*connDoc // by connection id
+	// held are connections this node handed on while it went on serving
+	// (rebalance.go): listed to the other nodes as its own for a while
+	// yet, and counted here as present elsewhere (away, a view like a
+	// peer's, of them alone).
+	held map[string]*heldEntry
+	away *peer
+	// evening: sessions are being handed on now; overSince, when this
+	// node was first seen to hold more than its share.
+	evening   bool
+	overSince time.Time
+	ver       int64                     // never reset while the process lives
+	active    bool                      // has local connections, so holds peers
+	peers     map[string]*peer          // by instance
+	inChan    map[string]map[string]int // folded channel → account → connections elsewhere
+	onNet     map[string]int            // account → connections elsewhere
+	snap      snapWriter                // this node's snapshot for the tenant
+	synced    time.Time                 // the last full resync
 }
 
 func (s *server) network(tenant string) *network {
@@ -59,6 +70,7 @@ func (s *server) network(tenant string) *network {
 			srv: s, tenant: tenant, channels: map[string]*channel{}, conns: map[string]int{},
 			people: map[string]*person{}, convos: map[string]*convo{},
 			local: map[string]*connDoc{}, peers: map[string]*peer{},
+			held: map[string]*heldEntry{}, away: &peer{conns: map[string]*connDoc{}},
 			inChan: map[string]map[string]int{}, onNet: map[string]int{},
 		}
 		s.nets[tenant] = n
@@ -113,7 +125,7 @@ func (n *network) disconnect(c *client, why string) bool {
 	if n.conns[c.account]--; n.conns[c.account] <= 0 {
 		delete(n.conns, c.account)
 	}
-	if len(n.local) == 0 {
+	if len(n.local) == 0 && len(n.held) == 0 {
 		n.deactivateLocked()
 	}
 	stop := n.goneLocked(c)
@@ -131,7 +143,9 @@ func (n *network) disconnect(c *client, why string) bool {
 func (n *network) joined(c *client, folded string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if d := n.local[c.id]; d != nil {
+	// A connection taken back from this node's own held entries
+	// (rebalance.go) is in its channels already, as the other nodes know.
+	if d := n.local[c.id]; d != nil && !slices.Contains(d.Channels, folded) {
 		d.Channels = append(d.Channels, folded)
 		n.changedLocked(d, false, "", false)
 	}

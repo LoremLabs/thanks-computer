@@ -96,6 +96,10 @@ type client struct {
 	detached bool // out of its channels and conversations already
 	handed   bool // released: another node carries the session on
 	flushed  bool // the writer ended with nothing left to send
+	// evening: this node chose the connection to hand on while it goes on
+	// serving (rebalance.go), so its release needn't wait for the node to
+	// stop. Set from the node's own goroutine before the park.
+	evening atomic.Bool
 
 	// dms, while dmsOn, are the only conversations that deliver to this
 	// connection: one being released or resumed hears each conversation up

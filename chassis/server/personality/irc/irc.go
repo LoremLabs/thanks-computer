@@ -72,6 +72,12 @@ type settings struct {
 	snapTTL     time.Duration // how long a snapshot outlives its last write
 	snapEvery   time.Duration // how often an unchanged snapshot is rewritten
 
+	// Evening out (rebalance.go).
+	rebalanceAfter time.Duration // over its share this long, a node hands connections on; 0: never
+	rebalanceEvery time.Duration // how often it looks
+	rebalancePace  time.Duration // the pause between two it hands on
+	moveHold       time.Duration // how long a connection handed on stays listed here
+
 	surfaceRecheck time.Duration // how often a shared room's members are re-read (surface.go); 0: the default
 }
 
@@ -80,6 +86,7 @@ func clusterDefaults(s *settings) {
 	s.leaseTTL, s.leaseEvery = 30*time.Second, 10*time.Second
 	s.resyncEvery, s.syncRetry, s.settle = 5*time.Minute, time.Second, time.Second
 	s.snapTTL, s.snapEvery = 24*time.Hour, 6*time.Hour
+	s.rebalanceEvery, s.rebalancePace, s.moveHold = 30*time.Second, 200*time.Millisecond, resumeTTL
 }
 
 func parseSettings(conf config.Config) (settings, error) {
@@ -111,6 +118,15 @@ func parseSettings(conf config.Config) (settings, error) {
 		s.sendQ = 1024
 	}
 	clusterDefaults(&s)
+	switch v := strings.TrimSpace(conf.IRCRebalanceAfter); v {
+	case "":
+		s.rebalanceAfter = 5 * time.Minute
+	case "0", "off":
+	default:
+		if s.rebalanceAfter, err = time.ParseDuration(v); err != nil || s.rebalanceAfter < 0 {
+			return s, errors.New("irc: --irc-rebalance-after " + v + " is not a duration, 0 or off")
+		}
+	}
 	return s, nil
 }
 
