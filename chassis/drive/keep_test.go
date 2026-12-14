@@ -131,3 +131,133 @@ func TestSetCollectionKeepBeginsAfterTheLastChange(t *testing.T) {
 		t.Errorf("the past begins at %s, before the last change (%s)", stampOf(got.KeptFrom), stampOf(t0.Add(30*time.Second)))
 	}
 }
+
+func pinNames(t *testing.T, s *drive.Store, collID string) string {
+	t.Helper()
+	pins, err := s.Pins(context.Background(), collID)
+	if err != nil {
+		t.Fatalf("Pins: %v", err)
+	}
+	out := ""
+	for i, p := range pins {
+		if i > 0 {
+			out += " "
+		}
+		out += p.Name
+	}
+	return out
+}
+
+// An asked-for time is listed for an hour after it was last used, by the
+// name it was asked for; only a time the collection can show is taken; the
+// collection lists at most sixteen, and the one used longest ago gives way.
+func TestPins(t *testing.T) {
+	s, clk := newTestStore(t)
+	ctx := context.Background()
+	c := newColl(t, s)
+	t0 := *clk
+	at := func(min int) time.Time { return t0.Add(time.Duration(min) * time.Minute) }
+	allowKeep(s, 7*24*3600)
+	if err := s.Pin(ctx, c.ID, "early", t0); !errors.Is(err, drive.ErrNoPast) {
+		t.Fatalf("a pin on a collection that does not keep: %v", err)
+	}
+	if _, err := s.SetCollectionKeep(ctx, c.Tenant, c.Name, 24*3600); err != nil {
+		t.Fatal(err)
+	}
+	*clk = at(10)
+	for what, tm := range map[string]time.Time{"before its past begins": t0.Add(-time.Second), "still to come": at(11)} {
+		if err := s.Pin(ctx, c.ID, "x", tm); !errors.Is(err, drive.ErrNoPast) {
+			t.Errorf("a pin %s: %v", what, err)
+		}
+	}
+	if err := s.Pin(ctx, "dc_nope", "x", t0); !errors.Is(err, drive.ErrNotFound) {
+		t.Errorf("a pin on no collection: %v", err)
+	}
+	if got := pinNames(t, s, c.ID); got != "" {
+		t.Fatalf("pins after refusals: %q", got)
+	}
+
+	// Asked for, by the name as written; asked again, still one.
+	if err := s.Pin(ctx, c.ID, "2026-09-16T1205Z", at(5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pin(ctx, c.ID, "2026-09-16T12:05:00Z", at(5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pin(ctx, c.ID, "2026-09-16T1205Z", at(5)); err != nil {
+		t.Fatal(err)
+	}
+	if got := pinNames(t, s, c.ID); got != "2026-09-16T1205Z 2026-09-16T12:05:00Z" {
+		t.Fatalf("pins: %q", got)
+	}
+	pins, _ := s.Pins(ctx, c.ID)
+	if !pins[0].At.Equal(at(5)) {
+		t.Errorf("a pin's time: %s", stampOf(pins[0].At))
+	}
+
+	// An hour after it was last used it is no longer listed, sweep or no
+	// sweep. One that was used in between is.
+	*clk = at(50)
+	if err := s.TouchPin(ctx, c.ID, "2026-09-16T1205Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TouchPin(ctx, c.ID, "never-asked-for"); err != nil {
+		t.Fatal(err)
+	}
+	*clk = at(71)
+	if got := pinNames(t, s, c.ID); got != "2026-09-16T1205Z" {
+		t.Fatalf("pins 61 minutes after one was last used and 21 after the other: %q", got)
+	}
+	// A touch does not bring one back once it is no longer listed.
+	if err := s.TouchPin(ctx, c.ID, "2026-09-16T12:05:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if got := pinNames(t, s, c.ID); got != "2026-09-16T1205Z" {
+		t.Fatalf("a touch brought back a pin that was gone: %q", got)
+	}
+	var n int
+	s.DB().QueryRow(`SELECT COUNT(*) FROM drive_pins`).Scan(&n)
+	if n != 2 {
+		t.Fatalf("rows before the sweep: %d", n)
+	}
+	if _, err := s.Sweep(ctx, time.Hour, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.DB().QueryRow(`SELECT COUNT(*) FROM drive_pins`).Scan(&n)
+	if n != 1 {
+		t.Errorf("rows after the sweep: %d, want 1", n)
+	}
+
+	// Sixteen at most: the seventeenth takes the place of the one used
+	// longest ago.
+	*clk = at(140)
+	if got := pinNames(t, s, c.ID); got != "" {
+		t.Fatalf("pins long after: %q", got)
+	}
+	for i := 0; i < drive.MaxPins+1; i++ {
+		*clk = at(140).Add(time.Duration(i) * time.Second)
+		if err := s.Pin(ctx, c.ID, "t"+string(rune('a'+i)), at(100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pins, _ = s.Pins(ctx, c.ID)
+	if len(pins) != drive.MaxPins || pins[0].Name != "tb" || pins[len(pins)-1].Name != "tq" {
+		t.Fatalf("after seventeen: %d pins, %q", len(pins), pinNames(t, s, c.ID))
+	}
+
+	// A time the collection no longer reaches back to is not listed.
+	if _, err := s.DB().Exec(`UPDATE drive_collections SET kept_from = ? WHERE id = ?`, stampOf(at(120)), c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := pinNames(t, s, c.ID); got != "" {
+		t.Errorf("pins of a time before the past now begins: %q", got)
+	}
+	// Turning keeping off drops them.
+	if _, err := s.SetCollectionKeep(ctx, c.Tenant, c.Name, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.DB().QueryRow(`SELECT COUNT(*) FROM drive_pins`).Scan(&n)
+	if n != 0 {
+		t.Errorf("pins after keeping was turned off: %d", n)
+	}
+}

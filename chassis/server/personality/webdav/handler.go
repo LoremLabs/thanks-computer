@@ -94,6 +94,13 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// `.snapshot` is changed by anyone, and a read below `.snapshot/<time>`
 	// becomes a read of the drive at that time.
 	if sr := c.snapshotOf(pr, r.URL.Path); sr.under {
+		// Asking for a time: `mkdir .snapshot/<time>`. It makes nothing,
+		// so a credential that only reads may ask too, and it is answered
+		// here, before that credential's other methods are refused.
+		if r.Method == "MKCOL" && sr.exact {
+			c.servePin(w, r, pr, sr)
+			return
+		}
 		if !readMethod(r.Method) {
 			http.Error(w, errSnapshotReadOnly.Error(), http.StatusForbidden)
 			return
@@ -104,6 +111,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			pr.at, pr.prefix = sr.at, sr.prefix
+			c.touchPin(r.Context(), pr.coll.ID, sr.name)
 		}
 	}
 	// A read-only credential lists and fetches. Everything else is refused

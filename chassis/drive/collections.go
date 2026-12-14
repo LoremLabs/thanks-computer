@@ -295,6 +295,9 @@ func (s *Store) SetCollectionKeep(ctx context.Context, tenant, name string, seco
 		if _, err := tx.ExecContext(ctx, s.rb(`DELETE FROM drive_history WHERE collection_id = ?`), c.ID); err != nil {
 			return Collection{}, fmt.Errorf("drive: clear collection history: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, s.rb(`DELETE FROM drive_pins WHERE collection_id = ?`), c.ID); err != nil {
+			return Collection{}, fmt.Errorf("drive: clear collection pins: %w", err)
+		}
 	case c.Keep == 0:
 		if _, err := tx.ExecContext(ctx, s.rb(`
 			UPDATE drive_collections SET keep_seconds = ?, kept_from = ?, hist_token = sync_token WHERE id = ?`), seconds, now, c.ID); err != nil {
@@ -361,6 +364,9 @@ func (s *Store) DeleteCollection(ctx context.Context, tenant, name string, force
 	// collection that is gone, and the rows would hold their bytes.
 	if _, err := tx.ExecContext(ctx, s.rb(`DELETE FROM drive_history WHERE collection_id = ?`), c.ID); err != nil {
 		return false, fmt.Errorf("drive: delete collection history: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, s.rb(`DELETE FROM drive_pins WHERE collection_id = ?`), c.ID); err != nil {
+		return false, fmt.Errorf("drive: delete collection pins: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("drive: commit: %w", err)

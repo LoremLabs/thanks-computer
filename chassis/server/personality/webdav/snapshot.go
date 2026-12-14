@@ -132,7 +132,54 @@ func errSnapshotWrite() error {
 }
 
 // snapshotList is the listing of `.snapshot` itself: the folder, then the
-// times someone asked to see.
+// times someone asked to see, each by the name it was asked for.
 func (f *fs) snapshotList(ctx context.Context) ([]webdav.FileInfo, error) {
-	return []webdav.FileInfo{*f.c.snapshotRootInfo(f.pr)}, nil
+	out := []webdav.FileInfo{*f.c.snapshotRootInfo(f.pr)}
+	pins, err := f.c.store.Pins(ctx, f.pr.coll.ID)
+	if err != nil {
+		return nil, wrap(err)
+	}
+	for _, p := range pins {
+		out = append(out, webdav.FileInfo{Path: f.pr.prefix + "/" + snapshotDir + "/" + p.Name + "/", IsDir: true, ModTime: p.At})
+	}
+	return out, nil
+}
+
+// servePin answers `MKCOL .snapshot/<time>`: the client asks to see the
+// drive at that time. Nothing is made. The time is remembered and listed
+// under `.snapshot/` for a while (chassis/drive/history.go), which is what
+// lets a client that only opens what a folder lists get to it. A mount
+// shows a refusal as a bare "permission denied", so the sentence is for a
+// client that shows a server's words.
+func (c *Controller) servePin(w http.ResponseWriter, r *http.Request, pr principal, sr snapshotReq) {
+	if !sr.ok {
+		http.Error(w, errSnapshotName.Error(), http.StatusForbidden)
+		return
+	}
+	err := c.store.Pin(r.Context(), pr.coll.ID, sr.name, sr.at)
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusCreated)
+	case errors.Is(err, chdrive.ErrNoPast):
+		msg := "this drive keeps nothing from that time"
+		if h, ok := pr.coll.Horizon(c.store.Now()); ok {
+			msg += ": the earliest it can show is " + h.UTC().Format("2006-01-02T150405Z") + ", and the latest is now"
+		}
+		http.Error(w, msg, http.StatusForbidden)
+	default:
+		serveStoreError(w, err)
+	}
+}
+
+// touchPin renews an asked-for time that a request is reading, at most
+// once a minute for each (a copy out of a snapshot is thousands of
+// requests): best effort, and nothing when the time was never asked for.
+func (c *Controller) touchPin(ctx context.Context, collID, name string) {
+	key := collID + "/" + name
+	now := c.now()
+	if last, ok := c.pinTouched.Load(key); ok && now.Sub(last.(time.Time)) < time.Minute {
+		return
+	}
+	c.pinTouched.Store(key, now)
+	_ = c.store.TouchPin(ctx, collID, name)
 }

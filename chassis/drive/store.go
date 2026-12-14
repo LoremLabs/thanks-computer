@@ -157,6 +157,10 @@ func (s *Store) Close() error { return s.db.Close() }
 // DB exposes the index handle for tests and backends. Not for request paths.
 func (s *Store) DB() *sql.DB { return s.db }
 
+// Now is the store's clock: what its stamps and its horizons are counted
+// from (the wall clock, unless a test set another).
+func (s *Store) Now() time.Time { return s.now() }
+
 // Objects exposes the object store (the sweeper and tests).
 func (s *Store) Objects() ObjectStore { return s.objects }
 
@@ -281,6 +285,14 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			ON drive_history (object_key)`,
 		`CREATE INDEX IF NOT EXISTS drive_history_to_idx
 			ON drive_history (collection_id, to_at)`,
+		// The times someone asked to see (history.go, "asked-for times").
+		`CREATE TABLE IF NOT EXISTS drive_pins (
+			collection_id TEXT NOT NULL,
+			name          TEXT NOT NULL,
+			at            TEXT NOT NULL,
+			asked_at      TEXT NOT NULL,
+			PRIMARY KEY (collection_id, name)
+		)`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {

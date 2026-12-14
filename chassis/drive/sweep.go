@@ -175,6 +175,18 @@ func (s *Store) sweepHistory(ctx context.Context, now time.Time, rep *SweepRepor
 	if err := s.sweepHistoryCap(ctx, rep); err != nil {
 		return err
 	}
+	// Asked-for times nobody has used for PinLife (they are not listed any
+	// more; this only clears them away), and those of a collection that is
+	// gone or no longer keeps.
+	if _, err := s.db.ExecContext(ctx, s.rb(`DELETE FROM drive_pins WHERE asked_at <= ?`), fmtTime(now.Add(-PinLife))); err != nil {
+		return fmt.Errorf("drive: sweep pins: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		DELETE FROM drive_pins WHERE NOT EXISTS (
+			SELECT 1 FROM drive_collections c
+			 WHERE c.id = drive_pins.collection_id AND c.deleted_at IS NULL AND c.keep_seconds > 0)`); err != nil {
+		return fmt.Errorf("drive: sweep pins: %w", err)
+	}
 	ahead := fmtTime(now.Add(time.Minute))
 	if err := s.db.QueryRowContext(ctx, s.rb(`SELECT COUNT(*) FROM drive_collections WHERE deleted_at IS NULL AND updated_at > ?`), ahead).Scan(&rep.Ahead); err != nil {
 		return fmt.Errorf("drive: sweep history: %w", err)

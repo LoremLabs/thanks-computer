@@ -130,6 +130,61 @@ a request there is the linked collection's own — its bytes, policy, quota and
 events. Copying from one to another works; a move between two answers `502`
 (Finder then copies); the links themselves can't be deleted or moved.
 
+### The drive as it was: `.snapshot`
+
+A collection told to keep what it was (`keep` on `txco://drive/collection`;
+[drive](../drive.md#keeping-what-a-collection-was)) shows its past at the top
+of its own tree:
+
+```
+/drive/.snapshot/                     the times someone asked to see
+/drive/.snapshot/2026-12-13T0900Z/    the whole drive as it was then
+```
+
+Read-only, and put together when it is asked for. Getting a file back is
+reading it there and writing it into the drive:
+
+```sh
+mkdir ~/drive/.snapshot/2026-12-13T0900Z
+cp -r ~/drive/.snapshot/2026-12-13T0900Z/Files/project ~/drive/Files/
+```
+
+- **A time is written in UTC**: `2026-12-13T0900Z`, `2026-12-13T090000Z`,
+  the same with colons, or `2026-12-13` for the start of that day. It is the
+  drive at the END of that second, so a file deleted at 12:05:11 is read
+  from 12:05:10 or earlier. A name that is not one of these forms is not
+  guessed at.
+- **How far back** is the collection's `keep`, and never before
+  `kept_from`. A time outside that is a 404.
+- **`mkdir` asks for a time.** A client that opens a path directly (`curl`,
+  `rclone copy`) needs nothing: any second in range answers. A client that
+  only opens what a folder LISTS cannot name one (an `rclone mount` and
+  `davfs2` resolve a name from the parent's listing alone). So `MKCOL
+  .snapshot/<time>` is taken as "show me that time": it makes nothing, and
+  the time is listed under `.snapshot/` from then on, by the name it was
+  asked for. A credential that only reads may send it; it is the one thing
+  besides reading that it may. A refused ask is a 403 with a sentence that
+  says how far back the drive goes; a mount shows only "permission denied".
+- **Asked-for times are few and short-lived**: sixteen a collection (the
+  one used longest ago gives way), each listed for an hour after it was
+  last read, shared by every client of the collection. Every tool that
+  walks a mount from its top (`find`, `grep -r`, a sync) walks the whole
+  drive once for each listed time.
+- **Nothing there is changed by anyone.** PUT, DELETE, MKCOL below a time,
+  MOVE, COPY (out of it or into it), LOCK and PROPPATCH answer 403. A
+  desktop client that writes its own files wherever it looks (`.DS_Store`)
+  is refused there too.
+- **Linked drives** are followed as they are anywhere else, each read by
+  its own past: `.snapshot/<time>/teams/red/…` is collection `red` at that
+  time. One that does not keep, or does not reach back that far, is not
+  shown. A linked drive has no `.snapshot` of its own in this tree.
+- **The folder is the head's.** It is listed at the top only while the
+  collection keeps, in place of any file or folder of that name a client
+  made before, which is there again when keeping stops. A stack's
+  `txco://drive/*` ops never see it.
+- **Deleted is not gone.** Whoever can read the drive can read what was in
+  it, for as long as it keeps.
+
 ### Locks are a courtesy, not a guarantee
 
 LOCK mints a fresh token and UNLOCK answers 204; nothing is stored and
@@ -207,7 +262,7 @@ of an object (S3) sends only that part through the server.
 | `--drive-max-collection-bytes`, `--drive-max-resources` (unlimited) | a write past them is 507 |
 | `--login-rate` (30/min) | password checks per client IP and per principal, shared with the IMAP, CalDAV and CardDAV heads, counted only on verified-login-cache misses; over it is 429 |
 | `--web-trusted-proxies` (none) | the HTTP proxies in front of the web head: behind one, "per client IP" means the client the proxy recorded in `X-Forwarded-For`, not the proxy — without it every mount shares one budget ([serve.md](../serve.md#behind-a-reverse-proxy-whose-address-is-it)) |
-| `--drive-sweep-period` (15 min) | on `webdav` nodes: superseded versions and the objects of failed writes are reclaimed after `--drive-sweep-grace` (1 h); tombstones are hard-deleted after `--drive-tombstone-retention` (7 d) |
+| `--drive-sweep-period` (15 min) | on `webdav` nodes: superseded versions and the objects of failed writes are reclaimed after `--drive-sweep-grace` (1 h); tombstones are hard-deleted after `--drive-tombstone-retention` (7 d); what a keeping collection's past holds stays for its `keep`, bounded by `--drive-history-max` (30 d) and `--drive-history-max-bytes` (1 GiB a collection) |
 
 Every refused login logs one `webdav login` line with its outcome; a
 successful one logs only when it checks the password (once per 5-minute

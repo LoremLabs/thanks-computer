@@ -35,7 +35,7 @@ func keeping(t *testing.T, h *harness) (clk *time.Time, at func(sec int) time.Ti
 
 func keep(t *testing.T, h *harness, coll string) {
 	t.Helper()
-	if _, err := h.store.SetCollectionKeep(context.Background(), "acme", coll, 3600); err != nil {
+	if _, err := h.store.SetCollectionKeep(context.Background(), "acme", coll, 24*3600); err != nil {
 		t.Fatalf("keep %s: %v", coll, err)
 	}
 }
@@ -360,5 +360,100 @@ func TestSnapshotThroughALink(t *testing.T) {
 	want(t, resp, http.StatusMultiStatus, "PROPFIND the linked drive now")
 	if strings.Contains(out, ".snapshot") {
 		t.Errorf("a linked drive lists .snapshot: %s", out)
+	}
+}
+
+// A client asks for a time by making its folder: `mkdir .snapshot/<time>`.
+// Nothing is made, and the time is then listed under .snapshot/, which is
+// what a client that only opens what a folder lists needs. A credential
+// that only reads may ask too, and that is the one thing it may send.
+func TestSnapshotAskForATime(t *testing.T) {
+	var conf config.Config
+	insecure(&conf)
+	h := newHarness(t, conf)
+	ctx := context.Background()
+	clk, at, name := keeping(t, h)
+	h.store.Mkdir(ctx, h.coll.ID, "Files")
+	storePut(t, h, h.coll.ID, "Files/a.txt", "one")
+	keep(t, h, "paris")
+	*clk = at(10)
+	storePut(t, h, h.coll.ID, "Files/a.txt", "two!")
+	*clk = at(60)
+	listed := func(what string) string {
+		t.Helper()
+		resp, out := h.do(t, "PROPFIND", "/drive/.snapshot/", nil, hdr("Depth", "1"))
+		want(t, resp, http.StatusMultiStatus, "PROPFIND .snapshot "+what)
+		return out
+	}
+
+	// A valid time answers by its path without being asked for, and is
+	// not listed for it.
+	resp, got := h.do(t, "GET", "/drive/.snapshot/"+name(5)+"/Files/a.txt", nil)
+	if resp.StatusCode != 200 || got != "one" {
+		t.Fatalf("an unasked time by path: %d %q", resp.StatusCode, got)
+	}
+	if out := listed("before any ask"); strings.Count(out, "<href>") != 1 {
+		t.Fatalf("a time is listed that nobody asked for: %s", out)
+	}
+
+	// Asked for, with the slash a client sends and without; twice.
+	resp, _ = h.do(t, "MKCOL", "/drive/.snapshot/"+name(5)+"/", nil)
+	want(t, resp, http.StatusCreated, "ask for a time")
+	resp, _ = h.do(t, "MKCOL", "/drive/.snapshot/"+name(5), nil)
+	want(t, resp, http.StatusCreated, "ask for it again")
+	out := listed("after an ask")
+	if strings.Count(out, "<href>") != 2 || !strings.Contains(out, "<href>/drive/.snapshot/"+name(5)+"/</href>") {
+		t.Fatalf(".snapshot after an ask: %s", out)
+	}
+	if rows, _ := h.store.List(ctx, h.coll.ID, chdrive.ListOpts{Recursive: true}); len(rows) != 2 {
+		t.Errorf("asking for a time made something in the drive: %d rows", len(rows))
+	}
+	// The name is listed as it was asked for.
+	colons := at(7).Format("2006-01-02T15:04:05Z")
+	resp, _ = h.do(t, "MKCOL", "/drive/.snapshot/"+colons+"/", nil)
+	want(t, resp, http.StatusCreated, "ask for a time written with colons")
+	if out := listed("after a second ask"); !strings.Contains(out, "/drive/.snapshot/"+colons+"/") && !strings.Contains(out, strings.ReplaceAll(colons, ":", "%3A")) {
+		t.Errorf("the name as asked is not listed: %s", out)
+	}
+
+	// Refused, with words: not a time; a time the drive cannot show.
+	for what, n := range map[string]string{"not a time": "yesterday", "before its past": name(-5), "still to come": name(600)} {
+		resp, msg := h.do(t, "MKCOL", "/drive/.snapshot/"+n+"/", nil)
+		if resp.StatusCode != http.StatusForbidden || len(strings.TrimSpace(msg)) < 20 {
+			t.Errorf("ask for %s: status %d %q, want 403 with a sentence", what, resp.StatusCode, msg)
+		}
+	}
+	if _, msg := h.do(t, "MKCOL", "/drive/.snapshot/yesterday/", nil); !strings.Contains(msg, "UTC time") {
+		t.Errorf("the refusal of a name that is not a time does not say how a time is written: %q", msg)
+	}
+	_, msg := h.do(t, "MKCOL", "/drive/.snapshot/"+name(-5)+"/", nil)
+	if !strings.Contains(msg, name(0)) {
+		t.Errorf("the refusal does not say how far back the drive goes (%s): %q", name(0), msg)
+	}
+	if out := listed("after refusals"); strings.Count(out, "<href>") != 3 {
+		t.Errorf("a refused ask is listed: %s", out)
+	}
+
+	// A credential that only reads asks, and still makes no folder.
+	p, _ := authn.ParsePrincipal("acct:paris@pony.example.com")
+	authntest.Grant(t, h.ids, "acme", p, "paris@pony.example.com", "bcdk-read-only", "drive:"+h.coll.ID+":read")
+	ro := auth("paris@pony.example.com", "bcdk-read-only")
+	resp, _ = h.do(t, "MKCOL", "/drive/.snapshot/"+name(20)+"/", nil, ro)
+	want(t, resp, http.StatusCreated, "a read credential asks for a time")
+	resp, _ = h.do(t, "MKCOL", "/drive/Other", nil, ro)
+	want(t, resp, http.StatusForbidden, "a read credential makes a folder")
+	resp, _ = h.do(t, "MKCOL", "/drive/.snapshot/"+name(20)+"/deeper", nil, ro)
+	want(t, resp, http.StatusForbidden, "a read credential makes a folder inside a snapshot")
+
+	// An hour after it was last used a time is no longer listed; reading
+	// it keeps it. (The head renews at most once a minute for each, by its
+	// own clock, so the first read here is the one that counts.)
+	*clk = at(60 + 50*60)
+	resp, _ = h.do(t, "GET", "/drive/.snapshot/"+name(20)+"/Files/a.txt", nil)
+	want(t, resp, http.StatusOK, "read in an asked-for time 50 minutes on")
+	*clk = at(60 + 61*60)
+	out = listed("61 minutes on")
+	if strings.Count(out, "<href>") != 2 || !strings.Contains(out, "/drive/.snapshot/"+name(20)+"/") {
+		t.Errorf("61 minutes on, want the one that was read: %s", out)
 	}
 }

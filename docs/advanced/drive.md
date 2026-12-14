@@ -255,7 +255,10 @@ kept version.
   changes a collection without recording; the next node that records sees
   it and begins that collection's past again there.
 
-A stack does not read the past itself yet: there is no op for it.
+The WebDAV head shows it: `.snapshot/<time>/` at the top of the collection
+is the whole drive as it was at that second, read-only
+([webdav](protocols/webdav.md#the-drive-as-it-was-snapshot)). A stack does
+not read the past itself yet: there is no op for it.
 
 ## Linking collections: one login, several drives
 

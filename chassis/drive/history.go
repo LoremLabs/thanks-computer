@@ -230,3 +230,126 @@ func (s *Store) OpenAt(ctx context.Context, collID, p string, at time.Time) (io.
 	}
 	return s.openResource(ctx, r)
 }
+
+// ASKED-FOR TIMES. A view of the past answers for any second, but a client
+// that only opens what a folder LISTS (an rclone mount does) can reach none
+// of them by name. So a time can be asked for, and is then listed for a
+// while: the WebDAV head takes `mkdir .snapshot/<time>` as the asking, and
+// lists the asked-for times under `.snapshot/`. Nothing is made: a pin is
+// a name, the time it means, and when it was last used.
+//
+// They are few and short-lived, because every tool that walks a mount from
+// the top walks the whole drive once per listed time: at most MaxPins a
+// collection (the oldest gives way), each listed for PinLife after it was
+// last used. They are shared by every client of the collection.
+
+// PinLife is how long an asked-for time is listed after it was last used.
+const PinLife = time.Hour
+
+// MaxPins is the most asked-for times a collection lists.
+const MaxPins = 16
+
+// A Pin is an asked-for time: the name as the client wrote it (a client
+// that made the folder expects that name back), and the time it means.
+type Pin struct {
+	Name string
+	At   time.Time
+}
+
+// Pin records that a time was asked for, by name, or renews it when it
+// already is. ErrNoPast when the collection cannot show that time. Past
+// MaxPins the one used longest ago gives way.
+func (s *Store) Pin(ctx context.Context, collID, name string, at time.Time) error {
+	if _, _, err := s.pastOf(ctx, collID, at); err != nil {
+		return err
+	}
+	now := s.now()
+	tx, err := s.dialect.BeginWrite(ctx, s.db)
+	if err != nil {
+		return fmt.Errorf("drive: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, s.rb(`DELETE FROM drive_pins WHERE collection_id = ? AND (name = ? OR asked_at <= ?)`),
+		collID, name, fmtTime(now.Add(-PinLife))); err != nil {
+		return fmt.Errorf("drive: pin: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, s.rb(`INSERT INTO drive_pins (collection_id, name, at, asked_at) VALUES (?, ?, ?, ?)`),
+		collID, name, fmtTime(at.UTC().Truncate(time.Second)), fmtTime(now)); err != nil {
+		return fmt.Errorf("drive: pin: %w", err)
+	}
+	// The newest MaxPins stay. Read, then deleted by name: the two engines
+	// do not agree on a DELETE with a LIMIT.
+	rows, err := tx.QueryContext(ctx, s.rb(`SELECT name FROM drive_pins WHERE collection_id = ? ORDER BY asked_at DESC, name`), collID)
+	if err != nil {
+		return fmt.Errorf("drive: pin: %w", err)
+	}
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			rows.Close()
+			return fmt.Errorf("drive: pin: %w", err)
+		}
+		names = append(names, n)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("drive: pin: %w", err)
+	}
+	for i := MaxPins; i < len(names); i++ {
+		if names[i] == name {
+			continue // never the one just asked for (a tie on asked_at)
+		}
+		if _, err := tx.ExecContext(ctx, s.rb(`DELETE FROM drive_pins WHERE collection_id = ? AND name = ?`), collID, names[i]); err != nil {
+			return fmt.Errorf("drive: pin: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("drive: commit: %w", err)
+	}
+	return nil
+}
+
+// TouchPin renews an asked-for time that is in use, so a long copy out of
+// it does not lose its folder half way. Nothing happens when it was never
+// asked for or is no longer listed.
+func (s *Store) TouchPin(ctx context.Context, collID, name string) error {
+	now := s.now()
+	if _, err := s.db.ExecContext(ctx, s.rb(`UPDATE drive_pins SET asked_at = ? WHERE collection_id = ? AND name = ? AND asked_at > ?`),
+		fmtTime(now), collID, name, fmtTime(now.Add(-PinLife))); err != nil {
+		return fmt.Errorf("drive: touch pin: %w", err)
+	}
+	return nil
+}
+
+// Pins are the asked-for times a collection lists now, by name: those used
+// within PinLife that the collection can still show. It reads the clock,
+// not what the sweep has got to.
+func (s *Store) Pins(ctx context.Context, collID string) ([]Pin, error) {
+	c, ok, err := s.GetCollectionByID(ctx, collID)
+	if err != nil || !ok {
+		return nil, err
+	}
+	now := s.now()
+	h, keeps := c.Horizon(now)
+	if !keeps {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, s.rb(`SELECT name, at FROM drive_pins WHERE collection_id = ? AND asked_at > ? AND at >= ? ORDER BY name`),
+		collID, fmtTime(now.Add(-PinLife)), fmtTime(h))
+	if err != nil {
+		return nil, fmt.Errorf("drive: pins: %w", err)
+	}
+	defer rows.Close()
+	var out []Pin
+	for rows.Next() {
+		var p Pin
+		var at string
+		if err := rows.Scan(&p.Name, &at); err != nil {
+			return nil, fmt.Errorf("drive: pins: %w", err)
+		}
+		p.At = parseTime(at)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}

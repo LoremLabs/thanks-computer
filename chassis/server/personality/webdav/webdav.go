@@ -23,6 +23,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -79,6 +80,10 @@ type Controller struct {
 
 	logins metric.Int64Counter
 	now    func() time.Time
+
+	// pinTouched is when each asked-for time (snapshot.go) was last
+	// renewed by this node: collection id + "/" + name → time.Time.
+	pinTouched sync.Map
 }
 
 // NewController constructs (but does not start) the head. A nil store
