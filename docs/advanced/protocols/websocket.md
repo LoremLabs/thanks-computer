@@ -381,6 +381,42 @@ byte 1   kind bits: 0x01 full screen | 0x02 its first part | 0x04 its last | 0x0
 What is sealed, how, and what that does and doesn't protect is the
 client's to say: for pause, its `docs/0017-screen-share-encryption.md`.
 
+**Typing** (`--surface-input`, off by default; `chassis/surface/hand.go`).
+The publisher of a sealed share may hand its keyboard to one watcher.
+What that watcher types goes to the publisher, and the publisher's notes
+go back to one watcher, both sealed between the two: the hub passes them
+unread, and decides only how much there may be. With the flag off every
+frame type here is refused as unknown, and `watchers` doesn't say
+`"input":true`.
+
+| Direction | Text frame |
+|---|---|
+| chassis → publisher | `watchers` gains `"input":true`: it may hand its keyboard over |
+| publisher → chassis | `{"type":"open","to":"<id>"}`: the one watcher it will hear from; with no `to`, nobody |
+| watcher → chassis | `{"type":"input","data":"…"}`: what it typed. `{"type":"hand","data":"…"}`: its word about the handover (taking it, giving it back) |
+| chassis → publisher | `{"type":"input","from":"<id>","data":"…"}` and `{"type":"hand","from":"<id>","data":"…"}`, each kind in the order sent, a `hand` before any `input` that is waiting |
+| publisher → chassis | `{"type":"note","to":"<id>","data":"…"}` |
+| chassis → watcher | `{"type":"note","data":"…"}`, to that watcher alone |
+
+- Only what the watcher named by `open` sends is passed on. What anyone
+  else sends is dropped on the publisher's node, and so is what waited
+  from the one named before, when another is named.
+- A watcher is heard only once it has its box.
+- `data` is at most 2,048 characters for `input` and `note`, 256 for
+  `hand`: more is refused.
+- **Allowances**, counted in characters of `data` as received. `input`:
+  4,096 a second and 16,384 at once, for each watcher's connection.
+  `hand`: 4 frames a second, apart from `input`, so that typing never
+  holds back the word that ends it. `note`: 64 frames a second and 128
+  at once, for the share. Past an allowance a frame is dropped, with no
+  word: nothing is kept to send later or sent twice, and it is for the
+  two ends to notice (they number what they send).
+- 32 `input` frames and 4 `hand` frames may wait for a publisher that
+  isn't reading. More are dropped. A `note` for a watcher whose queue is
+  full is dropped.
+- Between nodes these are three more kinds of the relay's message, which
+  carries any kind. A node that doesn't know them drops them.
+
 **Usage.** A bound session writes a billable usage event a minute, and
 one as it ends, with `src = "surface"`, `stack = <app>/surface/<verb>`
 and the bytes it moved, priced per MiB as a TCP stream's are. One that

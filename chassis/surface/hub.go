@@ -54,6 +54,12 @@ type Limits struct {
 	PerAccount int           // connections one account may watch one share from; the oldest gives way
 	DayBytes   int64         // bytes an account may publish in a day (UTC), over all its shares; -1: any number
 	MaxAge     time.Duration // how long a grant lasts before it must be asked for again; negative: for ever
+
+	// Typing (hand.go): a publisher handing its keyboard to a watcher.
+	Input      bool // whether it may; off, nothing a watcher types is carried
+	InputRate  int  // characters of input one watcher's connection may send a second, on average
+	InputBurst int  // and at once
+	InputQueue int  // inputs that may wait for the publisher
 }
 
 func (l Limits) withDefaults() Limits {
@@ -108,6 +114,9 @@ func (l Limits) withDefaults() Limits {
 	if l.MaxAge == 0 {
 		l.MaxAge = 8 * time.Hour
 	}
+	def(&l.InputRate, 4096)
+	def(&l.InputBurst, 16384)
+	def(&l.InputQueue, 32)
 	return l
 }
 

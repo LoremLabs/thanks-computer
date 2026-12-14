@@ -31,6 +31,9 @@ const (
 	MsgInterest = 'i' // watcher's node → publisher's: Data is {"nicks":[…]}, its watchers
 	MsgKey      = 'k' // watcher's node → publisher's: a watcher needs a keyframe
 	MsgBox      = 'b' // publisher's node → watcher's: Data is {"to":id,"box":…}, a watcher's box; numbered with the frames
+	MsgInput    = 'u' // watcher's node → publisher's: Data is {"from":id,"data":…}, what a watcher typed (hand.go)
+	MsgHand     = 'h' // watcher's node → publisher's: the same, of its word about the handover
+	MsgNote     = 'n' // publisher's node → watcher's: Data is {"to":id,"data":…}, a note for one watcher
 )
 
 // Message is what one hub sends another about a share.
@@ -219,6 +222,14 @@ func (h *Hub) deliver(m Message) {
 			}
 			local.mu.Unlock()
 			local.signal()
+		}
+	case MsgInput, MsgHand:
+		if local != nil {
+			local.relayedInput(m)
+		}
+	case MsgNote:
+		if mirror != nil && mirror.from == m.From {
+			mirror.relayedNote(m)
 		}
 	}
 }

@@ -2892,6 +2892,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// (irc) installs itself in the hub. See chassis/server/surface_ops.go.
 	surfaceLim := surface.Limits{
 		Asks: conf.SurfaceAsks, PerAccount: conf.SurfaceWatchConns, DayBytes: int64(conf.SurfaceDayBytes), Rate: conf.SurfaceRate,
+		Input: conf.SurfaceInput,
 	}
 	if v := strings.TrimSpace(conf.SurfaceMaxAge); v != "" {
 		d, derr := time.ParseDuration(v)

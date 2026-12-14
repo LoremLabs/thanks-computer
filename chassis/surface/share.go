@@ -51,6 +51,12 @@ type share struct {
 	asked     bool             // sealed: a full screen was asked for, and none has started since
 	askedAt   time.Time
 
+	// Typing (hand.go).
+	inputFrom string    // the watcher whose input the publisher will hear
+	inq       [][]byte  // what it typed, waiting for the publisher
+	handq     [][]byte  // its words about the handover, which go first
+	notes     allowance // the notes the publisher may send
+
 	notify chan struct{} // something for the publisher to read
 	done   chan struct{} // closed when the share ends
 }
@@ -432,7 +438,8 @@ func (p *Pub) Read([]byte) (int, error) { return 0, errors.New("surface: read fr
 // ReadFrame waits for the next thing the hub has to tell the publisher, as
 // a text frame: {"type":"watchers","nicks":[…]} first and whenever the
 // watchers change, and {"type":"keyframe"} when one of them needs the
-// whole screen. io.EOF once the share has ended.
+// whole screen. io.EOF once the share has ended. And, of a share whose
+// keyboard is handed to a watcher, what that watcher sent (hand.go).
 //
 // The watchers that said hello are also listed one by one, as "who":
 // each with the id to address its box to, its account and its public
@@ -460,9 +467,11 @@ func (p *Pub) ReadFrame() (bool, []byte, error) {
 				Who   []Who    `json:"who,omitempty"`
 				Rate  int      `json:"rate,omitempty"`
 				Burst int      `json:"burst,omitempty"`
+				Input bool     `json:"input,omitempty"`
 			}{Type: "watchers"}
 			if s.v2 {
 				msg.Rate, msg.Burst = s.hub.lim.Rate, s.hub.lim.Burst
+				msg.Input = s.hub.lim.Input // it may hand its keyboard to a watcher (hand.go)
 			}
 			s.mu.Unlock()
 			sort.Strings(nicks)
@@ -472,6 +481,10 @@ func (p *Pub) ReadFrame() (bool, []byte, error) {
 			}
 			msg.Nicks, msg.Who = slices.Compact(nicks), who
 			b, _ := json.Marshal(msg)
+			return true, b, nil
+		case len(s.handq)+len(s.inq) > 0:
+			b := s.nextInputLocked()
+			s.mu.Unlock()
 			return true, b, nil
 		case s.wantKey:
 			s.wantKey = false
@@ -490,7 +503,8 @@ func (p *Pub) ReadFrame() (bool, []byte, error) {
 // quiet session from being closed as idle; its hello, which says its
 // frames will be sealed; and a box: the screen's key sealed for one
 // watcher, {"type":"key","to":id,"box":…}, which goes to that watcher
-// and no other, unread.
+// and no other, unread. Where typing is on, also whose input it will hear
+// and a note for one watcher (hand.go).
 func (p *Pub) Control(_ context.Context, typ string, data []byte) error {
 	s := p.s
 	switch typ {
@@ -525,6 +539,10 @@ func (p *Pub) Control(_ context.Context, typ string, data []byte) error {
 		s.mu.Unlock()
 		s.signal()
 		return nil
+	case "open", "note":
+		if s.hub.lim.Input {
+			return s.handControl(typ, data)
+		}
 	}
 	return fmt.Errorf("unknown control type %q", typ)
 }
@@ -564,6 +582,10 @@ type Sub struct {
 	live    bool      // it has every frame since a full screen, and is sent changes
 	filling bool      // it is being sent a full screen's parts
 	old     bool      // it never said hello, and has been told it is too old a client
+
+	// What it may send the publisher (hand.go), under the share's lock.
+	typing allowance
+	hands  allowance
 
 	notify chan struct{}
 	done   chan struct{}
@@ -624,6 +646,8 @@ func (w *Sub) Write([]byte) (int, error) { return 0, errors.New("surface: a watc
 // Control takes a watcher's request for a keyframe, which it makes when a
 // frame it got doesn't follow the last; its heartbeat; and its hello,
 // which gives the public key the publisher seals the screen's key to.
+// Where typing is on, also what it types and its words about the handover
+// (hand.go).
 func (w *Sub) Control(_ context.Context, typ string, data []byte) error {
 	s := w.s
 	switch typ {
@@ -647,6 +671,10 @@ func (w *Sub) Control(_ context.Context, typ string, data []byte) error {
 		return nil
 	case "hb":
 		return nil
+	case "input", "hand":
+		if s.hub.lim.Input {
+			return w.typed(typ == "hand", data)
+		}
 	}
 	return fmt.Errorf("unknown control type %q", typ)
 }
