@@ -40,7 +40,7 @@ require (
 	// chassis/processor merge fast path, and chassis/jsonx — depends on
 	// that ordering. Do not bump.
 	github.com/tidwall/sjson v1.0.4
-	github.com/yaronf/httpsign v0.5.1
+	github.com/yaronf/httpsign v0.5.2
 	github.com/yuin/goldmark v1.7.17
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.71.0
 	go.opentelemetry.io/otel v1.47.0
