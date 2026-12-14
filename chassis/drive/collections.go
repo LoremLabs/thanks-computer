@@ -34,22 +34,35 @@ type Collection struct {
 	Policy Policy
 	// Links are other collections shown inside this one, each at a folder
 	// path (links.go). The WebDAV head follows them; the ops never do.
-	Links     Links
+	Links Links
+	// Keep is how long, in seconds, the collection keeps what it was
+	// (history.go); 0 is not at all, which is every collection's default.
+	Keep int64
+	// KeptFrom is when its past begins: when it was told to keep, or later
+	// if the record was broken or cut short since. Zero while Keep is 0.
+	KeptFrom time.Time
+	// HistToken is the sync token of the last change made by a writer that
+	// records history. Every such writer leaves it equal to SyncToken, so
+	// a difference means a writer that does not record changed the drive.
+	HistToken int64
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
 
-const collectionCols = `id, tenant, name, sync_token, bytes_used, resource_count, created_at, updated_at, policy, links`
+const collectionCols = `id, tenant, name, sync_token, bytes_used, resource_count, created_at, updated_at, policy, links, keep_seconds, kept_from, hist_token`
 
 func scanCollection(r rowScanner) (Collection, error) {
 	var c Collection
 	var created, updated string
-	var policy, links sql.NullString
-	if err := r.Scan(&c.ID, &c.Tenant, &c.Name, &c.SyncToken, &c.BytesUsed, &c.ResourceCount, &created, &updated, &policy, &links); err != nil {
+	var policy, links, keptFrom sql.NullString
+	if err := r.Scan(&c.ID, &c.Tenant, &c.Name, &c.SyncToken, &c.BytesUsed, &c.ResourceCount, &created, &updated, &policy, &links, &c.Keep, &keptFrom, &c.HistToken); err != nil {
 		return Collection{}, err
 	}
 	c.CreatedAt = parseTime(created)
 	c.UpdatedAt = parseTime(updated)
+	if keptFrom.String != "" {
+		c.KeptFrom = parseTime(keptFrom.String)
+	}
 	// A stored policy that no longer parses is dropped rather than fatal:
 	// the head then allows, which is every collection's default. Validate()
 	// at the write door is what keeps a bad policy from landing.
@@ -156,7 +169,7 @@ func (s *Store) ensureCollectionOnce(ctx context.Context, tenant, name string) (
 		id := "dc_" + hxid.NewTimeSort().String()
 		if _, err := tx.ExecContext(ctx, s.rb(`
 			INSERT INTO drive_collections (`+collectionCols+`, deleted_at)
-			VALUES (?, ?, ?, 0, 0, 0, ?, ?, '', '', NULL)`),
+			VALUES (?, ?, ?, 0, 0, 0, ?, ?, '', '', 0, '', 0, NULL)`),
 			id, tenant, name, now, now); err != nil {
 			if s.dialect.IsUniqueViolationGeneric(err) {
 				return Collection{}, false, err // caller retries
@@ -284,7 +297,15 @@ type collState struct {
 	// nodes' clocks or two requests' arrivals would have given them. A
 	// view of the drive as it was at a time (history.go) rests on that.
 	Stamp string
+	// restart is set at the lock when the collection keeps its past and a
+	// writer that does not record has changed it since the last one that
+	// does: the past begins again at this change (advance writes it).
+	restart bool
 }
+
+// records reports whether this change must leave the states it ends in
+// drive_history.
+func (c collState) records() bool { return c.Keep > 0 }
 
 // stampFor is the stamp of a change to a collection last changed at last.
 func (s *Store) stampFor(last time.Time) string {
@@ -316,15 +337,32 @@ func (s *Store) lockCollection(ctx context.Context, tx txq, id string) (collStat
 	if err != nil {
 		return collState{}, fmt.Errorf("drive: lock collection: %w", err)
 	}
-	return collState{Collection: c, Stamp: s.stampFor(c.UpdatedAt)}, nil
+	st := collState{Collection: c, Stamp: s.stampFor(c.UpdatedAt)}
+	// A view of the past is only right if every change since KeptFrom is
+	// recorded. A writer that records leaves hist_token equal to the sync
+	// token; a chassis from before history (one node of a rolling deploy)
+	// moves the sync token alone. Its changes are in no record, so the
+	// past this collection can show begins again here: a time before this
+	// is refused, where it would otherwise show a drive that never was.
+	if st.records() && c.HistToken != c.SyncToken {
+		st.restart = true
+		st.KeptFrom = parseTime(st.Stamp)
+	}
+	return st, nil
 }
 
-// advance writes the collection's new sync_token and counters.
+// advance writes the collection's new sync_token and counters, and
+// hist_token beside it: this writer records history (lockCollection).
 func (s *Store) advance(ctx context.Context, tx txq, c collState, now string) error {
 	if _, err := tx.ExecContext(ctx, s.rb(`
-		UPDATE drive_collections SET sync_token = ?, bytes_used = ?, resource_count = ?, updated_at = ?
-		 WHERE id = ?`), c.SyncToken, c.BytesUsed, c.ResourceCount, now, c.ID); err != nil {
+		UPDATE drive_collections SET sync_token = ?, hist_token = ?, bytes_used = ?, resource_count = ?, updated_at = ?
+		 WHERE id = ?`), c.SyncToken, c.SyncToken, c.BytesUsed, c.ResourceCount, now, c.ID); err != nil {
 		return fmt.Errorf("drive: advance sync token: %w", err)
+	}
+	if c.restart {
+		if _, err := tx.ExecContext(ctx, s.rb(`UPDATE drive_collections SET kept_from = ? WHERE id = ?`), now, c.ID); err != nil {
+			return fmt.Errorf("drive: restart history: %w", err)
+		}
 	}
 	return nil
 }

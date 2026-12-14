@@ -502,6 +502,15 @@ func (s *Store) Put(ctx context.Context, collID, p string, r io.Reader, size int
 	res := PutResult{ETag: etag, Size: size, ModSeq: c.SyncToken}
 	if live {
 		res.ResourceID = cur.ResourceID
+		if c.records() {
+			// The version this put replaces, from the row read inside the
+			// transaction (never from the look before it).
+			if err := s.recordEnded(ctx, tx, c.SyncToken, now, causeReplaced,
+				`resource_id = ? AND deleted_at IS NULL`, cur.ResourceID); err != nil {
+				s.discard(ctx, key)
+				return PutResult{}, err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, s.rb(`
 			UPDATE drive_resources SET object_key = ?, size = ?, content_type = ?, etag = ?, modseq = ?, updated_at = ?
 			 WHERE resource_id = ?`),
@@ -836,7 +845,7 @@ func (s *Store) List(ctx context.Context, collID string, opts ListOpts) ([]Resou
 // tombstoneSubtree tombstones the live row at p and, for a directory,
 // everything below it, all at modseq token. Returns the rows and bytes it
 // removed (for the collection counters).
-func (s *Store) tombstoneSubtree(ctx context.Context, tx txq, collID, p, kind string, token int64, now string) (int64, int64, error) {
+func (s *Store) tombstoneSubtree(ctx context.Context, tx txq, collID, p, kind string, token int64, now string, record bool) (int64, int64, error) {
 	where := `collection_id = ? AND deleted_at IS NULL AND path = ?`
 	args := []any{collID, p}
 	if kind == KindDir {
@@ -846,6 +855,11 @@ func (s *Store) tombstoneSubtree(ctx context.Context, tx txq, collID, p, kind st
 	var n, bytes int64
 	if err := tx.QueryRowContext(ctx, s.rb(`SELECT COUNT(*), CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM drive_resources WHERE `+where), args...).Scan(&n, &bytes); err != nil {
 		return 0, 0, fmt.Errorf("drive: count subtree: %w", err)
+	}
+	if record {
+		if err := s.recordEnded(ctx, tx, token, now, causeDeleted, where, args...); err != nil {
+			return 0, 0, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, s.rb(`UPDATE drive_resources SET deleted_at = ?, modseq = ?, updated_at = ? WHERE `+where),
 		append([]any{now, token, now}, args...)...); err != nil {
@@ -907,7 +921,7 @@ func (s *Store) deleteWhere(ctx context.Context, collID string, opts DeleteOpts,
 			return Resource{}, err
 		}
 	}
-	n, bytes, err := s.tombstoneSubtree(ctx, tx, collID, cur.Path, cur.Kind, c.SyncToken, now)
+	n, bytes, err := s.tombstoneSubtree(ctx, tx, collID, cur.Path, cur.Kind, c.SyncToken, now, c.records())
 	if err != nil {
 		return Resource{}, err
 	}
@@ -987,7 +1001,7 @@ func (s *Store) replaceDestination(ctx context.Context, tx txq, c *collState, to
 			return nil, err
 		}
 	}
-	n, bytes, err := s.tombstoneSubtree(ctx, tx, c.ID, to, dst.Kind, c.SyncToken, now)
+	n, bytes, err := s.tombstoneSubtree(ctx, tx, c.ID, to, dst.Kind, c.SyncToken, now, c.records())
 	if err != nil {
 		return nil, err
 	}
@@ -1009,7 +1023,8 @@ func (s *Store) replaceDestination(ctx context.Context, tx txq, c *collState, to
 
 // Move renames the resource at from to to, keeping its resource id (and,
 // for a directory, every descendant's). ErrCycle when to is from or inside
-// it, or when to holds from and would be overwritten; ErrNoParent when to's parent is missing; ErrExists when to is live
+// it, or when to holds from and would be overwritten; ErrNoParent when
+// to's parent is missing; ErrExists when to is live
 // and overwrite is false — with overwrite the destination subtree is
 // deleted first (its deleted events come first too). Then one moved event
 // for the root and one per file below it.
@@ -1063,6 +1078,12 @@ func (s *Store) Move(ctx context.Context, collID, from, to string, overwrite boo
 		// characters: measured in bytes, a folder named `café` moved with
 		// every path below it one character short (found 2026-12-14).
 		cut := utf8.RuneCountInString(from) + 1
+		if c.records() {
+			if err := s.recordEnded(ctx, tx, c.SyncToken, now, causeMoved,
+				`collection_id = ? AND deleted_at IS NULL AND `+belowSQL, append([]any{collID}, belowArgs(from)...)...); err != nil {
+				return Resource{}, err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, s.rb(`
 			UPDATE drive_resources
 			   SET path = CAST(? AS TEXT) || SUBSTR(path, ?), parent_path = CAST(? AS TEXT) || SUBSTR(parent_path, ?), depth = depth + ?,
@@ -1073,6 +1094,12 @@ func (s *Store) Move(ctx context.Context, collID, from, to string, overwrite boo
 				return Resource{}, ErrExists
 			}
 			return Resource{}, fmt.Errorf("drive: move subtree: %w", err)
+		}
+	}
+	if c.records() {
+		if err := s.recordEnded(ctx, tx, c.SyncToken, now, causeMoved,
+			`resource_id = ? AND deleted_at IS NULL`, src.ResourceID); err != nil {
+			return Resource{}, err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, s.rb(`

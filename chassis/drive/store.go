@@ -197,6 +197,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			updated_at     TEXT NOT NULL,
 			policy         TEXT NOT NULL DEFAULT '',
 			links          TEXT NOT NULL DEFAULT '',
+			keep_seconds   BIGINT NOT NULL DEFAULT 0,
+			kept_from      TEXT NOT NULL DEFAULT '',
+			hist_token     BIGINT NOT NULL DEFAULT 0,
 			deleted_at     TEXT
 		)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS drive_collections_name_idx
@@ -235,6 +238,34 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			ON drive_resources (collection_id, modseq)`,
 		`CREATE INDEX IF NOT EXISTS drive_resources_object_idx
 			ON drive_resources (object_key)`,
+		// The states a path has LEFT (history.go): one row per ended
+		// state, written by the change that ended it, in a collection that
+		// keeps its past. Its own table, so that nothing that reads
+		// drive_resources (a listing, a "since" read, a signed URL) ever
+		// meets a past state.
+		`CREATE TABLE IF NOT EXISTS drive_history (
+			hist_id       TEXT PRIMARY KEY,
+			collection_id TEXT NOT NULL,
+			path          TEXT NOT NULL,
+			parent_path   TEXT NOT NULL,
+			kind          TEXT NOT NULL,
+			object_key    TEXT,
+			size          BIGINT NOT NULL DEFAULT 0,
+			content_type  TEXT NOT NULL DEFAULT '',
+			etag          TEXT NOT NULL DEFAULT '',
+			resource_id   TEXT NOT NULL,
+			from_at       TEXT NOT NULL,
+			to_at         TEXT NOT NULL,
+			cause         TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS drive_history_parent_idx
+			ON drive_history (collection_id, parent_path, to_at)`,
+		`CREATE INDEX IF NOT EXISTS drive_history_path_idx
+			ON drive_history (collection_id, path, to_at)`,
+		`CREATE INDEX IF NOT EXISTS drive_history_object_idx
+			ON drive_history (object_key)`,
+		`CREATE INDEX IF NOT EXISTS drive_history_to_idx
+			ON drive_history (collection_id, to_at)`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {
@@ -250,6 +281,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 	for _, c := range []struct{ table, column, ddl string }{
 		{"drive_collections", "policy", `ALTER TABLE drive_collections ADD COLUMN policy TEXT NOT NULL DEFAULT ''`},
 		{"drive_collections", "links", `ALTER TABLE drive_collections ADD COLUMN links TEXT NOT NULL DEFAULT ''`},
+		{"drive_collections", "keep_seconds", `ALTER TABLE drive_collections ADD COLUMN keep_seconds BIGINT NOT NULL DEFAULT 0`},
+		{"drive_collections", "kept_from", `ALTER TABLE drive_collections ADD COLUMN kept_from TEXT NOT NULL DEFAULT ''`},
+		{"drive_collections", "hist_token", `ALTER TABLE drive_collections ADD COLUMN hist_token BIGINT NOT NULL DEFAULT 0`},
 	} {
 		if _, err := s.db.ExecContext(ctx, `SELECT `+c.column+` FROM `+c.table+` WHERE 1 = 0`); err == nil {
 			continue
