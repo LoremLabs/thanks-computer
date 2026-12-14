@@ -66,9 +66,9 @@ func (s *Store) SetCollectionPolicy(ctx context.Context, tenant, name string, p 
 		return Collection{}, err
 	}
 	res, err := s.db.ExecContext(ctx, s.rb(`
-		UPDATE drive_collections SET policy = ?, updated_at = ?
+		UPDATE drive_collections SET policy = ?, updated_at = `+laterOf+`
 		 WHERE tenant = ? AND name = ? AND deleted_at IS NULL`),
-		p.String(), fmtTime(s.now()), tenant, strings.TrimSpace(name))
+		append([]any{p.String()}, laterArgs(fmtTime(s.now()), tenant, strings.TrimSpace(name))...)...)
 	if err != nil {
 		return Collection{}, fmt.Errorf("drive: set collection policy: %w", err)
 	}
@@ -92,9 +92,9 @@ func (s *Store) SetCollectionLinks(ctx context.Context, tenant, name string, l L
 		return Collection{}, err
 	}
 	res, err := s.db.ExecContext(ctx, s.rb(`
-		UPDATE drive_collections SET links = ?, updated_at = ?
+		UPDATE drive_collections SET links = ?, updated_at = `+laterOf+`
 		 WHERE tenant = ? AND name = ? AND deleted_at IS NULL`),
-		l.String(), fmtTime(s.now()), tenant, strings.TrimSpace(name))
+		append([]any{l.String()}, laterArgs(fmtTime(s.now()), tenant, strings.TrimSpace(name))...)...)
 	if err != nil {
 		return Collection{}, fmt.Errorf("drive: set collection links: %w", err)
 	}
@@ -238,7 +238,6 @@ func (s *Store) ListCollections(ctx context.Context, tenant string) ([]Collectio
 // no such live collection. No mutation events are emitted: the collection
 // itself is the subscription a consumer keys on.
 func (s *Store) DeleteCollection(ctx context.Context, tenant, name string, force bool) (bool, error) {
-	now := fmtTime(s.now())
 	tx, err := s.dialect.BeginWrite(ctx, s.db)
 	if err != nil {
 		return false, fmt.Errorf("drive: begin: %w", err)
@@ -257,6 +256,7 @@ func (s *Store) DeleteCollection(ctx context.Context, tenant, name string, force
 	if c.ResourceCount > 0 && !force {
 		return false, ErrNotEmpty
 	}
+	now := s.stampFor(c.UpdatedAt)
 	token := c.SyncToken + 1
 	if _, err := tx.ExecContext(ctx, s.rb(`
 		UPDATE drive_resources SET deleted_at = ?, modseq = ?, updated_at = ?
@@ -275,9 +275,34 @@ func (s *Store) DeleteCollection(ctx context.Context, tenant, name string, force
 }
 
 // collState is what lockCollection reads: the counters every mutation
-// checks and advances.
+// checks and advances, and the stamp the mutation writes.
 type collState struct {
 	Collection
+	// Stamp is the time of this change, as it is stored: the clock, or the
+	// collection's own last stamp when that is later. Read under the lock,
+	// so a collection's stamps never run backwards, whatever order two
+	// nodes' clocks or two requests' arrivals would have given them. A
+	// view of the drive as it was at a time (history.go) rests on that.
+	Stamp string
+}
+
+// stampFor is the stamp of a change to a collection last changed at last.
+func (s *Store) stampFor(last time.Time) string {
+	t := s.now()
+	if last.After(t) {
+		t = last
+	}
+	return fmtTime(t)
+}
+
+// laterOf sets a time column to the given time unless the column is
+// already later: a write that is not a change of the collection's files
+// (its policy, its links) must not pull the collection's stamp back.
+// Stored times are fixed-width UTC text, so they compare as text.
+const laterOf = `CASE WHEN updated_at > ? THEN updated_at ELSE ? END`
+
+func laterArgs(now string, rest ...any) []any {
+	return append([]any{now, now}, rest...)
 }
 
 // lockCollection reads (and on Postgres row-locks) the live collection's
@@ -291,7 +316,7 @@ func (s *Store) lockCollection(ctx context.Context, tx txq, id string) (collStat
 	if err != nil {
 		return collState{}, fmt.Errorf("drive: lock collection: %w", err)
 	}
-	return collState{Collection: c}, nil
+	return collState{Collection: c, Stamp: s.stampFor(c.UpdatedAt)}, nil
 }
 
 // advance writes the collection's new sync_token and counters.

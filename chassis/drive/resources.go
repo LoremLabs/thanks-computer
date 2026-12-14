@@ -450,7 +450,6 @@ func (s *Store) Put(ctx context.Context, collID, p string, r io.Reader, size int
 	etag := hex.EncodeToString(h.Sum(nil))
 
 	// Metadata.
-	now := fmtTime(s.now())
 	tx, err := s.dialect.BeginWrite(ctx, s.db)
 	if err != nil {
 		s.discard(ctx, key)
@@ -463,6 +462,7 @@ func (s *Store) Put(ctx context.Context, collID, p string, r io.Reader, size int
 		s.discard(ctx, key)
 		return PutResult{}, err
 	}
+	now := c.Stamp
 	if err := s.requireParent(ctx, tx, collID, p); err != nil {
 		s.discard(ctx, key)
 		return PutResult{}, err
@@ -562,7 +562,6 @@ func (s *Store) Mkdir(ctx context.Context, collID, p string) (Resource, error) {
 	if p == "" {
 		return Resource{}, fmt.Errorf("%w: the root already exists", ErrBadPath)
 	}
-	now := fmtTime(s.now())
 	tx, err := s.dialect.BeginWrite(ctx, s.db)
 	if err != nil {
 		return Resource{}, fmt.Errorf("drive: begin: %w", err)
@@ -573,6 +572,7 @@ func (s *Store) Mkdir(ctx context.Context, collID, p string) (Resource, error) {
 	if err != nil {
 		return Resource{}, err
 	}
+	now := c.Stamp
 	if err := s.requireParent(ctx, tx, collID, p); err != nil {
 		return Resource{}, err
 	}
@@ -877,7 +877,6 @@ func (s *Store) DeleteByID(ctx context.Context, collID, resID string, opts Delet
 }
 
 func (s *Store) deleteWhere(ctx context.Context, collID string, opts DeleteOpts, find func(txq) (Resource, bool, error)) (Resource, error) {
-	now := fmtTime(s.now())
 	tx, err := s.dialect.BeginWrite(ctx, s.db)
 	if err != nil {
 		return Resource{}, fmt.Errorf("drive: begin: %w", err)
@@ -888,6 +887,7 @@ func (s *Store) deleteWhere(ctx context.Context, collID string, opts DeleteOpts,
 	if err != nil {
 		return Resource{}, err
 	}
+	now := c.Stamp
 	cur, live, err := find(tx)
 	if err != nil {
 		return Resource{}, err
@@ -1025,7 +1025,6 @@ func (s *Store) Move(ctx context.Context, collID, from, to string, overwrite boo
 	if overwrite && IsInside(from, to) {
 		return Resource{}, ErrCycle
 	}
-	now := fmtTime(s.now())
 	tx, err := s.dialect.BeginWrite(ctx, s.db)
 	if err != nil {
 		return Resource{}, fmt.Errorf("drive: begin: %w", err)
@@ -1036,6 +1035,7 @@ func (s *Store) Move(ctx context.Context, collID, from, to string, overwrite boo
 	if err != nil {
 		return Resource{}, err
 	}
+	now := c.Stamp
 	src, live, err := s.getResourceQ(ctx, tx, collID, from, false, true)
 	if err != nil {
 		return Resource{}, err
@@ -1214,7 +1214,6 @@ func (s *Store) copyBetween(ctx context.Context, srcID, from, collID, to string,
 	}
 
 	// Metadata.
-	now := fmtTime(s.now())
 	tx, err := s.dialect.BeginWrite(ctx, s.db)
 	if err != nil {
 		s.discard(ctx, newKeys...)
@@ -1231,6 +1230,7 @@ func (s *Store) copyBetween(ctx context.Context, srcID, from, collID, to string,
 	if err != nil {
 		return fail(err)
 	}
+	now := c.Stamp
 	src, live, err := s.getResourceQ(ctx, tx, srcID, from, false, true)
 	if err != nil {
 		return fail(err)
