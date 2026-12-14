@@ -110,3 +110,18 @@ func LikePrefix(p string) string {
 
 // likeEscape is the ESCAPE clause that pairs with LikePrefix.
 const likeEscape = ` ESCAPE '` + opname.LikeEscapeChar + `'`
+
+// belowSQL is the predicate for "every path strictly below a folder", and
+// belowArgs its three arguments. LIKE alone is not enough: on SQLite it
+// ignores the case of ASCII letters, so `Docs/%` also matched `docs/x`, and
+// a delete, a move or a listing of one folder took the other's files
+// (found 2026-12-14; Postgres compares exactly). The prefix is therefore
+// compared exactly as well, by its length in CHARACTERS, which is what
+// SUBSTR counts on both engines. The casts are for Postgres, which will not
+// guess a parameter's type inside an expression.
+const belowSQL = `(path LIKE ?` + likeEscape + ` AND SUBSTR(path, 1, CAST(? AS INTEGER)) = CAST(? AS TEXT))`
+
+func belowArgs(p string) []any {
+	pre := p + "/"
+	return []any{LikePrefix(p), utf8.RuneCountInString(pre), pre}
+}

@@ -788,8 +788,8 @@ func (s *Store) List(ctx context.Context, collID string, opts ListOpts) ([]Resou
 		where = append(where, "parent_path = ?")
 		args = append(args, p)
 	case p != "":
-		where = append(where, "path LIKE ?"+likeEscape)
-		args = append(args, LikePrefix(p))
+		where = append(where, belowSQL)
+		args = append(args, belowArgs(p)...)
 	}
 	if !opts.IncludeDeleted {
 		where = append(where, "deleted_at IS NULL")
@@ -840,8 +840,8 @@ func (s *Store) tombstoneSubtree(ctx context.Context, tx txq, collID, p, kind st
 	where := `collection_id = ? AND deleted_at IS NULL AND path = ?`
 	args := []any{collID, p}
 	if kind == KindDir {
-		where = `collection_id = ? AND deleted_at IS NULL AND (path = ? OR path LIKE ?` + likeEscape + `)`
-		args = append(args, LikePrefix(p))
+		where = `collection_id = ? AND deleted_at IS NULL AND (path = ? OR ` + belowSQL + `)`
+		args = append(args, belowArgs(p)...)
 	}
 	var n, bytes int64
 	if err := tx.QueryRowContext(ctx, s.rb(`SELECT COUNT(*), CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM drive_resources WHERE `+where), args...).Scan(&n, &bytes); err != nil {
@@ -1060,8 +1060,8 @@ func (s *Store) Move(ctx context.Context, collID, from, to string, overwrite boo
 			UPDATE drive_resources
 			   SET path = CAST(? AS TEXT) || SUBSTR(path, ?), parent_path = CAST(? AS TEXT) || SUBSTR(parent_path, ?), depth = depth + ?,
 			       modseq = ?, updated_at = ?
-			 WHERE collection_id = ? AND deleted_at IS NULL AND path LIKE ?`+likeEscape),
-			to, cut, to, cut, Depth(to)-Depth(from), c.SyncToken, now, collID, LikePrefix(from)); err != nil {
+			 WHERE collection_id = ? AND deleted_at IS NULL AND `+belowSQL),
+			append([]any{to, cut, to, cut, Depth(to) - Depth(from), c.SyncToken, now, collID}, belowArgs(from)...)...); err != nil {
 			if s.dialect.IsUniqueViolationGeneric(err) {
 				return Resource{}, ErrExists
 			}
@@ -1320,7 +1320,7 @@ func (s *Store) copyBetween(ctx context.Context, srcID, from, collID, to string,
 func (s *Store) listQ(ctx context.Context, q txq, collID, p string) ([]Resource, error) {
 	rows, err := q.QueryContext(ctx, s.rb(`
 		SELECT `+resourceCols+` FROM drive_resources
-		 WHERE collection_id = ? AND deleted_at IS NULL AND path LIKE ?`+likeEscape+` ORDER BY path`), collID, LikePrefix(p))
+		 WHERE collection_id = ? AND deleted_at IS NULL AND `+belowSQL+` ORDER BY path`), append([]any{collID}, belowArgs(p)...)...)
 	if err != nil {
 		return nil, fmt.Errorf("drive: list subtree: %w", err)
 	}

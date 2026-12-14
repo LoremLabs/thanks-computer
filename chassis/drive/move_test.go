@@ -51,3 +51,61 @@ func TestMoveFolderWithNonASCIIName(t *testing.T) {
 		})
 	}
 }
+
+// Two folders that differ only in the case of their letters are two
+// folders. Found 2026-12-14: on SQLite, LIKE ignores ASCII case, so a
+// delete, a move or a listing of Docs also took what is under docs.
+func TestSubtreeOperationsKeepToTheirOwnCase(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*drive.Store, string) {
+		s, _ := newTestStore(t)
+		c := newColl(t, s)
+		for _, d := range []string{"Docs", "docs"} {
+			if _, err := s.Mkdir(ctx, c.ID, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put(t, s, c.ID, "Docs/upper.txt", "U")
+		put(t, s, c.ID, "docs/lower.txt", "l")
+		return s, c.ID
+	}
+	t.Run("delete", func(t *testing.T) {
+		s, id := setup(t)
+		if _, err := s.Delete(ctx, id, "Docs", drive.DeleteOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := s.Stat(ctx, id, "docs/lower.txt"); !ok {
+			t.Error("deleting Docs took docs/lower.txt")
+		}
+	})
+	t.Run("move", func(t *testing.T) {
+		s, id := setup(t)
+		if _, err := s.Move(ctx, id, "Docs", "Moved", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := s.Stat(ctx, id, "docs/lower.txt"); !ok {
+			t.Error("moving Docs took docs/lower.txt")
+		}
+		if _, ok, _ := s.Stat(ctx, id, "Moved/upper.txt"); !ok {
+			t.Error("Moved/upper.txt is not there")
+		}
+	})
+	t.Run("list", func(t *testing.T) {
+		s, id := setup(t)
+		rows, err := s.List(ctx, id, drive.ListOpts{Path: "Docs", Recursive: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || rows[0].Path != "Docs/upper.txt" {
+			t.Errorf("below Docs: %v", paths(rows))
+		}
+	})
+}
+
+func paths(rows []drive.Resource) []string {
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.Path)
+	}
+	return out
+}
