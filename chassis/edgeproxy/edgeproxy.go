@@ -146,7 +146,18 @@ type Facts struct {
 	ALPN       string // PP2_TYPE_ALPN
 	TLS        bool   // PP2_TYPE_SSL says the client leg was TLS
 	TLSVersion string // PP2_SUBTYPE_SSL_VERSION, in crypto/tls spelling ("TLS 1.3")
+
+	// Custody: the edge keeps the client's socket, and what follows the
+	// header is frames (custody.go). Resumed is the state the last handler
+	// released, when the connection carries a session on: bytes, kept as a
+	// string so that Facts stays comparable.
+	Custody bool
+	Resumed string
 }
+
+// errCustodyVersion is a custody TLV this chassis can't read: the stream
+// behind it is frames it may not know, so the connection is closed.
+var errCustodyVersion = errors.New("edgeproxy: a custody TLV of a version this chassis doesn't know")
 
 // Read reports what the edge said about conn, blocking until the header
 // has arrived (bounded by Wrap's headerTimeout). Call it off the accept
@@ -182,6 +193,12 @@ func Read(conn net.Conn) (Facts, error) {
 			f.Authority = string(t.Value)
 		case proxyproto.PP2_TYPE_ALPN:
 			f.ALPN = string(t.Value)
+		case PP2TypeCustody:
+			if len(t.Value) == 0 || t.Value[0] != CustodyVersion || len(t.Value)-1 > MaxState {
+				return Facts{}, errCustodyVersion
+			}
+			f.Custody = true
+			f.Resumed = string(t.Value[1:])
 		}
 	}
 	if ssl, ok := tlvparse.FindSSL(tlvs); ok && ssl.ClientSSL() {

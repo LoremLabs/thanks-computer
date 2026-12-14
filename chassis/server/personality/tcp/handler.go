@@ -10,6 +10,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/loremlabs/thanks-computer/chassis/edgeproxy"
 	"github.com/loremlabs/thanks-computer/chassis/event"
 	"github.com/loremlabs/thanks-computer/chassis/kv"
 	"github.com/loremlabs/thanks-computer/chassis/notebook"
@@ -143,11 +144,11 @@ type RoutedConn struct {
 	// docs/advanced/fuel.md: 1 fuel ≈ 100µs of chassis work.
 	AddFuel func(fuel int64)
 
-	// Custody. Something in front of the head may hold the client's socket
-	// itself, and be able to hand this connection on to another node when
-	// this one stops, without the client reconnecting. Then Park and
-	// Release are set; on a connection nobody holds they are nil, and a
-	// handler ends it in its protocol's words, as before.
+	// Custody. An edge in front of the head may keep the client's socket
+	// itself (edgeproxy/custody.go), and hand this connection on to
+	// another node when this one stops, without the client reconnecting.
+	// Then Park and Release are set; on a connection nobody holds they are
+	// nil, and a handler ends it in its protocol's words, as before.
 	//
 	// Park asks for the client's input to stop. Conn.Read then returns
 	// ErrParked once every byte the client had sent has been read, so the
@@ -167,7 +168,8 @@ type RoutedConn struct {
 	// Resumed is the state the handler before this one released: this
 	// connection is one a client already holds. nil on a new connection.
 	// It has passed through whoever holds the socket, so a handler treats
-	// it as a claim to check, not a fact.
+	// it as a claim to check, not a fact. The connect run has run again
+	// for it, on this node, and its events say `@tcp.resumed`.
 	Resumed []byte
 }
 
@@ -206,7 +208,7 @@ var (
 
 // ErrParked is what Conn.Read returns after RoutedConn.Park: the client's
 // input has stopped, and every byte of it has been read.
-var ErrParked = errors.New("parked")
+var ErrParked = edgeproxy.ErrParked
 
 // DeniedError is the admission gate refusing one event (a suspended
 // tenant, a rate limit). The handler says so in its protocol's words and

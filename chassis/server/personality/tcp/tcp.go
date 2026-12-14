@@ -124,6 +124,13 @@ type connection struct {
 	route      RouteStamp
 	revalidate bool
 
+	// custody is set when the edge keeps the client's socket
+	// (edgeproxy/custody.go): c.Conn is then the same value, and the
+	// handler may park and release the connection. resumed is the state
+	// the handler before this one released, on another node.
+	custody *edgeproxy.Custody
+	resumed []byte
+
 	meter meter
 }
 
@@ -525,6 +532,15 @@ func (tcp *TCPController) edgeFacts(c *connection) error {
 	if f.Authority != "" {
 		c.host, c.hostSource = f.Authority, "edge"
 	}
+	if f.Custody {
+		// From here every byte either way is a frame: the greeting and
+		// a refusal the head writes itself included.
+		c.custody = edgeproxy.NewCustody(c.Conn)
+		c.Conn = c.custody
+		if f.Resumed != "" {
+			c.resumed = []byte(f.Resumed)
+		}
+	}
 	return nil
 }
 
@@ -547,6 +563,12 @@ func (tcp *TCPController) stamp(b *jsonx.Builder, c *connection, src, rid string
 	// (0, the connect run, whose rid is the connection's).
 	b.Set("_txc.tcp.conn", c.rid)
 	b.Set("_txc.tcp.seq", c.seq.Add(1)-1)
+	// A connection a client already held, handed on from another node:
+	// the connect run is this node's first look at it, not the client's
+	// arrival, and a stack that greets can tell.
+	if c.resumed != nil {
+		b.Set("_txc.tcp.resumed", true)
+	}
 	// Listener name is what the ingress router keys on when there is no
 	// hostname. Operator names come from `name=addr` entries in
 	// --tcp-listen-addrs; bare addresses keep the back-compat "default".
@@ -664,12 +686,23 @@ func (tcp *TCPController) serve(c *connection) {
 	}
 	tcp.pin(c, res)
 	tcp.decided(c, "accepted")
+	if c.custody != nil {
+		// The edge learns the connection reached a handler: before this,
+		// nothing was done with the state it carried, and the edge may
+		// take it to another node.
+		if err := c.custody.Accepted(); err != nil {
+			return
+		}
+	}
 
 	// From here the bytes are the handler's.
 	ctx := context.WithValue(tcp.ctx, config.CtxKeyRid, c.rid)
 	why := "done"
 	if err := tcp.serveProtocol(ctx, c); err != nil {
 		why = err.Error()
+	}
+	if c.custody != nil && c.custody.Released() {
+		why = "released"
 	}
 	in, out, fuel, unbilled := c.meter.totals()
 	tcp.pu.Logger.Info("tcp connection closed", zap.String("rid", c.rid),
@@ -754,6 +787,9 @@ func (tcp *TCPController) routedConn(c *connection) RoutedConn {
 			return tcp.emit(ctx, c, ev)
 		},
 		AddFuel: c.meter.add,
+	}
+	if c.custody != nil {
+		rc.Park, rc.Release, rc.Resumed = c.custody.Park, c.custody.Release, c.resumed
 	}
 	if ra, ok := c.RemoteAddr().(*net.TCPAddr); ok {
 		rc.ClientIP, rc.RemotePort = ra.IP.String(), ra.Port

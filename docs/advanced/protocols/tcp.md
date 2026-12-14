@@ -46,6 +46,7 @@ heads: `@tcp.*` holds facts the chassis observed (read-only),
 | `@tcp.host` | The connection's canonical hostname (TLS SNI, lower-cased, port and trailing dot dropped) — the routing fact detect-tenant reads |
 | `@tcp.tls.enabled` | Whether the client's connection is TLS |
 | `@tcp.tls.{sni,alpn,version}` | What the handshake observed (`sni` is the raw name; `host` above is its canonical form) |
+| `@tcp.resumed` | `true` on every event of a connection another node handed on ([below](#an-edge-that-keeps-the-clients-connection)); absent otherwise. Its connect run is this node's first look at it, not the client's arrival |
 
 The `@tcp.host` / `@tcp.tls.*` facts read the same whether the chassis
 terminated TLS itself (`;tls`) or a trusted edge did and reported it
@@ -154,6 +155,52 @@ does); for Caddy, whose layer4 proxy sends no TLVs, the
 [`caddy/proxytlv`](https://github.com/loremlabs/thanks-computer/tree/main/caddy/proxytlv)
 module adds them.
 
+### An edge that keeps the client's connection
+
+An edge already holds the client's socket and opens one of its own to the
+chassis. Tied together, the client is disconnected whenever the node
+behind it stops. An edge that takes **custody** unties them: a node that
+stops gives each session back, the edge opens a connection to another
+node, and the client never reconnects.
+
+The edge asks with one more TLV in its header:
+
+| TLV | Value |
+|---|---|
+| `0xE1` | One byte, the version (`1`), then the state the last handler released; empty for a new connection |
+
+With it, what follows the header is frames, both ways: a type byte, a
+3-byte big-endian length, the payload.
+
+| Frame | Direction | Meaning |
+|---|---|---|
+| `1` data | both | The client's bytes, or bytes for it |
+| `2` accepted | to the edge | The connection reached its handler |
+| `3` park | to the edge | Stop reading the client |
+| `4` parked | to the chassis | It has stopped, and every byte read was sent |
+| `5` release | to the edge | The handler is done: 2-byte length and state, then what it read and did not act on |
+
+- A connection the chassis closes without `release` is over: the edge
+  closes the client's.
+- One closed before `accepted` reached no handler, so nothing was done
+  with its state. The edge may take it to another node. A refusal at the
+  door (`503 draining`) is a line, not a frame, and comes before
+  `accepted`.
+- After `release` the edge sends the state in the next connection's TLV,
+  and the unread bytes as its first data frame.
+- A version the chassis does not know closes the connection before any
+  run.
+
+Only a handler that can carry a session on releases one; today that is
+`irc`. The line handler and `echo` work over frames and are ended as
+before. `chassis/edgeproxy` has both sides: `Custody` for the chassis,
+and `Holder`, which an edge builds its proxy around.
+
+A stack sees none of this but `@tcp.resumed`. The connect run runs again
+on the new node, so the route must still stand, and a `@tcp.res.write`
+there is sent to a client that has been connected all along: a stack
+that greets tests `@tcp.resumed`.
+
 ## Protocol handlers
 
 ```text
@@ -251,6 +298,16 @@ func (h *ircHandler) ServeConn(ctx context.Context, rc tcp.RoutedConn) error {
   left. `irc` uses it to say `ERROR :Server restarting`, spread over the
   window. The server cancels `ServeConn`'s context before `Stop`, so a
   Drainer's connections must not end on that context alone.
+- Where the edge keeps the client's connection, `rc.Park` and
+  `rc.Release` are set, and a handler can hand its session on instead of
+  ending it. `Park` stops the client's input: `rc.Conn.Read` then returns
+  `tcp.ErrParked` once every byte the client sent has been read.
+  `Release(state, unread)` gives the connection back, with what the next
+  handler needs and whatever was read and not acted on. The next node's
+  handler finds the state in `rc.Resumed` and reads the unread bytes
+  first. State is at most 1,024 bytes and has passed through the edge:
+  keep the session yourself and release a reference to it, good once, as
+  `irc` does. Both are nil on a connection nobody keeps.
 - The stack's verdict for a new source needs its own author-writable
   subtree (`@irc.res.*`), allow-listed alongside `tcp.res` when the
   handler lands. Names another head owns (`mail`, `http`, `cron`, …) are
