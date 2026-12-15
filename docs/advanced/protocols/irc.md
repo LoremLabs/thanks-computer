@@ -18,7 +18,7 @@ Give a TCP listener the handler, and say which id_tokens it accepts:
 ```sh
 txco serve --personalities web,admin,tcp \
   --tcp-listen-addrs "irc=:6697;tls;handler=irc" \
-  --irc-oidc-issuers "https://auth.ident.agency=pause"
+  --irc-oidc-issuers "https://id.example.com=chat-app"
 ```
 
 The handler needs the node's notebook store (history) and KV store (nick
@@ -80,7 +80,7 @@ Three failed sign-ins on one connection close it.
 error message or part of a trace, whatever the trace settings.
 
 ```txcl
-WHEN @irc.cmd == "LOGIN" && @irc.aud == "pause"
+WHEN @irc.cmd == "LOGIN" && @irc.aud == "chat-app"
   EMIT @irc.res.action = "allow"
 ```
 
@@ -107,7 +107,7 @@ under `@irc.res.*`.
 | `REDACT` ([deleting a message](#deleting-a-message)) | `channel`, `room`, `private`, `owner` (whether the account owns the room); or, of a direct message, `target` (the other account) and `direct` (true); and `author` (who wrote the message), `own` (whether that is the account asking), `age` (seconds since it was said), `account`, `nick`. Never the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL REDACT REDACT_FORBIDDEN`) | refused |
 | `SURFACE` ([sharing a screen](#sharing-a-screen), by a member of a room) | `verb` (`share` or `watch`), `channel`, `room` (true), `private`, `owner`, `target` (whose screen: the account itself to share), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
-| `NOTIFY` (see "Telling people who aren't on", below) | `kind` (`direct` or `mention`), `target` (whom it's for), `account` and `nick` (who wrote), `text` (as a person reads it: no formatting codes, a `/me` unwrapped), `action`, `msgid`, `at_ms` (when it was stored, Unix ms), `conv` (the conversation or channel's id), `read_key` (`target`'s read marker, in `irc.read`); for a direct message `first`, for a mention `channel`, `room` and `private` | none: it runs after the fact | — |
+| `NOTIFY` (see "Telling people", below) | `kind` (`direct` or `mention`), `target` (whom it's for), `on` (whether `target` has a connection anywhere on the network), `account` and `nick` (who wrote), `text` (as a person reads it: no formatting codes, a `/me` unwrapped), `action`, `msgid`, `at_ms` (when it was stored, Unix ms), `conv` (the conversation or channel's id), `read_key` (`target`'s read marker, in `irc.read`); for a direct message `first`, for a mention `channel`, `room` and `private` | none: it runs after the fact | — |
 
 A JOIN of several channels is one run per channel. **A JOIN fails closed**,
 like a sign-in: without `allow` it is refused, so a network has exactly the
@@ -203,19 +203,39 @@ marker before the end of its names. Markers are the tenant's, in KV
 (`irc.read`, key `<account>.<id>`, value `{at, ms}`: `ms` is `at` in Unix
 milliseconds, for rules), one write per move.
 
-**Telling people who aren't on.** After a direct message or a channel line
-is stored and delivered, each account it was for that has no connection
-anywhere on the network is a `NOTIFY` run of its own, so the stack can tell
-them another way, such as by email. A direct message is for its recipient.
-A channel line (a `PRIVMSG`, never a `NOTICE`) is for each account it names
-the way a client marks a mention (the nick as a whole word, in any case)
-that may read the channel: a room's members, or, in one of the network's own
-channels, any account with a nick. So nobody outside a private room learns
-of it. A line starts at most 5 runs, and a speaker naming themselves none.
-Nothing waits for a `NOTIFY` run, and what it says changes nothing. To tell
-someone only if it is still unread later, a rule can `txco://schedule` the
-run's facts (`schedule_in`) and then compare the marker at `read_key` (its
-`ms`, absent until one is set) with `at_ms`.
+**Telling people.** After a direct message or a channel line is stored and
+delivered, each account it was for is a `NOTIFY` run of its own, so the
+stack can tell them another way, such as by email or a push to their phone.
+A direct message is for its recipient. A channel line (a `PRIVMSG`, never a
+`NOTICE`) is for each account it names the way a client marks a mention (the
+nick as a whole word, in any case) that may read the channel: a room's
+members, or, in one of the network's own channels, any account with a nick.
+So nobody outside a private room learns of it. A line starts at most 5 runs,
+for those who aren't on first, then those who are, and a speaker naming
+themselves none. Nothing waits for a
+`NOTIFY` run, and what it says changes nothing.
+
+Whom to tell, how and when is the stack's to decide:
+
+- **`on`** is whether the account has a connection anywhere on the network
+  as the run starts. Connected is not looking: a client left open on a desk
+  is on. An op that should only reach people who are away gates on
+  `@irc.on != true`.
+- **Still unread later.** To tell someone only if they haven't read it in a
+  while, an op can `txco://schedule` the run's facts (`schedule_in`). When
+  it fires, it compares the marker at `read_key` (its `ms`, absent until one
+  is set) with `at_ms`. Someone on usually needs a shorter wait than someone
+  away.
+
+```txcl
+# Email only people who are away; the scheduled run checks the marker.
+WHEN @irc.cmd == "NOTIFY" && @irc.on != true
+  EXEC "txco://schedule"
+  WITH idempotency_key = &concat("notify.", @irc.target, ".", @irc.msgid),
+       schedule_in = 300,
+       payload = &object("job", "notify", "target", @irc.target,
+                         "read_key", @irc.read_key, "at_ms", @irc.at_ms)
+```
 
 ## Shadowing a message
 
@@ -424,8 +444,8 @@ WHEN @irc.cmd == "TOPIC" && @irc.room == true && @irc.owner == true
 
 ## Sharing a screen
 
-A member of a room can share a screen with it, and another member watch it
-(pause's `/share` and `/watch`). The screen never goes through IRC, which
+A member of a room can share a screen with it, and another member watch it.
+The screen never goes through IRC, which
 would run the stack for every frame, store it and trace it. IRC's part is
 to say who may, since a connection here is already signed in and only it
 can ask the tenant's rules:

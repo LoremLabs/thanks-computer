@@ -24,9 +24,9 @@ func TestShadow(t *testing.T) {
 	h := newHarness(t, nil)
 	h.setRules(shadowRules)
 	alice, mal, eve := h.dial("alice"), h.dial("mal"), h.dial("eve")
-	alice.signIn("alice", h.token("a", "pause"), redactCaps...)
-	mal.signIn("mal", h.token("m", "pause"), redactCaps...)
-	eve.signIn("eve", h.token("e", "pause"), "message-tags", "server-time", "batch", "draft/chathistory") // no echo-message
+	alice.signIn("alice", h.token("a", "chat-app"), redactCaps...)
+	mal.signIn("mal", h.token("m", "chat-app"), redactCaps...)
+	eve.signIn("eve", h.token("e", "chat-app"), "message-tags", "server-time", "batch", "draft/chathistory") // no echo-message
 	for _, c := range []*testClient{alice, mal, eve} {
 		c.join("#lobby")
 	}
@@ -111,13 +111,13 @@ func TestShadowAcrossNodes(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	h.setRules(shadowRules)
 	mal := h.dialTo(a, "mal")
-	mal.signIn("mal", h.token("m", "pause"), redactCaps...)
+	mal.signIn("mal", h.token("m", "chat-app"), redactCaps...)
 	mal.join("#lobby")
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"), redactCaps...)
+	alice.signIn("alice", h.token("a", "chat-app"), redactCaps...)
 	alice.join("#lobby")
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"), redactCaps...)
+	bob.signIn("bob", h.token("b", "chat-app"), redactCaps...)
 	bob.join("#lobby")
 	alice.expect("bob!bob@user/bob JOIN #lobby")
 	var frames atomic.Int64

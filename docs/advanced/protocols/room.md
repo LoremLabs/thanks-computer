@@ -53,8 +53,9 @@ stdout carries only replies; the chassis's log and state are in
 `<dir>/.txco/pipe/` (`--keep-data=false` for a scratch directory instead). It
 answers within about a second the first time and after an edit, and within a fifth
 of a second otherwise. The same stack runs on a tenant unchanged: `txco push _room`
-it there and read the pipe with `thanks`. pause's chat bots are
-built this way (`pause bot -- txco pipe ./mybot`).
+it there and read the pipe with `thanks`. A chat client that runs a bot as a
+program, messages in and replies out, can run `txco pipe ./mybot` as that
+program.
 
 ## The event
 

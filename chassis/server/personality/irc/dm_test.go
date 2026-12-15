@@ -26,11 +26,11 @@ func stamp(t time.Time) string {
 func TestDirectMessages(t *testing.T) {
 	h := newHarness(t, nil)
 	alice := h.dial("alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	again := h.dial("alice-again")
-	again.signIn("alice", h.token("a", "pause"), "echo-message")
+	again.signIn("alice", h.token("a", "chat-app"), "echo-message")
 	bob := h.dial("bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 
 	// No verdict: off, as before. The stack was asked, with what it needs.
 	alice.send("PRIVMSG bob :hi")
@@ -91,17 +91,17 @@ func TestDirectMessageHistory(t *testing.T) {
 	start := time.Now().Add(-time.Minute)
 
 	bob := h.dial("bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.send("QUIT")
 	bob.closed()
 
 	alice := h.dial("alice")
-	alice.signIn("alice", h.token("a", "pause"), caps...)
+	alice.signIn("alice", h.token("a", "chat-app"), caps...)
 	alice.send("PRIVMSG bob :while you were away")
 	alice.quiet()
 
 	bob = h.dial("bob-back")
-	bob.signIn("bob", h.token("b", "pause"), caps...)
+	bob.signIn("bob", h.token("b", "chat-app"), caps...)
 	bob.send("CHATHISTORY TARGETS " + stamp(start) + " " + stamp(time.Now().Add(time.Minute)) + " 10")
 	bob.expect("BATCH +")
 	bob.expect("CHATHISTORY TARGETS alice ", "PRIVMSG")
@@ -123,7 +123,7 @@ func TestDirectMessageHistory(t *testing.T) {
 
 	// carol has no conversation with either, and reads nothing of theirs.
 	carol := h.dial("carol")
-	carol.signIn("carol", h.token("c", "pause"), caps...)
+	carol.signIn("carol", h.token("c", "chat-app"), caps...)
 	carol.send("CHATHISTORY LATEST alice * 10", "CHATHISTORY LATEST bob * 10")
 	carol.expect("BATCH -", "PRIVMSG")
 	carol.expect("BATCH -", "PRIVMSG")
@@ -139,9 +139,9 @@ func TestReadMarkers(t *testing.T) {
 	h := newHarness(t, nil)
 	h.setRules(allowDMs)
 	alice := h.dial("alice")
-	alice.signIn("alice", h.token("a", "pause"), "draft/read-marker")
+	alice.signIn("alice", h.token("a", "chat-app"), "draft/read-marker")
 	again := h.dial("alice-again")
-	again.signIn("alice", h.token("a", "pause"), "draft/read-marker")
+	again.signIn("alice", h.token("a", "chat-app"), "draft/read-marker")
 	alice.send("JOIN #lobby")
 	alice.expect("MARKREAD #lobby *", " 366 ")
 	alice.expect(" 366 ")
@@ -160,7 +160,7 @@ func TestReadMarkers(t *testing.T) {
 	alice.send("MARKREAD #elsewhere " + t1)
 	alice.expect("FAIL MARKREAD INVALID_PARAMS #elsewhere")
 	bob := h.dial("bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	alice.send("MARKREAD bob " + t1)
 	alice.expect("FAIL MARKREAD INVALID_PARAMS bob")
 	alice.send("PRIVMSG bob :hi")
@@ -186,11 +186,11 @@ func TestTwoNodesDirectMessages(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	h.setRules(allowDMs)
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"), "draft/read-marker")
+	alice.signIn("alice", h.token("a", "chat-app"), "draft/read-marker")
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	again := h.dialTo(b, "alice-again")
-	again.signIn("alice", h.token("a", "pause"), "draft/read-marker")
+	again.signIn("alice", h.token("a", "chat-app"), "draft/read-marker")
 	aInst := a.cl.inst
 
 	alice.send("PRIVMSG bob :across")
@@ -210,7 +210,7 @@ func TestTwoNodesDirectMessages(t *testing.T) {
 	// A new conversation whose first frame is lost: the second shows the
 	// gap, and the first is read from the log.
 	carol := h.dialTo(a, "carol")
-	carol.signIn("carol", h.token("c", "pause"))
+	carol.signIn("carol", h.token("c", "chat-app"))
 	h.hub.setRule(func(from, _ string, fr frame) hubVerdict {
 		if from == aInst && textIs(fr, "one") {
 			return drop
@@ -239,7 +239,7 @@ func TestTwoNodesDirectMessages(t *testing.T) {
 	// A whole new conversation lost, with nothing after it: the relay says
 	// it may have lost frames, and the node reads the indexes and logs.
 	dave := h.dialTo(a, "dave")
-	dave.signIn("dave", h.token("d", "pause"))
+	dave.signIn("dave", h.token("d", "chat-app"))
 	h.hub.setRule(func(from, _ string, fr frame) hubVerdict {
 		if from == aInst {
 			return drop
@@ -260,7 +260,7 @@ func TestTwoNodesDirectMessages(t *testing.T) {
 func TestRoomInterest(t *testing.T) {
 	h := newHarness(t, nil)
 	c := h.dial("alice")
-	c.signIn("alice", h.token("a", "pause"))
+	c.signIn("alice", h.token("a", "chat-app"))
 
 	c.send("ROOM INTEREST private")
 	c.expect("FAIL ROOM NOT_COUNTED INTEREST private :This network isn't asking about that")

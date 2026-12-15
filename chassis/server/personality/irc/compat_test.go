@@ -46,29 +46,29 @@ func (h *harness) listen() string {
 	return l.Addr().String()
 }
 
-// pauseClient is irc-go's client configured as pause configures it
-// (pause/internal/chat): the same capabilities, SASL PLAIN with the nick
-// as the login and an id_token as the password, and pause's callbacks for
-// joining and history.
-type pauseClient struct {
+// ircgoClient is irc-go's client configured as a chat client built on it
+// configures it: the capabilities such a client asks for, SASL PLAIN with
+// the nick as the login and an id_token as the password, and callbacks
+// for joining and history.
+type ircgoClient struct {
 	conn    *ircevent.Connection
 	joined  chan string
 	history chan []string
 	said    chan string
 }
 
-func newPauseClient(t *testing.T, addr, nick, token string) *pauseClient {
+func newIRCGoClient(t *testing.T, addr, nick, token string) *ircgoClient {
 	t.Helper()
-	p := &pauseClient{joined: make(chan string, 8), history: make(chan []string, 8), said: make(chan string, 64)}
+	p := &ircgoClient{joined: make(chan string, 8), history: make(chan []string, 8), said: make(chan string, 64)}
 	p.conn = &ircevent.Connection{
-		Server: addr, Nick: nick, User: nick, RealName: "pause",
+		Server: addr, Nick: nick, User: nick, RealName: "chat",
 		UseSASL: true, SASLLogin: nick, SASLPassword: token,
 		RequestCaps: []string{
 			"server-time", "message-tags", "echo-message", "batch",
 			"draft/chathistory", "draft/event-playback",
 			"account-tag", "away-notify", "multi-prefix",
 		},
-		QuitMessage: "pause", Version: "pause", Timeout: 5 * time.Second,
+		QuitMessage: "chat", Version: "chat", Timeout: 5 * time.Second,
 		Log: log.New(io.Discard, "", 0),
 	}
 	p.conn.AddConnectCallback(func(ircmsg.Message) { p.conn.Join("#lobby") })
@@ -113,13 +113,14 @@ func recv[T any](t *testing.T, ch chan T, what string) T {
 	return zero
 }
 
-// TestPauseClientCompat — pause's own client library, configured as pause
-// configures it, signs in, joins, gets history, and talks.
-func TestPauseClientCompat(t *testing.T) {
+// TestIRCGoClientCompat — irc-go's client library, configured as a chat
+// client built on it configures it, signs in, joins, gets history, and
+// talks.
+func TestIRCGoClientCompat(t *testing.T) {
 	h := newHarness(t, nil)
 	addr := h.listen()
 
-	alice := newPauseClient(t, addr, "alice", h.token("a", "pause"))
+	alice := newIRCGoClient(t, addr, "alice", h.token("a", "chat-app"))
 	if got := recv(t, alice.joined, "alice's join"); got != "alice" {
 		t.Fatalf("joined as %q", got)
 	}
@@ -140,7 +141,7 @@ func TestPauseClientCompat(t *testing.T) {
 	}
 
 	// Bob, joining later, gets the history, then hears alice live.
-	bob := newPauseClient(t, addr, "bob", h.token("b", "pause"))
+	bob := newIRCGoClient(t, addr, "bob", h.token("b", "chat-app"))
 	recv(t, bob.joined, "bob's join")
 	if got := recv(t, bob.history, "bob's history"); len(got) != 1 || got[0] != "alice: first" {
 		t.Errorf("bob's history = %v", got)
@@ -151,11 +152,11 @@ func TestPauseClientCompat(t *testing.T) {
 		t.Errorf("bob heard %q", got)
 	}
 
-	// A sign-in the stack refuses fails the way pause expects.
+	// A sign-in the stack refuses fails the way such a client expects.
 	h.setRules(func(map[string]any) (map[string]any, error) { return nil, nil })
 	c := &ircevent.Connection{
 		Server: addr, Nick: "carol", User: "carol", UseSASL: true, SASLLogin: "carol",
-		SASLPassword: h.token("c", "pause"), Timeout: 5 * time.Second, Log: log.New(io.Discard, "", 0),
+		SASLPassword: h.token("c", "chat-app"), Timeout: 5 * time.Second, Log: log.New(io.Discard, "", 0),
 	}
 	if err := c.Connect(); err == nil {
 		c.Quit()
@@ -169,7 +170,7 @@ func TestPauseClientCompat(t *testing.T) {
 func TestSequencerDeliversInLogOrder(t *testing.T) {
 	h := newHarness(t, nil)
 	alice := h.dial("alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	ch := h.srv.network("t1").channels["#lobby"]
 	ctx := context.Background()

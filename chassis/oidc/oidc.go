@@ -65,7 +65,7 @@ type Trust struct {
 type Lookup func(ctx context.Context, issuer string) (Trust, bool, error)
 
 // ParseTrust reads `ISSUER=AUD[|AUD…]` entries, as a node flag carries
-// them (`https://auth.ident.agency=pause`). Blank entries are skipped. An
+// them (`https://id.example.com=chat-app`). Blank entries are skipped. An
 // issuer must be https, or http on a loopback address for a development
 // issuer; an entry without an audience is an error, not "any audience".
 func ParseTrust(entries []string) ([]Trust, error) {

@@ -19,8 +19,8 @@ const (
 // fold is the ascii casemapping.
 func fold(s string) string { return strings.ToLower(s) }
 
-// validNick: a letter, then 1 to 15 of a-z, 0-9, '_' and '-' — pause's
-// rule (its auth.CheckNick), in either case.
+// validNick: a letter, then 1 to 15 of a-z, 0-9, '_' and '-', in either
+// case.
 func validNick(n string) bool {
 	if len(n) < 2 || len(n) > nickLen || !isLetter(n[0]) {
 		return false

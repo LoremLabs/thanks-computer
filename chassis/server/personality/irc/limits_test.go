@@ -37,11 +37,11 @@ func TestRoomFailsafes(t *testing.T) {
 	})
 	h.setRules(roomRules)
 	alice, bob, carol, dave, erin := h.dial("alice"), h.dial("bob"), h.dial("carol"), h.dial("dave"), h.dial("erin")
-	alice.signIn("alice", h.token("a", "pause"))
-	bob.signIn("bob", h.token("b", "pause"))
-	carol.signIn("carol", h.token("c", "pause"))
-	dave.signIn("dave", h.token("d", "pause"))
-	erin.signIn("erin", h.token("e", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
+	bob.signIn("bob", h.token("b", "chat-app"))
+	carol.signIn("carol", h.token("c", "chat-app"))
+	dave.signIn("dave", h.token("d", "chat-app"))
+	erin.signIn("erin", h.token("e", "chat-app"))
 	if h.cfg.limits.channels() != 4 {
 		t.Fatalf("CHANLIMIT %d", h.cfg.limits.channels())
 	}
@@ -138,7 +138,7 @@ func TestManyRooms(t *testing.T) {
 	}
 
 	alice := h.dial("alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	if got := alice.roomLines("ROOM LIST", " ROOM LIST ", "ROOM LISTEND"); len(got) != rooms {
 		t.Fatalf("ROOM LIST: %d rooms", len(got))
 	}

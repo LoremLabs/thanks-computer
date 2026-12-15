@@ -19,7 +19,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/notebook"
 )
 
-// Rooms (pause docs/0005): channels people make, whose members the
+// Rooms: channels people make, whose members the
 // server keeps. There is one namespace: a room's name is the one its
 // owner claimed (#book-club), first come, first served. A room is public,
 // which anyone may join and LIST shows, or private, which only the people

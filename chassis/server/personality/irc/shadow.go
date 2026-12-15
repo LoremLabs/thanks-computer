@@ -11,7 +11,7 @@ import (
 // entry, so no history, no sequencer and no relay frame, and for a direct
 // message no conversation. A flood that is shadowed fills nothing.
 //
-// It is for a stack's rate limits (pause docs/0009): a refusal tells a
+// It is for a stack's rate limits: a refusal tells a
 // flooder to slow down just enough, and this doesn't.
 
 // shadow echoes a message said to target (a channel's name, or the other

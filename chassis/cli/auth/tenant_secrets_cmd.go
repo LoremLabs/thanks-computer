@@ -2,7 +2,8 @@ package auth
 
 // Tenant-scoped CLI for the per-tenant secret store. Dispatched
 // from runTenantCmd ("auth tenant"). Operator-supplied values (set,
-// rotate) prompt via TTY hidden input — never on the command line.
+// rotate) come from a pipe or file on stdin, whole, or a hidden TTY
+// prompt — never the command line (readSecretValue).
 // Generated values (generate, rotate --generate) are printed exactly
 // once.
 //
@@ -13,12 +14,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"text/tabwriter"
+
+	"golang.org/x/term"
 
 	"github.com/loremlabs/thanks-computer/chassis/cli/banner"
 	"github.com/loremlabs/thanks-computer/chassis/cli/client"
@@ -68,16 +72,20 @@ WITH clause; the value never leaves the chassis process.
 
 Available commands:
   set NAME [--tenant SLUG] [--stack S] [--description STR]
-                                  Store an operator-supplied value.
-                                  Prompts for the value via TTY (hidden).
+                                  Store an operator-supplied value: all
+                                  of stdin when piped (< FILE keeps a
+                                  multi-line value such as a PEM key), or
+                                  one hidden line at a TTY prompt.
                                   Creates if absent, rotates if present.
+                                  Piped to a remote chassis needs --yes.
   generate NAME [--tenant SLUG] [--stack S] [--byte-len N]
                                   Mint a fresh random value (default 32B);
                                   print the value ONCE and store it.
   rotate NAME [--tenant SLUG] [--stack S] [--generate] [--byte-len N]
                                   Rotate to a new value. Operator-supplied
-                                  by default (TTY prompt); --generate mints
-                                  random and prints once.
+                                  by default (stdin or TTY prompt, as for
+                                  set); --generate mints random and prints
+                                  once.
   list [--tenant SLUG]            List active secrets in a tenant (metadata
                                   only — values are NEVER shown).
   show NAME [--tenant SLUG] [--stack S]
@@ -104,20 +112,80 @@ To inspect a value: there is no reveal command. Rotate the secret
 `)
 }
 
-// readValueFromTTY prompts the operator for the cleartext via the
-// same hidden-input path resolveSecret uses for the dev-enroll secret.
-// Empty input is rejected.
-func readValueFromTTY(label string, stderr io.Writer) (string, error) {
-	val, err := resolveSecret("", stderr) // empty flagValue → TTY prompt
-	_ = label                             // resolveSecret has its own prompt text
-	if err != nil {
-		return "", err
+// maxSecretValueBytes bounds a value read for `set` and `rotate`. A PEM
+// key is a few hundred bytes to a few KiB; a JSON blob of credentials a
+// few more.
+const maxSecretValueBytes = 64 << 10
+
+// readSecretValue reads the cleartext for `set` and `rotate`, never from
+// the command line:
+//
+//   - from a pipe or a file (`< FILE`): all of stdin, newlines kept, so a
+//     multi-line value (a PEM key, a JSON blob) arrives whole;
+//   - at a terminal: one hidden line. A first line that opens a PEM block
+//     is read on to its END line, so a pasted key arrives whole and none
+//     of it is left for the shell to run (and keep in its history).
+//
+// Surrounding whitespace is trimmed either way; an empty value, or one
+// over maxSecretValueBytes, is refused.
+func readSecretValue(name string, stderr io.Writer) (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return readSecretStream(os.Stdin)
 	}
-	val = strings.TrimRight(val, "\n")
+	fmt.Fprintf(stderr, "value for %s (hidden; one line, or pipe a file in: < FILE): ", name)
+	val, err := readSecretLines(func() ([]byte, error) { return term.ReadPassword(fd) })
+	fmt.Fprintln(stderr) // the newline the hidden input didn't echo
+	return val, err
+}
+
+// readSecretStream reads a value from a pipe or a file: all of it, up to
+// maxSecretValueBytes.
+func readSecretStream(r io.Reader) (string, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxSecretValueBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read the value from stdin: %w", err)
+	}
+	if len(b) > maxSecretValueBytes {
+		return "", fmt.Errorf("the value on stdin is over %d KiB", maxSecretValueBytes>>10)
+	}
+	val := strings.TrimSpace(string(b))
 	if val == "" {
-		return "", fmt.Errorf("empty value")
+		return "", errors.New("empty value on stdin")
 	}
 	return val, nil
+}
+
+// readSecretLines reads a value at a terminal, a line at a time from
+// readLine: one line, or a whole PEM block when the first line opens one.
+func readSecretLines(readLine func() ([]byte, error)) (string, error) {
+	first, err := readLine()
+	if err != nil {
+		return "", fmt.Errorf("read the value: %w", err)
+	}
+	val := strings.TrimSpace(string(first))
+	if val == "" {
+		return "", errors.New("empty value")
+	}
+	if !strings.HasPrefix(val, "-----BEGIN ") || !strings.HasSuffix(val, "-----") {
+		return val, nil
+	}
+	lines := []string{val}
+	size := len(val)
+	for {
+		b, err := readLine()
+		if err != nil {
+			return "", errors.New("the PEM block ended before its -----END line")
+		}
+		line := strings.TrimSpace(string(b))
+		lines = append(lines, line)
+		if size += len(line) + 1; size > maxSecretValueBytes {
+			return "", fmt.Errorf("the PEM block is over %d KiB", maxSecretValueBytes>>10)
+		}
+		if strings.HasPrefix(line, "-----END ") {
+			return strings.Join(lines, "\n"), nil
+		}
+	}
 }
 
 func runSecretsSet(args []string, stdout, stderr io.Writer) int {
@@ -170,7 +238,7 @@ func runSecretsSet(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	value, err := readValueFromTTY(name, stderr)
+	value, err := readSecretValue(name, stderr)
 	if err != nil {
 		PrintCLIErrorf(stderr, "auth tenant secrets set: %v", err)
 		return 1
@@ -324,7 +392,7 @@ func runSecretsRotate(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	value, err := readValueFromTTY(name, stderr)
+	value, err := readSecretValue(name, stderr)
 	if err != nil {
 		PrintCLIErrorf(stderr, "auth tenant secrets rotate: %v", err)
 		return 1
@@ -638,8 +706,3 @@ func runSecretsRevoke(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "revoked %s from tenant %q (name freed for re-creation)\n", name, target.Tenant)
 	return 0
 }
-
-// keep os imported even though we currently don't use it directly
-// here — needed when readValueFromTTY is exercised in non-test paths
-// that fall back to os.Stdin via resolveSecret.
-var _ = os.Stdin

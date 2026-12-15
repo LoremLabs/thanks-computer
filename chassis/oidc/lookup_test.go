@@ -70,8 +70,8 @@ func TestLookupDecidesPerToken(t *testing.T) {
 		t.Fatalf("an unlisted issuer got %d requests", n)
 	}
 
-	l.set(Trust{Issuer: a.URL, Audiences: []string{"pause"}})
-	l.set(Trust{Issuer: b.URL, Audiences: []string{"pause"}})
+	l.set(Trust{Issuer: a.URL, Audiences: []string{"chat-app"}})
+	l.set(Trust{Issuer: b.URL, Audiences: []string{"chat-app"}})
 	for _, iss := range []*testIssuer{a, b} {
 		c, err := v.Verify(ctx, iss.sign(t, nil))
 		if err != nil || c.Issuer != iss.URL {
@@ -136,7 +136,7 @@ func TestExplicitJWKSURISkipsDiscovery(t *testing.T) {
 	t.Cleanup(keysOnly.Close)
 
 	l := &list{}
-	l.set(Trust{Issuer: iss.URL, Audiences: []string{"pause"}, JWKSURI: keysOnly.URL + "/keys"})
+	l.set(Trust{Issuer: iss.URL, Audiences: []string{"chat-app"}, JWKSURI: keysOnly.URL + "/keys"})
 	v := lookupVerifier(t, l)
 	before := iss.requests.Load()
 	if _, err := v.Verify(context.Background(), iss.sign(t, nil)); err != nil {
@@ -172,12 +172,12 @@ func TestLegacyJWKSFallback(t *testing.T) {
 	tok := iss.sign(t, func(tok jwt.Token) { _ = tok.Set(jwt.IssuerKey, bare.URL) })
 
 	strict := &list{}
-	strict.set(Trust{Issuer: bare.URL, Audiences: []string{"pause"}})
+	strict.set(Trust{Issuer: bare.URL, Audiences: []string{"chat-app"}})
 	if _, err := lookupVerifier(t, strict).Verify(context.Background(), tok); !errors.Is(err, ErrKeys) {
 		t.Fatalf("without the fallback: err = %v, want ErrKeys", err)
 	}
 	legacy := &list{}
-	legacy.set(Trust{Issuer: bare.URL, Audiences: []string{"pause"}, LegacyJWKS: true})
+	legacy.set(Trust{Issuer: bare.URL, Audiences: []string{"chat-app"}, LegacyJWKS: true})
 	if _, err := lookupVerifier(t, legacy).Verify(context.Background(), tok); err != nil {
 		t.Fatalf("with the fallback: %v", err)
 	}
@@ -209,7 +209,7 @@ func TestAnyAudienceAndPinnedKeys(t *testing.T) {
 		t.Errorf("pinned keys still cost %d requests", n)
 	}
 	// Without AnyAudience the same token is refused.
-	l.set(Trust{Issuer: "https://pinned.example", Audiences: []string{"pause"}, Keys: set})
+	l.set(Trust{Issuer: "https://pinned.example", Audiences: []string{"chat-app"}, Keys: set})
 	if _, err := v.Verify(context.Background(), tok); !errors.Is(err, ErrAudience) {
 		t.Fatalf("err = %v, want ErrAudience", err)
 	}
@@ -219,7 +219,7 @@ func TestAnyAudienceAndPinnedKeys(t *testing.T) {
 // claim reads it from the verified token, and gets no token on a failure.
 func TestVerifyTokenReturnsTheOtherClaims(t *testing.T) {
 	iss := newTestIssuer(t)
-	v := verifierFor(t, iss.URL+"=pause")
+	v := verifierFor(t, iss.URL+"=chat-app")
 	raw := iss.sign(t, func(tok jwt.Token) {
 		_ = tok.Set(jwt.JwtIDKey, "id-1")
 		_ = tok.Set("cnf", map[string]any{"jkt": "abc"})

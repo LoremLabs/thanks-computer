@@ -128,6 +128,12 @@ const (
 	// FuelCostHTMLExtractPerMs, as html/extract's do. Exported because the
 	// handler lives in package server.
 	FuelCostWebFeed int64 = 50
+	// FuelCostAPNs is txco://push/apns's charge per push it sends to
+	// Apple, on top of the flat dispatch fuel and the secret splice's
+	// charge for the key: the web/search request rate. A push is
+	// 25 + 100 + 50 = 175. Exported because the handler lives in package
+	// server.
+	FuelCostAPNs int64 = 50
 	// FuelCostSecretMaterialize is fuelCostSecretMaterialize for handlers
 	// outside the processor that read a tenant secret the way the ai://
 	// ops do (txco://web/search).

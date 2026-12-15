@@ -183,7 +183,7 @@ func TestSealedShare(t *testing.T) {
 }
 
 // answering is a publisher that sends a full screen whenever it is asked
-// for one, as pause does, and changes when the test says. It numbers
+// for one, as a client does, and changes when the test says. It numbers
 // what it sends.
 type answering struct {
 	t     *testing.T

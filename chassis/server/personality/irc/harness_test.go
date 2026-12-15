@@ -55,9 +55,9 @@ func (f *fakeVerifier) Verify(_ context.Context, raw string) (oidc.Claims, error
 type rules func(facts map[string]any) (map[string]any, error)
 
 // allowLogins is the smallest stack that lets anyone talk: sign-ins for
-// "pause" and JOINs allowed, and nothing else said.
+// "chat-app" and JOINs allowed, and nothing else said.
 func allowLogins(facts map[string]any) (map[string]any, error) {
-	if (facts["cmd"] == "LOGIN" && facts["aud"] == "pause") || facts["cmd"] == "JOIN" {
+	if (facts["cmd"] == "LOGIN" && facts["aud"] == "chat-app") || facts["cmd"] == "JOIN" {
 		return map[string]any{"action": "allow"}, nil
 	}
 	return nil, nil
@@ -278,8 +278,7 @@ func plain(nick, token string) []string {
 	return append(out, "AUTHENTICATE "+enc)
 }
 
-// signIn runs registration the way pause's client (irc-go's ircevent)
-// does: CAP LS 302, one CAP REQ per capability, NICK, USER, SASL PLAIN,
+// signIn runs registration the way a client on irc-go's ircevent does: CAP LS 302, one CAP REQ per capability, NICK, USER, SASL PLAIN,
 // CAP END. caps are requested on top of sasl.
 func (c *testClient) signIn(nick, token string, caps ...string) string {
 	c.t.Helper()
@@ -287,7 +286,7 @@ func (c *testClient) signIn(nick, token string, caps ...string) string {
 	for _, cp := range append([]string{"sasl"}, caps...) {
 		c.send("CAP REQ " + cp)
 	}
-	c.send("NICK "+nick, "USER "+nick+" s e :pause")
+	c.send("NICK "+nick, "USER "+nick+" s e :chat")
 	c.expect("CAP * LS")
 	for range append([]string{"sasl"}, caps...) {
 		c.expect("CAP ")

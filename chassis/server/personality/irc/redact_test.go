@@ -23,7 +23,7 @@ func redactRules(facts map[string]any) (map[string]any, error) {
 	return roomRules(facts)
 }
 
-// The caps of a pause that deletes, and of one from before it.
+// The caps of a client that deletes, and of one from before it.
 var (
 	redactCaps = []string{"echo-message", "message-tags", "server-time", "batch", "draft/chathistory", "draft/message-redaction"}
 	oldCaps    = []string{"echo-message", "message-tags", "server-time", "batch", "draft/chathistory"}
@@ -84,9 +84,9 @@ func (c *testClient) history(target, ref string) []string {
 func TestRedact(t *testing.T) {
 	h := newHarness(t, nil)
 	alice, bob, carol := h.dial("alice"), h.dial("bob"), h.dial("carol")
-	alice.signIn("alice", h.token("a", "pause"), redactCaps...)
-	bob.signIn("bob", h.token("b", "pause"), redactCaps...)
-	carol.signIn("carol", h.token("c", "pause"), oldCaps...)
+	alice.signIn("alice", h.token("a", "chat-app"), redactCaps...)
+	bob.signIn("bob", h.token("b", "chat-app"), redactCaps...)
+	carol.signIn("carol", h.token("c", "chat-app"), oldCaps...)
 	for _, c := range []*testClient{alice, bob, carol} {
 		c.join("#lobby")
 	}
@@ -158,7 +158,7 @@ func TestRedact(t *testing.T) {
 	// told gets the REDACT in its place in the batch, also after a msgid,
 	// as one that still has the line asks; an older client gets nothing.
 	dave := h.dial("dave")
-	dave.signIn("dave", h.token("d", "pause"), oldCaps...)
+	dave.signIn("dave", h.token("d", "chat-app"), oldCaps...)
 	dave.join("#lobby")
 	for _, c := range []*testClient{dave, carol} {
 		got := strings.Join(c.history("#lobby", "*"), "\n")
@@ -210,7 +210,7 @@ func TestRedact(t *testing.T) {
 
 	// Only in a channel you're in, and only by a client that asked to.
 	erin := h.dial("erin")
-	erin.signIn("erin", h.token("e", "pause"), redactCaps...)
+	erin.signIn("erin", h.token("e", "chat-app"), redactCaps...)
 	erin.send("REDACT #lobby " + theirs)
 	erin.expect("FAIL REDACT INVALID_TARGET #lobby")
 	carol.send("REDACT #lobby " + theirs)
@@ -227,7 +227,7 @@ func TestRedactInRoom(t *testing.T) {
 	h.setRules(redactRules)
 	alice, bob, dave := h.dial("alice"), h.dial("bob"), h.dial("dave")
 	for c, sub := range map[*testClient]string{alice: "a", bob: "b", dave: "d"} {
-		c.signIn(c.name, h.token(sub, "pause"), redactCaps...)
+		c.signIn(c.name, h.token(sub, "chat-app"), redactCaps...)
 	}
 	room := alice.makeRoom("#plans", "private")
 	alice.join(room)
@@ -289,10 +289,10 @@ func TestRedactDirect(t *testing.T) {
 	h := newHarness(t, nil)
 	h.setRules(redactRules)
 	alice, again, bob, carol := h.dial("alice"), h.dial("alice-again"), h.dial("bob"), h.dial("carol")
-	alice.signIn("alice", h.token("a", "pause"), redactCaps...)
-	again.signIn("alice", h.token("a", "pause"), redactCaps...)
-	bob.signIn("bob", h.token("b", "pause"), redactCaps...)
-	carol.signIn("carol", h.token("c", "pause"), redactCaps...)
+	alice.signIn("alice", h.token("a", "chat-app"), redactCaps...)
+	again.signIn("alice", h.token("a", "chat-app"), redactCaps...)
+	bob.signIn("bob", h.token("b", "chat-app"), redactCaps...)
+	carol.signIn("carol", h.token("c", "chat-app"), redactCaps...)
 
 	oops := alice.say("bob", "oops, wrong window")
 	bob.expect("PRIVMSG bob :oops, wrong window")
@@ -348,10 +348,10 @@ func TestRedactAcrossNodes(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	h.setRules(redactRules)
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"), redactCaps...)
+	alice.signIn("alice", h.token("a", "chat-app"), redactCaps...)
 	alice.join("#lobby")
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"), redactCaps...)
+	bob.signIn("bob", h.token("b", "chat-app"), redactCaps...)
 	bob.join("#lobby")
 	alice.expect("bob!bob@user/bob JOIN #lobby")
 	aInst := a.cl.inst

@@ -12,8 +12,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/kv"
 )
 
-// Accounts are nicks bound to identities, in the tenant's KV (decision 2
-// of the design, as pause's Ergo auth script binds them): an identity
+// Accounts are nicks bound to identities, in the tenant's KV: an identity
 // (iss, sub) gets the nick it first asks for, if no one holds it, and
 // from then on always that nick, whatever it asks for. The nick is the
 // account. The namespaces are the tenant's own, so its rules may read

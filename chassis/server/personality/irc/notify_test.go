@@ -41,31 +41,35 @@ func runFor(t *testing.T, runs []map[string]any, target, text string) map[string
 func (h *harness) signedOut(nick string) {
 	h.t.Helper()
 	c := h.dial(nick)
-	c.signIn(nick, h.token(nick, "pause"))
+	c.signIn(nick, h.token(nick, "chat-app"))
 	c.send("QUIT")
 	c.closed()
 }
 
-// TestNotifyDirect — a direct message to someone not on the network is a
-// NOTIFY run, after the fact; one to someone on it, or a NOTICE, isn't.
+// TestNotifyDirect — a direct message is a NOTIFY run for its recipient,
+// after the fact, saying whether they are on the network; a NOTICE isn't.
 func TestNotifyDirect(t *testing.T) {
 	h := newHarness(t, nil)
 	h.setRules(allowDMs)
 	h.signedOut("bob")
 	carol := h.dial("carol")
-	carol.signIn("carol", h.token("carol", "pause"))
+	carol.signIn("carol", h.token("carol", "chat-app"))
 	alice := h.dial("alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 
 	before := time.Now()
 	alice.send("PRIVMSG carol :you're here", "PRIVMSG bob :hi \x02there\x02", "NOTICE bob :a notice",
 		"PRIVMSG bob :\x01ACTION waves\x01")
 	carol.expect("PRIVMSG carol :you're here")
-	runs := notifies(t, h, 2)
+	runs := notifies(t, h, 3)
+	if r := runFor(t, runs, "carol", "you're here"); r["on"] != true || r["kind"] != "direct" ||
+		r["read_key"] != "carol."+convoID("alice", "carol") {
+		t.Fatalf("carol's run: %v", r)
+	}
 	conv := convoID("alice", "bob")
 	r := runFor(t, runs, "bob", "hi there")
 	if r["kind"] != "direct" || r["account"] != "alice" || r["nick"] != "alice" || r["action"] != false ||
-		r["first"] != true || r["conv"] != conv || r["read_key"] != "bob."+conv ||
+		r["on"] != false || r["first"] != true || r["conv"] != conv || r["read_key"] != "bob."+conv ||
 		!strings.HasPrefix(r["msgid"].(string), conv+"-") || r["channel"] != nil {
 		t.Fatalf("the run: %v", r)
 	}
@@ -77,16 +81,16 @@ func TestNotifyDirect(t *testing.T) {
 	}
 }
 
-// TestNotifyMention — a channel line naming someone not on the network
-// is a NOTIFY run for each who may read the channel: a room's members; for
-// #lobby, anyone with a nick. Not the speaker, not a word no one holds,
-// and at most maxNotifies a line.
+// TestNotifyMention — a channel line naming someone is a NOTIFY run for
+// each who may read the channel, on the network or not: a room's members;
+// for #lobby, anyone with a nick. Not the speaker, not a word no one
+// holds, and at most maxNotifies a line: those who aren't on first.
 func TestNotifyMention(t *testing.T) {
 	h := newHarness(t, nil)
 	h.setRules(roomRules)
 	alice, bob := h.dial("alice"), h.dial("bob")
-	alice.signIn("alice", h.token("a", "pause"))
-	bob.signIn("bob", h.token("b", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	room := alice.makeRoom("#club", "private")
 	alice.join(room)
 	alice.send("INVITE bob " + room)
@@ -103,7 +107,7 @@ func TestNotifyMention(t *testing.T) {
 	r := runFor(t, runs, "bob", "Bob, carol and alice: lunch?")
 	cid := chanID(room)
 	if r["kind"] != "mention" || r["channel"] != room || r["room"] != true || r["private"] != true ||
-		r["account"] != "alice" || r["conv"] != cid || r["read_key"] != "bob."+cid ||
+		r["on"] != false || r["account"] != "alice" || r["conv"] != cid || r["read_key"] != "bob."+cid ||
 		!strings.HasPrefix(r["msgid"].(string), cid+"-") || r["first"] != nil {
 		t.Fatalf("the run: %v", r)
 	}
@@ -119,19 +123,41 @@ func TestNotifyMention(t *testing.T) {
 		}
 	}
 
-	// At most maxNotifies a line.
+	// Someone on is told too, and says so; they needn't be in the channel.
+	erin := h.dial("erin")
+	erin.signIn("erin", h.token("e", "chat-app"))
+	alice.send("PRIVMSG #lobby :erin, dave")
+	runs = notifies(t, h, 5)
+	if r := runFor(t, runs, "erin", "erin, dave"); r["on"] != true {
+		t.Fatalf("erin's run: %v", r)
+	}
+	if r := runFor(t, runs, "dave", "erin, dave"); r["on"] != false {
+		t.Fatalf("dave's run: %v", r)
+	}
+
+	// At most maxNotifies a line, those who aren't on first: erin, on and
+	// named first, gets none of them.
 	var names []string
 	for i := range 2 * maxNotifies {
 		names = append(names, fmt.Sprintf("p%02d", i))
 		h.signedOut(names[i])
 	}
-	alice.send("PRIVMSG #lobby :" + strings.Join(names, " "))
-	notifies(t, h, 3+maxNotifies)
+	line = "erin " + strings.Join(names, " ")
+	alice.send("PRIVMSG #lobby :" + line)
+	runs = notifies(t, h, 5+maxNotifies)
+	for _, r := range runs[5:] {
+		if r["target"] == "erin" || r["on"] != false {
+			t.Fatalf("a run of the capped line: %v", r)
+		}
+	}
+	for _, who := range names[:maxNotifies] {
+		runFor(t, runs, who, line)
+	}
 
 	// A NOTICE never.
 	alice.send("NOTICE #lobby :dave")
 	alice.quiet()
-	notifies(t, h, 3+maxNotifies)
+	notifies(t, h, 5+maxNotifies)
 }
 
 // TestNotifyAcrossNodes — someone on another node is on the network.
@@ -139,17 +165,22 @@ func TestNotifyAcrossNodes(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	h.setRules(allowDMs)
 	alice, bob := h.dialTo(a, "alice"), h.dialTo(b, "bob")
-	alice.signIn("alice", h.token("a", "pause"))
-	bob.signIn("bob", h.token("b", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	alice.join("#lobby")
 	bob.join("#lobby")
 	alice.expect("bob!bob@user/bob JOIN #lobby")
 	alice.send("PRIVMSG bob :on node b")
 	bob.expect("PRIVMSG bob :on node b")
+	if r := runFor(t, notifies(t, h, 1), "bob", "on node b"); r["on"] != true {
+		t.Fatalf("while bob is on node b: %v", r)
+	}
 	bob.send("QUIT")
 	alice.expect("bob!bob@user/bob QUIT")
 	alice.send("PRIVMSG bob :gone")
-	runFor(t, notifies(t, h, 1), "bob", "gone")
+	if r := runFor(t, notifies(t, h, 2), "bob", "gone"); r["on"] != false {
+		t.Fatalf("once bob has gone: %v", r)
+	}
 }
 
 // TestReadMarkerMs — a read marker keeps its time in Unix milliseconds
@@ -158,8 +189,8 @@ func TestReadMarkerMs(t *testing.T) {
 	h := newHarness(t, nil)
 	h.setRules(allowDMs)
 	alice, bob := h.dial("alice"), h.dial("bob")
-	alice.signIn("alice", h.token("a", "pause"), "draft/read-marker")
-	bob.signIn("bob", h.token("b", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"), "draft/read-marker")
+	bob.signIn("bob", h.token("b", "chat-app"))
 	alice.send("PRIVMSG bob :hi")
 	bob.expect("PRIVMSG bob :hi")
 	alice.send("MARKREAD bob timestamp=2026-12-10T10:00:00.123Z")

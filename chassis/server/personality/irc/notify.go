@@ -14,16 +14,18 @@ import (
 )
 
 // NOTIFY runs: after a direct message or a channel line is stored and
-// delivered, each account it was for that isn't on the network is a run
-// of its own, so the stack can tell them another way. pause's stack emails
-// them, if it is still unread a while later. Who it was for:
+// delivered, each account it was for is a run of its own, so the stack can
+// tell them another way, such as by email or a push to a phone, if it is
+// still unread a while later. Each run says whether the account is on: has
+// a connection anywhere on the network. Who is told, how and when is the
+// stack's to decide. Who it was for:
 //
 //   - a direct message: its recipient;
 //   - a PRIVMSG to a channel: each account the line names (a mention, as
-//     pause sees one: the nick as a whole word, in any case) that may read
-//     the channel: a room's members, or anyone with a nick, for a channel
-//     of the network's own, such as #lobby. Nobody outside a private room
-//     learns of it.
+//     a client marks one: the nick as a whole word, in any case) that may
+//     read the channel: a room's members, or anyone with a nick, for a
+//     channel of the network's own, such as #lobby. Nobody outside a
+//     private room learns of it.
 //
 // A NOTICE is never one. What a run says changes nothing here, and nothing
 // waits for it: it runs on its own goroutine, after the fact.
@@ -33,25 +35,23 @@ const (
 	notifyTimeout   = 30 * time.Second // to work out who, and run them
 )
 
-// notifyDirect is the NOTIFY run for a direct message to peer, if peer
-// isn't on the network.
+// notifyDirect is the NOTIFY run for a direct message to peer.
 func (c *client) notifyDirect(peer, convID, msgID string, at time.Time, text string, action, first bool) {
-	if c.net.stillOn(peer) {
-		return
-	}
 	facts := c.notifyFacts("direct", convID, msgID, at, text, action)
 	facts["first"] = first
 	ctx := context.WithoutCancel(c.ctx)
 	go func() {
 		ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
 		defer cancel()
-		c.runNotify(ctx, peer, facts)
+		c.runNotify(ctx, peer, facts, c.net.stillOn(peer))
 	}()
 }
 
 // notifyLine is the NOTIFY runs for a channel line: each account it names
-// that may read the channel and isn't on the network, at most maxNotifies.
-// gen is the generation the line was written at.
+// that may read the channel, at most maxNotifies. Those who aren't on the
+// network come first, so naming people who are never costs someone away
+// their run; those who are on get the runs left. gen is the generation the
+// line was written at.
 func (c *client) notifyLine(ch *channel, gen int64, private bool, msgID string, at time.Time, text string, action bool) {
 	plain := plainText(text)
 	words := mentioned(plain, c.account)
@@ -69,16 +69,19 @@ func (c *client) notifyLine(ch *channel, gen int64, private bool, msgID string, 
 			c.log.Warn("irc: working out who a line names", zap.String("err", err.Error()))
 			return
 		}
-		n := 0
+		var away, on []string
 		for _, a := range readers {
-			if n == maxNotifies {
+			if c.net.stillOn(a) {
+				on = append(on, a)
+			} else {
+				away = append(away, a)
+			}
+		}
+		for i, a := range append(away, on...) {
+			if i == maxNotifies {
 				break
 			}
-			if c.net.stillOn(a) {
-				continue
-			}
-			n++
-			c.runNotify(ctx, a, facts)
+			c.runNotify(ctx, a, facts, i >= len(away))
 		}
 	}()
 }
@@ -92,10 +95,14 @@ func (c *client) notifyFacts(kind, convID, msgID string, at time.Time, text stri
 	}
 }
 
-// runNotify is one NOTIFY run, for target.
-func (c *client) runNotify(ctx context.Context, target string, base map[string]any) {
+// runNotify is one NOTIFY run, for target. on is whether target has a
+// connection anywhere on the network: connected is not looking, so a stack
+// that tells people who are on usually waits a little first, and asks the
+// read marker.
+func (c *client) runNotify(ctx context.Context, target string, base map[string]any, on bool) {
 	facts := maps.Clone(base)
 	facts["target"] = target
+	facts["on"] = on
 	facts["read_key"] = readKey(target, base["conv"].(string))
 	if _, err := c.rc.Emit(ctx, tcp.Event{Facts: facts}); err != nil && !terminal(err) {
 		c.log.Info("irc: a NOTIFY run", zap.String("err", err.Error()))
@@ -136,7 +143,7 @@ func (n *network) mayRead(ctx context.Context, ch *channel, gen int64, accounts 
 	return out, nil
 }
 
-// mentioned returns the accounts text may name, as pause sees a mention:
+// mentioned returns the accounts text may name, as a client marks a mention:
 // nick-shaped words, whole, folded, each once, in the order named, not
 // by, and at most maxMentionWords of them.
 func mentioned(text, by string) []string {
@@ -171,7 +178,7 @@ func mentioned(text, by string) []string {
 	return out
 }
 
-// isNickByte is a byte a nick may hold, as pause bounds a mention: ASCII
+// isNickByte is a byte a nick may hold, where a mention's word ends: ASCII
 // letters and digits, and _-[]\`^{}|.
 func isNickByte(c byte) bool {
 	return isLetter(c) || isDigit(c) || strings.IndexByte("_-[]\\`^{}|", c) >= 0

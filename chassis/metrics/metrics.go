@@ -43,6 +43,8 @@ const (
 	AttrSecretName          = "txco.secret.name"
 	AttrTelemetryDropReason = "txco.telemetry.drop_reason"
 	AttrWebSearchOutcome    = "txco.websearch.outcome"
+	AttrAPNsEnvironment     = "txco.apns.environment"
+	AttrAPNsOutcome         = "txco.apns.outcome"
 )
 
 // Metrics holds the chassis tracer, meter, and pre-built instruments.
@@ -75,6 +77,12 @@ type Metrics struct {
 	// + outcome (`ok` or the error code without its txco_web_ prefix).
 	// NEVER record the query or a result here.
 	WebSearchRequests metric.Int64Counter
+
+	// APNsRequests counts txco://push/apns calls, tagged tenant slug,
+	// environment and outcome (`ok`, Apple's reason, or the op's error
+	// code without its txco_apns_ prefix). NEVER a device token or a
+	// payload.
+	APNsRequests metric.Int64Counter
 
 	shutdown []func(context.Context) error
 }
@@ -187,6 +195,15 @@ func New(ctx context.Context, conf config.Config, logger *zap.Logger) *Metrics {
 		logger.Fatal("create websearch.requests counter", zap.Error(err))
 	}
 
+	apnsRequests, err := meter.Int64Counter(
+		"chassis.apns.requests",
+		metric.WithDescription("Count of txco://push/apns calls by environment and outcome"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		logger.Fatal("create apns.requests counter", zap.Error(err))
+	}
+
 	return &Metrics{
 		Tracer:               tracer,
 		Meter:                meter,
@@ -197,6 +214,7 @@ func New(ctx context.Context, conf config.Config, logger *zap.Logger) *Metrics {
 		SecretMaterialized:   secretMaterialized,
 		TelemetryDropped:     telemetryDropped,
 		WebSearchRequests:    webSearchRequests,
+		APNsRequests:         apnsRequests,
 		shutdown:             shutdownFns,
 	}
 }
@@ -254,6 +272,20 @@ func (m *Metrics) RecordWebSearch(ctx context.Context, tenantSlug, outcome strin
 	m.WebSearchRequests.Add(ctx, 1, metric.WithAttributes(
 		attribute.String(AttrTenantSlug, tenantSlug),
 		attribute.String(AttrWebSearchOutcome, outcome),
+	))
+}
+
+// RecordAPNs increments the apns.requests counter. Nil-safe like
+// RecordWebSearch. The outcome is a fixed vocabulary: ok, one of Apple's
+// reasons, or an error code.
+func (m *Metrics) RecordAPNs(ctx context.Context, tenantSlug, environment, outcome string) {
+	if m == nil || m.APNsRequests == nil {
+		return
+	}
+	m.APNsRequests.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(AttrTenantSlug, tenantSlug),
+		attribute.String(AttrAPNsEnvironment, environment),
+		attribute.String(AttrAPNsOutcome, outcome),
 	))
 }
 

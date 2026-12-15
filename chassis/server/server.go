@@ -2805,6 +2805,23 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 			return webSearch(ctx, wsDeps, opName, in)
 		}))
 
+	// `txco://push/apns`: one Apple push notification to one device,
+	// signed with the tenant's own .p8 key (the secret splice, as
+	// txco://jwt/sign's). A connection pool and a token per tenant,
+	// environment, team and key on this node; every dial through the
+	// egress policy; bounded by the --apns-* flags. Never register a bare
+	// `txco://push`: builtins resolve by longest prefix. See
+	// chassis/server/push_apns.go and chassis/apns.
+	apnsD, apnsErr := newAPNsDeps(conf, guard, mc)
+	if apnsErr != nil {
+		cancel()
+		return ctx, nil, apnsErr
+	}
+	pu.Handle([]byte(apnsName), event.OpsHandlerFunc(
+		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
+			return pushAPNs(ctx, apnsD, opName, in)
+		}))
+
 	// `txco://web/feed`: one public feed (RSS, Atom, JSON Feed) in, its
 	// newest items as JSON. The same safe fetcher as html/extract, any
 	// media type (the reader decides from the bytes), bounded by the

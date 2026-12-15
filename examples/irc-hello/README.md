@@ -1,13 +1,13 @@
 # irc-hello
 
 The smallest IRC network: a `chat` stack whose `_irc` inlet lets in anyone
-with an id_token issued for `pause`, and has one channel, `#lobby`. Every
+with an id_token issued for `chat-app`, and has one channel, `#lobby`. Every
 sign-in, JOIN and message is a run of `chat/_irc`; what is said is kept, and a
 client that joins later gets it back with `CHATHISTORY`.
 
 ```
 OPS/chat/100/home.txcl         the web front door (says where the chat is)
-OPS/chat/_irc/100/login.txcl   who may sign in: tokens for "pause"
+OPS/chat/_irc/100/login.txcl   who may sign in: tokens for "chat-app"
 OPS/chat/_irc/100/lobby.txcl   who may join #lobby: anyone (a JOIN needs an allow)
 OPS/chat/_irc/100/join.txcl    which channels exist: #lobby, the rest refused with a reason
 OPS/chat/_irc/100/topic.txcl   who may set a topic: change "you" to your nick
@@ -16,15 +16,16 @@ ingress.yaml                   routes the plaintext listener to chat/_irc
 
 ## Run it
 
-You need an OpenID Connect issuer whose tokens the node will trust. pause's
-development issuer (`pause/dev/fakeissuer`, listening on
-`http://127.0.0.1:45480`, audience `pause`) is the easiest; any issuer works
-with its URL and your client id in place of these.
+You need an OpenID Connect issuer whose tokens the node will trust, and the
+client id your chat client signs in with. A development issuer may be plain
+http on a loopback address. Below, the issuer is `http://127.0.0.1:45480` and
+the client id `chat-app`: put your own in their place, here and in
+`login.txcl`.
 
 ```sh
 cd examples/irc-hello
 TXCO_TCP_LISTEN_ADDRS="irc=127.0.0.1:6667;handler=irc" \
-TXCO_IRC_OIDC_ISSUERS="http://127.0.0.1:45480=pause" \
+TXCO_IRC_OIDC_ISSUERS="http://127.0.0.1:45480=chat-app" \
 TXCO_INGRESS_CONFIG=$PWD/ingress.yaml \
 txco dev --tcp
 ```
@@ -34,13 +35,10 @@ txco dev --tcp
 
 ## Connect
 
-pause: point its chat at `127.0.0.1:6667` without TLS, and sign in from the
-pane as usual.
-
-Any other client: sign in with SASL PLAIN, your nick as the login and an
-id_token as the password (WeeChat: `/set irc.server.<name>.sasl_mechanism
-plain`, `sasl_username` your nick, `sasl_password` the token), then
-`/join #lobby`. `/join #anything-else` is refused by `join.txcl`:
+Point a client at `127.0.0.1:6667` without TLS, and sign in with SASL
+PLAIN: your nick as the login and an id_token as the password (WeeChat:
+`/set irc.server.<name>.sasl_mechanism plain`, `sasl_username` your nick,
+`sasl_password` the token), then `/join #lobby`. `/join #anything-else` is refused by `join.txcl`:
 
 ```
 474 you #elsewhere :Cannot join channel: this network has one channel, #lobby

@@ -379,7 +379,7 @@ byte 1   kind bits: 0x01 full screen | 0x02 its first part | 0x04 its last | 0x0
   of frame, or a kind there isn't, is ended with `bad frame`.
 
 What is sealed, how, and what that does and doesn't protect is the
-client's to say: for pause, its `docs/0017-screen-share-encryption.md`.
+client's to say.
 
 **With yourself** (`--surface-self`, off by default;
 `chassis/server/personality/irc/surface_self.go`). An account may share
@@ -405,7 +405,7 @@ the client made for that screen (two runs of 16 hex digits):
 - This proves a connection is signed in as the account, and nothing
   about which of its machines it is. Which connections are given the
   screen's key is decided by the one sharing, from keys the server never
-  holds: for pause, its `docs/0020-your-own-machines.md`.
+  holds.
 
 **Typing** (`--surface-input`, off by default; `chassis/surface/hand.go`).
 The publisher of a sealed share may hand its keyboard to one watcher.

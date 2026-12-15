@@ -17,10 +17,10 @@ import (
 func TestSignInAndChat(t *testing.T) {
 	h := newHarness(t, nil)
 	alice, bob := h.dial("alice"), h.dial("bob")
-	if got := alice.signIn("alice", h.token("sub-a", "pause"), "server-time", "message-tags", "account-tag", "echo-message"); !strings.Contains(got, " alice!alice@user/alice alice :") {
+	if got := alice.signIn("alice", h.token("sub-a", "chat-app"), "server-time", "message-tags", "account-tag", "echo-message"); !strings.Contains(got, " alice!alice@user/alice alice :") {
 		t.Errorf("900 = %q", got)
 	}
-	bob.signIn("bob", h.token("sub-b", "pause"), "server-time", "message-tags", "account-tag")
+	bob.signIn("bob", h.token("sub-b", "chat-app"), "server-time", "message-tags", "account-tag")
 	alice.join("#lobby")
 	bob.join("#lobby")
 	alice.expect("JOIN #lobby") // bob's
@@ -67,7 +67,7 @@ func TestSignInFailsClosed(t *testing.T) {
 			c := h.dial("mallory")
 			c.send("CAP LS 302", "CAP REQ sasl", "NICK mallory", "USER m s e :x", "AUTHENTICATE PLAIN")
 			c.expect("AUTHENTICATE +")
-			c.send(plain("mallory", h.token("sub-m", "pause"))...)
+			c.send(plain("mallory", h.token("sub-m", "chat-app"))...)
 			c.expect(" 904 ", " 900 ", " 903 ")
 			c.send("CAP END")
 			c.expect("ERROR", " 001 ")
@@ -112,7 +112,7 @@ func TestNoSignInNoEntry(t *testing.T) {
 // fails.
 func TestTokenNeverLeaves(t *testing.T) {
 	h := newHarness(t, nil)
-	good := h.token("sub-a", "pause")
+	good := h.token("sub-a", "chat-app")
 	c := h.dial("alice")
 	var replies []string
 	c.signIn("alice", good)
@@ -166,7 +166,7 @@ func TestTokenNeverLeaves(t *testing.T) {
 // another identity can't have it.
 func TestNickBinding(t *testing.T) {
 	h := newHarness(t, nil)
-	matt := h.token("sub-matt", "pause")
+	matt := h.token("sub-matt", "chat-app")
 	h.dial("m1").signIn("matt", matt)
 
 	// The same identity asking for another nick gets its own.
@@ -179,7 +179,7 @@ func TestNickBinding(t *testing.T) {
 	d := h.dial("imposter")
 	d.send("CAP LS 302", "CAP REQ sasl", "NICK matt", "USER x s e :x", "AUTHENTICATE PLAIN")
 	d.expect("AUTHENTICATE +")
-	d.send(plain("Matt", h.token("sub-other", "pause"))...)
+	d.send(plain("Matt", h.token("sub-other", "chat-app"))...)
 	d.expect(" 902 ", " 900 ")
 
 	// The stack saw the nick that would be bound, and whether it was new.
@@ -200,7 +200,7 @@ func TestJoinFailsClosed(t *testing.T) {
 		return allowLogins(f)
 	})
 	alice := h.dial("alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.send("JOIN #lobby")
 	alice.expect("474 alice #lobby :Cannot join channel", "JOIN #lobby")
 	if n := len(h.eventsWith("JOIN")); n != 1 {
@@ -224,8 +224,8 @@ func TestJoinAndMessagePolicy(t *testing.T) {
 		return allowLogins(f)
 	})
 	alice, bob := h.dial("alice"), h.dial("bob")
-	alice.signIn("alice", h.token("a", "pause"), "batch", "draft/chathistory")
-	bob.signIn("bob", h.token("b", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"), "batch", "draft/chathistory")
+	bob.signIn("bob", h.token("b", "chat-app"))
 	alice.send("JOIN #secret")
 	alice.expect("474 alice #secret :Cannot join channel: only #lobby")
 	alice.join("#lobby")
@@ -248,7 +248,7 @@ func TestJoinAndMessagePolicy(t *testing.T) {
 func TestUnsafeTextRefused(t *testing.T) {
 	h := newHarness(t, nil)
 	c := h.dial("alice")
-	c.signIn("alice", h.token("a", "pause"), "echo-message")
+	c.signIn("alice", h.token("a", "chat-app"), "echo-message")
 	c.join("#lobby")
 	c.send("PRIVMSG #lobby :\x1b[2Jgotcha")
 	c.expect("404 alice #lobby :Control characters aren't allowed")
@@ -260,12 +260,12 @@ func TestUnsafeTextRefused(t *testing.T) {
 	}
 }
 
-// TestHistoryLatest — CHATHISTORY LATEST in a chathistory batch, as pause
-// asks for it on joining, and after a msgid.
+// TestHistoryLatest — CHATHISTORY LATEST in a chathistory batch, as a
+// client asks for it on joining, and after a msgid.
 func TestHistoryLatest(t *testing.T) {
 	h := newHarness(t, nil)
 	alice := h.dial("alice")
-	alice.signIn("alice", h.token("a", "pause"), "echo-message", "message-tags")
+	alice.signIn("alice", h.token("a", "chat-app"), "echo-message", "message-tags")
 	alice.join("#lobby")
 	var ids []string
 	for _, s := range []string{"one", "two", "three"} {
@@ -275,7 +275,7 @@ func TestHistoryLatest(t *testing.T) {
 	}
 
 	bob := h.dial("bob")
-	bob.signIn("bob", h.token("b", "pause"), "batch", "draft/chathistory", "server-time", "message-tags", "account-tag")
+	bob.signIn("bob", h.token("b", "chat-app"), "batch", "draft/chathistory", "server-time", "message-tags", "account-tag")
 	bob.join("#lobby")
 	bob.send("CHATHISTORY LATEST #lobby * 50")
 	open := bob.expect("BATCH +")
@@ -301,7 +301,7 @@ func TestHistoryLatest(t *testing.T) {
 
 	// Only a channel you're in.
 	carol := h.dial("carol")
-	carol.signIn("carol", h.token("c", "pause"))
+	carol.signIn("carol", h.token("c", "chat-app"))
 	carol.send("CHATHISTORY LATEST #lobby * 50")
 	carol.expect("FAIL CHATHISTORY INVALID_TARGET", "PRIVMSG")
 }
@@ -322,12 +322,12 @@ func tag(line, name string) string {
 // TestPresenceFollowsTheAccount — a second connection of an account shows
 // others nothing, and neither does one of two leaving; the last one
 // leaving is a QUIT. Each connection still hears its own JOIN, which is
-// what makes pause fetch history.
+// what makes a client fetch history.
 func TestPresenceFollowsTheAccount(t *testing.T) {
 	h := newHarness(t, nil)
-	tokA := h.token("a", "pause")
+	tokA := h.token("a", "chat-app")
 	bob := h.dial("bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 
 	a1 := h.dial("a1")
@@ -367,9 +367,9 @@ func TestPresenceFollowsTheAccount(t *testing.T) {
 // that channel a PART, not a QUIT.
 func TestPartWhileStillConnected(t *testing.T) {
 	h := newHarness(t, nil)
-	tokA := h.token("a", "pause")
+	tokA := h.token("a", "chat-app")
 	bob := h.dial("bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 	a1, a2 := h.dial("a1"), h.dial("a2")
 	a1.signIn("alice", tokA)
@@ -387,7 +387,7 @@ func TestPartWhileStillConnected(t *testing.T) {
 func TestStackRefusesMidConnection(t *testing.T) {
 	h := newHarness(t, nil)
 	c := h.dial("alice")
-	c.signIn("alice", h.token("a", "pause"))
+	c.signIn("alice", h.token("a", "chat-app"))
 	h.setRules(func(f map[string]any) (map[string]any, error) {
 		if f["cmd"] == "JOIN" {
 			return nil, tcp.ErrRerouted
@@ -406,7 +406,7 @@ func TestStackRefusesMidConnection(t *testing.T) {
 func TestPingTimeout(t *testing.T) {
 	h := newHarness(t, func(s *settings) { s.pingInterval, s.pingTimeout = 100*time.Millisecond, 100*time.Millisecond })
 	c := h.dial("alice")
-	c.signIn("alice", h.token("a", "pause"))
+	c.signIn("alice", h.token("a", "chat-app"))
 	c.expect("PING chat.example")
 	c.send("PONG chat.example")
 	c.expect("PING chat.example")
@@ -423,8 +423,9 @@ func TestRegistrationTimeout(t *testing.T) {
 	c.closed()
 }
 
-// TestCapNegotiation — the capabilities pause asks for, one REQ each as
-// its client sends them: offered ones are ACKed, the rest NAKed.
+// TestCapNegotiation — the capabilities a chat client asks for, one REQ
+// each as irc-go's client sends them: offered ones are ACKed, the rest
+// NAKed.
 func TestCapNegotiation(t *testing.T) {
 	h := newHarness(t, nil)
 	c := h.dial("x")
@@ -453,7 +454,7 @@ func TestCapNegotiation(t *testing.T) {
 func TestNotInChannel(t *testing.T) {
 	h := newHarness(t, nil)
 	c := h.dial("alice")
-	c.signIn("alice", h.token("a", "pause"))
+	c.signIn("alice", h.token("a", "chat-app"))
 	c.send("PRIVMSG #lobby :hi")
 	c.expect("404 alice #lobby")
 	c.send("PRIVMSG bob :hi")

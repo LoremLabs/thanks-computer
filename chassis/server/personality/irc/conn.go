@@ -1082,7 +1082,7 @@ func (c *client) tooLongToSend(cmd, channel, text string) bool {
 	return n > maxBody
 }
 
-// historyCmd is CHATHISTORY LATEST, the form pause uses on joining: the
+// historyCmd is CHATHISTORY LATEST, the form a client uses on joining: the
 // latest lines, or those after a msgid or timestamp. Its target is a
 // channel the connection is in, or a nick: the conversation with that
 // account, which only its two accounts can read. TARGETS lists where

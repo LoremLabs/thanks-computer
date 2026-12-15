@@ -10,7 +10,7 @@ package cli
 // loaded, it is answering in a fifth of a second.
 //
 // It is for a program that talks in lines and wants rules to answer it — a
-// chat bot (`pause bot -- txco pipe ./mybot`), a filter in a shell pipeline —
+// chat bot, a filter in a shell pipeline —
 // with no `txco dev` in another terminal, no profile, and no hosted tenant.
 // The same stack runs unchanged on a tenant: `txco push` it there, and use
 // `thanks` in place of `txco pipe`. Both send a program's lines to the room
@@ -59,7 +59,7 @@ nothing. It boots a chassis of its own, its admin head alone on a free
 port, with the _room stack and no other, and stops it when stdin ends.
 
   echo hello | txco pipe examples/room-hello
-  pause bot -- txco pipe ./mybot         # rules answer a chat bot
+  tail -f chat.log | txco pipe ./mybot   # rules answer each line as it comes
 
 stdout carries only replies; the chassis's log is <dir>/.txco/pipe/chassis.log.
 Lines go to the room "pipe" unless --room names another. The same stack

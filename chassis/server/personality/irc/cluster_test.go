@@ -282,12 +282,12 @@ func (c *testClient) quietFor(d time.Duration) {
 func TestTwoNodesChat(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"), "echo-message", "message-tags")
+	alice.signIn("alice", h.token("a", "chat-app"), "echo-message", "message-tags")
 	alice.join("#lobby")
 	h.written(a)
 
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"), "message-tags")
+	bob.signIn("bob", h.token("b", "chat-app"), "message-tags")
 	bob.send("JOIN #lobby")
 	bob.expect("bob!bob@user/bob JOIN #lobby")
 	bob.expect("353 bob = #lobby :alice bob")
@@ -320,16 +320,16 @@ func TestTwoNodesChat(t *testing.T) {
 func TestAccountPresenceAcrossNodes(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	bob := h.dialTo(a, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 
 	a1 := h.dialTo(a, "alice-1")
-	a1.signIn("alice", h.token("a", "pause"))
+	a1.signIn("alice", h.token("a", "chat-app"))
 	a1.join("#lobby")
 	bob.expect("alice!alice@user/alice JOIN #lobby")
 
 	a2 := h.dialTo(b, "alice-2")
-	a2.signIn("alice", h.token("a", "pause"))
+	a2.signIn("alice", h.token("a", "chat-app"))
 	a2.send("JOIN #lobby")
 	a2.expect("353 alice = #lobby :alice bob")
 	bob.quietFor(200 * time.Millisecond) // a second connection: nothing to see
@@ -352,10 +352,10 @@ func TestAccountPresenceAcrossNodes(t *testing.T) {
 func TestCrashedNodeIsReaped(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 	alice.expect("bob!bob@user/bob JOIN #lobby")
 
@@ -373,13 +373,13 @@ func TestCrashedNodeIsReaped(t *testing.T) {
 func TestDrainLosesNobody(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	carol := h.dialTo(a, "carol")
-	carol.signIn("carol", h.token("c", "pause"))
+	carol.signIn("carol", h.token("c", "chat-app"))
 	carol.join("#lobby")
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -391,7 +391,7 @@ func TestDrainLosesNobody(t *testing.T) {
 	alice.closed()
 
 	again := h.dialTo(b, "alice-again")
-	again.signIn("alice", h.token("a", "pause"))
+	again.signIn("alice", h.token("a", "chat-app"))
 	again.join("#lobby")
 	carol.expect("ERROR :Closing link: Server restarting", " QUIT ", " PART ")
 
@@ -408,10 +408,10 @@ func TestDrainLosesNobody(t *testing.T) {
 func TestRelayLosesAndReordersFrames(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 	alice.expect("bob!bob@user/bob JOIN #lobby")
 	aInst := a.cl.inst
@@ -454,10 +454,10 @@ func TestRelayLosesAndReordersFrames(t *testing.T) {
 		return pass
 	})
 	carol := h.dialTo(a, "carol")
-	carol.signIn("carol", h.token("c", "pause"))
+	carol.signIn("carol", h.token("c", "chat-app"))
 	carol.join("#lobby")
 	dave := h.dialTo(a, "dave")
-	dave.signIn("dave", h.token("d", "pause"))
+	dave.signIn("dave", h.token("d", "chat-app"))
 	bob.expect("carol!carol@user/carol JOIN #lobby")
 
 	// Lost with nothing after it: the relay says it may have lost frames
@@ -484,13 +484,13 @@ func TestRelayLosesAndReordersFrames(t *testing.T) {
 func TestActivatingReadsWhoIsElsewhere(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	alice.join("#den")
 	h.written(a)
 
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.send("JOIN #den")
 	bob.expect("353 bob = #den :alice bob")
 	bob.send("QUIT :bye")
@@ -520,10 +520,10 @@ func TestNodeCutOffFromKVComesBack(t *testing.T) {
 	a, kvA := h.addCuttableNode("node-a")
 	b := h.addNode("node-b")
 	alice := h.dialTo(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 	alice.expect("bob!bob@user/bob JOIN #lobby")
 	h.written(a)

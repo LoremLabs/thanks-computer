@@ -31,7 +31,8 @@ For operators:
    (`--secret-master-key` to relocate).
 2. **Manage secrets via CLI**: `txco auth tenant secrets {set,
    generate, list, show, describe, policy, rotate, revoke}`.
-   Operator-supplied values come from a TTY prompt; chassis-generated
+   Operator-supplied values come from a TTY prompt or a pipe
+   (`< FILE` keeps a multi-line value whole); chassis-generated
    values are printed exactly once. `policy NAME --pull
    none|reviewed|any` says whether work dispatched to a workspace may be
    handed the secret itself; every secret starts at `none`
@@ -131,15 +132,27 @@ See `--help` on any verb for full flag reference.
 ### Store a vendor-supplied value
 
 The operator already has a value (a Stripe key from the Stripe
-dashboard, an OAuth client secret, etc.). `set` prompts for it via
-TTY hidden input — it never appears on the command line, in
-shell history, or in `ps` output.
+dashboard, an OAuth client secret, etc.). `set` reads it from stdin,
+never the command line, so it isn't in shell history or `ps` output:
+
+- **At a terminal,** a hidden prompt takes one line. A pasted PEM block
+  (a first line `-----BEGIN …-----`) is read on to its `-----END` line,
+  so a pasted key arrives whole.
+- **From a pipe or a file,** all of stdin is the value, newlines kept:
+  how to store a multi-line value such as a `.p8` or PEM key, or a JSON
+  blob. Surrounding whitespace is trimmed; at most 64 KiB. With no
+  terminal to confirm at, a remote chassis needs `--yes`.
 
 ```bash
 # Hidden TTY prompt; the value is never on the command line.
 txco auth tenant secrets set STRIPE_API_KEY \
   --tenant acme \
   --description "Stripe live key, rotated 2026-05-20"
+```
+
+```bash
+# A multi-line value, whole, from a file:
+txco auth tenant secrets set --tenant acme APNS_KEY < AuthKey_ABC123DEFG.p8
 ```
 
 If a secret by that name already exists, `set` rotates it (writes a
@@ -168,7 +181,7 @@ Format: base64-url no-padding. 32 bytes → 43 chars. Adjust
 ### Rotate
 
 ```bash
-# Operator-supplied new value (TTY prompt; no shell history):
+# Operator-supplied new value (TTY prompt or `< FILE`, as for set):
 txco auth tenant secrets rotate STRIPE_API_KEY --tenant acme
 
 # Chassis mints a new random value, prints once:
@@ -408,7 +421,7 @@ elsewhere; the explicit responsibility is the better trade.
 | Action | Command |
 |---|---|
 | Mint master key (explicit; rarely needed — auto-mints on first boot) | `txco auth secrets init --path /data/secrets/txco-master.key` |
-| Store operator value | `txco auth tenant secrets set NAME --tenant T` (TTY prompt) |
+| Store operator value | `txco auth tenant secrets set NAME --tenant T` (TTY prompt, or `< FILE`) |
 | Mint random value | `txco auth tenant secrets generate NAME --tenant T --byte-len 32` |
 | List | `txco auth tenant secrets list --tenant T` |
 | Show metadata | `txco auth tenant secrets show NAME --tenant T` |

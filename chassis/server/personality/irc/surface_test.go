@@ -49,9 +49,9 @@ func (c *testClient) ticket(ask, want string) string {
 func club(h *harness, s *server) (alice, bob, carol *testClient, room string) {
 	h.setRules(surfaceRules)
 	alice, bob, carol = h.dialTo(s, "alice"), h.dialTo(s, "bob"), h.dialTo(s, "carol")
-	alice.signIn("alice", h.token("a", "pause"))
-	bob.signIn("bob", h.token("b", "pause"))
-	carol.signIn("carol", h.token("c", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
+	bob.signIn("bob", h.token("b", "chat-app"))
+	carol.signIn("carol", h.token("c", "chat-app"))
 	room = alice.makeRoom("#club", "private")
 	alice.join(room)
 	alice.send("INVITE bob " + room)
@@ -243,7 +243,7 @@ func TestSurfaceGone(t *testing.T) {
 			h := newHarness(t, func(s *settings) { s.surfaceRecheck = time.Hour })
 			alice, bob, _, room := club(h, h.srv)
 			oper := h.dial("oper")
-			oper.signIn("oper", h.token("o", "pause"))
+			oper.signIn("oper", h.token("o", "chat-app"))
 			withSurface(h, h.srv)
 			gen := roomOf(h, h.srv, room).Gen
 			share := surface.Grant{Tenant: "t1", Room: room, Gen: gen, Account: "alice", Verb: surface.VerbShare}
@@ -403,10 +403,10 @@ func TestSurfaceSharedAcrossNodes(t *testing.T) {
 	a, b := h.addNode("node-a"), h.addNode("node-b")
 	alice, _, carol, room := club(h, a)
 	far := h.dialTo(b, "bob-far")
-	far.signIn("bob", h.token("b", "pause"))
+	far.signIn("bob", h.token("b", "chat-app"))
 	far.join(room)
 	outsider := h.dialTo(b, "carol-far")
-	outsider.signIn("carol", h.token("c", "pause"))
+	outsider.signIn("carol", h.token("c", "chat-app"))
 	hub := withSurface(h, a)
 	withSurface(h, b)
 	gen := roomOf(h, a, room).Gen

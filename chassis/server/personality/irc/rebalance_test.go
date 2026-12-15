@@ -162,7 +162,7 @@ func (h *harness) crowd(on *server, n int) ([]*held, []*ear) {
 	for i := range n {
 		nick := fmt.Sprintf("user%02d", i)
 		c := h.dialHeld(on, nick)
-		c.signIn(nick, h.token(nick, "pause"))
+		c.signIn(nick, h.token(nick, "chat-app"))
 		c.join("#lobby")
 		all = append(all, c)
 		ears = append(ears, c.listen())
@@ -178,7 +178,7 @@ func TestEveningOut(t *testing.T) {
 	h, nodes := newEvenHarness(t, evenSettings, 3)
 	a, b, c := nodes[0], nodes[1], nodes[2]
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 	bobHears := bob.listen()
 	const people = 24
@@ -318,15 +318,15 @@ func TestHandedOnWhileServing(t *testing.T) {
 	a, b := nodes[0], nodes[1]
 	h.setRules(allowDMs)
 	alice := h.dialHeld(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	carol := h.dialTo(a, "carol")
-	carol.signIn("carol", h.token("c", "pause"))
+	carol.signIn("carol", h.token("c", "chat-app"))
 	carol.join("#lobby")
 	alice.expect("carol!carol@user/carol JOIN #lobby")
 	h.written(a)
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 	alice.expect("bob!bob@user/bob JOIN #lobby")
 	carol.expect("bob!bob@user/bob JOIN #lobby")
@@ -395,11 +395,11 @@ func TestHandedOnComesBack(t *testing.T) {
 	h, nodes := newEvenHarness(t, func(s *settings) { evenSettings(s); s.rebalanceAfter = 0 }, 2)
 	a, b := nodes[0], nodes[1]
 	alice := h.dialHeld(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	h.written(a)
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 	alice.expect("bob!bob@user/bob JOIN #lobby")
 	id := aliceID(a)
@@ -442,14 +442,14 @@ func TestHandedOnAndNobodyTookIt(t *testing.T) {
 	h, nodes := newEvenHarness(t, func(s *settings) { evenSettings(s); s.rebalanceAfter = 0 }, 2)
 	a, b := nodes[0], nodes[1]
 	alice := h.dialHeld(a, "alice")
-	alice.signIn("alice", h.token("a", "pause"))
+	alice.signIn("alice", h.token("a", "chat-app"))
 	alice.join("#lobby")
 	carol := h.dialTo(a, "carol")
-	carol.signIn("carol", h.token("c", "pause"))
+	carol.signIn("carol", h.token("c", "chat-app"))
 	carol.join("#lobby")
 	h.written(a)
 	bob := h.dialTo(b, "bob")
-	bob.signIn("bob", h.token("b", "pause"))
+	bob.signIn("bob", h.token("b", "chat-app"))
 	bob.join("#lobby")
 	carol.expect("bob!bob@user/bob JOIN #lobby")
 	alice.listen() // she is read, as a client reads: an unread queue can't be handed on
@@ -491,7 +491,7 @@ func TestNotEvenedOut(t *testing.T) {
 		for i := range 16 {
 			nick := fmt.Sprintf("user%02d", i)
 			c := h.dialTo(nodes[0], nick)
-			c.signIn(nick, h.token(nick, "pause"))
+			c.signIn(nick, h.token(nick, "chat-app"))
 			c.join("#lobby")
 			c.listen()
 		}

@@ -84,7 +84,7 @@ func (iss *testIssuer) sign(t *testing.T, edit func(jwt.Token)) string {
 	tok := jwt.New()
 	_ = tok.Set(jwt.IssuerKey, iss.URL)
 	_ = tok.Set(jwt.SubjectKey, "user-1")
-	_ = tok.Set(jwt.AudienceKey, []string{"pause"})
+	_ = tok.Set(jwt.AudienceKey, []string{"chat-app"})
 	_ = tok.Set(jwt.ExpirationKey, time.Now().Add(time.Hour))
 	_ = tok.Set(jwt.IssuedAtKey, time.Now())
 	if edit != nil {
@@ -120,12 +120,12 @@ func verifierFor(t *testing.T, entries ...string) *Verifier {
 
 func TestVerifyAcceptsATrustedToken(t *testing.T) {
 	iss := newTestIssuer(t)
-	v := verifierFor(t, iss.URL+"=other|pause")
+	v := verifierFor(t, iss.URL+"=other|chat-app")
 	c, err := v.Verify(context.Background(), iss.sign(t, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Issuer != iss.URL || c.Subject != "user-1" || c.Audience != "pause" || c.Expiry.IsZero() {
+	if c.Issuer != iss.URL || c.Subject != "user-1" || c.Audience != "chat-app" || c.Expiry.IsZero() {
 		t.Errorf("claims = %+v", c)
 	}
 }
@@ -135,7 +135,7 @@ func TestVerifyAcceptsATrustedToken(t *testing.T) {
 // gets as far as a tenant's rules.
 func TestVerifyRefusesAnotherAudience(t *testing.T) {
 	iss := newTestIssuer(t)
-	v := verifierFor(t, iss.URL+"=pause")
+	v := verifierFor(t, iss.URL+"=chat-app")
 	tok := iss.sign(t, func(tok jwt.Token) { _ = tok.Set(jwt.AudienceKey, []string{"someone-else"}) })
 	if _, err := v.Verify(context.Background(), tok); !errors.Is(err, ErrAudience) {
 		t.Fatalf("err = %v, want ErrAudience", err)
@@ -146,7 +146,7 @@ func TestVerifyRefusesAnotherAudience(t *testing.T) {
 // is a client's choice; an unlisted one is refused without a request.
 func TestVerifyNeverFetchesFromAnUntrustedIssuer(t *testing.T) {
 	trusted, stranger := newTestIssuer(t), newTestIssuer(t)
-	v := verifierFor(t, trusted.URL+"=pause")
+	v := verifierFor(t, trusted.URL+"=chat-app")
 	if _, err := v.Verify(context.Background(), stranger.sign(t, nil)); !errors.Is(err, ErrUntrustedIssuer) {
 		t.Fatalf("err = %v, want ErrUntrustedIssuer", err)
 	}
@@ -163,7 +163,7 @@ func TestVerifyNeverFetchesFromAnUntrustedIssuer(t *testing.T) {
 func TestVerifyRefusesBadTokens(t *testing.T) {
 	iss := newTestIssuer(t)
 	other := newTestIssuer(t) // same kid, different key
-	v := verifierFor(t, iss.URL+"=pause")
+	v := verifierFor(t, iss.URL+"=chat-app")
 	forged := other.sign(t, func(tok jwt.Token) { _ = tok.Set(jwt.IssuerKey, iss.URL) })
 	cases := map[string]struct {
 		tok  string
@@ -197,7 +197,7 @@ func TestVerifyRefusesBadTokens(t *testing.T) {
 func tamper(t *testing.T, iss *testIssuer, tok string) string {
 	t.Helper()
 	parts := strings.Split(tok, ".")
-	other, _ := jwt.NewBuilder().Issuer(iss.URL).Subject("admin").Audience([]string{"pause"}).
+	other, _ := jwt.NewBuilder().Issuer(iss.URL).Subject("admin").Audience([]string{"chat-app"}).
 		Expiration(time.Now().Add(time.Hour)).Build()
 	b, _ := json.Marshal(other)
 	parts[1] = base64.RawURLEncoding.EncodeToString(b)
@@ -208,7 +208,7 @@ func tamper(t *testing.T, iss *testIssuer, tok string) string {
 // lacks fetches the keys again, once.
 func TestVerifyFollowsKeyRotation(t *testing.T) {
 	iss := newTestIssuer(t)
-	v := verifierFor(t, iss.URL+"=pause")
+	v := verifierFor(t, iss.URL+"=chat-app")
 	clock := time.Now()
 	v.now = func() time.Time { return clock }
 	if _, err := v.Verify(context.Background(), iss.sign(t, nil)); err != nil {
@@ -231,21 +231,21 @@ func TestVerifyFollowsKeyRotation(t *testing.T) {
 }
 
 func TestParseTrust(t *testing.T) {
-	good, err := ParseTrust([]string{"https://auth.ident.agency/=pause", "  ", "http://127.0.0.1:45480=pause|other"})
+	good, err := ParseTrust([]string{"https://id.example.com/=chat-app", "  ", "http://127.0.0.1:45480=chat-app|other"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(good) != 2 || good[0].Issuer != "https://auth.ident.agency" || len(good[1].Audiences) != 2 {
+	if len(good) != 2 || good[0].Issuer != "https://id.example.com" || len(good[1].Audiences) != 2 {
 		t.Errorf("trusts = %+v", good)
 	}
 	for _, bad := range []string{
-		"https://auth.ident.agency",           // no audience
-		"https://auth.ident.agency=",          // empty audience
-		"https://auth.ident.agency= | ",       // blank audiences
-		"http://auth.ident.agency=pause",      // plain http, not loopback
-		"https://auth.ident.agency?x=1=pause", // a query
-		"ftp://auth.ident.agency=pause",
-		"auth.ident.agency=pause",
+		"https://id.example.com",              // no audience
+		"https://id.example.com=",             // empty audience
+		"https://id.example.com= | ",          // blank audiences
+		"http://id.example.com=chat-app",      // plain http, not loopback
+		"https://id.example.com?x=1=chat-app", // a query
+		"ftp://id.example.com=chat-app",
+		"id.example.com=chat-app",
 	} {
 		if _, err := ParseTrust([]string{bad}); err == nil {
 			t.Errorf("ParseTrust(%q) accepted it", bad)
