@@ -3,7 +3,8 @@
 #
 # 200 "ok", and halt: it short-circuits the pipeline before route/404, so
 # it answers even on a fresh chassis with no tenants or hostnames. The
-# node that is NOT all running is healthz-not-ready, beside this op.
+# node that is NOT all running is healthz-not-ready, beside this op, which
+# answers 503.
 # Operator-overridable like any _sys rule.
 #
 # b64"..." encodes the body the web inlet expects base64-encoded.

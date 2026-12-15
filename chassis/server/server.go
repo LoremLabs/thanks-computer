@@ -1688,7 +1688,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		if dcErr != nil {
 			logger.Error("dataset cache init failed; txco://dataset disabled",
 				zap.String("dir", conf.DatasetCacheDir), zap.Error(dcErr))
-			ready.Down("dataset cache", dcErr.Error())
+			ready.Down("dataset cache", dcErr.Error(), nil) // a local directory
 		} else {
 			logger.Info("dataset cache ready",
 				zap.String("dir", conf.DatasetCacheDir),
@@ -1740,7 +1740,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	if cqErr != nil {
 		logger.Error("cron queue failed to load; cron disabled (data plane unaffected)",
 			zap.String("queue", conf.CronQueue), zap.Error(cqErr))
-		ready.Down("cron queue", cqErr.Error())
+		ready.Down("cron queue", cqErr.Error(), nil) // a configuration
 		cq = nil
 	} else {
 		logger.Info("cron queue loaded", zap.String("queue", cq.Name()))

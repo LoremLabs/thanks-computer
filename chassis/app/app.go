@@ -122,6 +122,9 @@ func Run(bi BuildInfo) int {
 		os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
 	}
 
+	// When this node started, for --restart-to-recover's minimum time up.
+	started := time.Now()
+
 	// load in our runtime config
 	conf, err := config.Load()
 	if err != nil {
@@ -291,7 +294,7 @@ func Run(bi BuildInfo) int {
 			logger.Warn("secret store disabled: master key load failed",
 				zap.String("source", mkSource),
 				zap.String("err", mkErr.Error()))
-			ready.Down("secret store", mkErr.Error())
+			ready.Down("secret store", mkErr.Error(), nil) // the key: a restart wouldn't fix it
 		} else {
 			store := secrets.NewStoreWithDialect(runtimeDB, mk, registry.DialectForDSN(conf.DbRuntimeDsn))
 			secretsStore = store
@@ -362,7 +365,13 @@ func Run(bi BuildInfo) int {
 	} else if db, dialect, err := openIdentityDB(ctx, logger, conf.DbAuthDsn, schemaFS, schemaBase); err != nil {
 		logger.Warn("identity store not opened on this node: txco://user/* and txco://credential/* answer txco_user_disabled until restart",
 			zap.String("dsn", config.RedactDSN(conf.DbAuthDsn)), zap.String("err", err.Error()))
-		ready.Down("identity store", err.Error())
+		ready.Down("identity store", err.Error(), func(ctx context.Context) error {
+			db, _, err := openIdentityDB(ctx, logger, conf.DbAuthDsn, schemaFS, schemaBase)
+			if err == nil {
+				_ = db.Close()
+			}
+			return err
+		})
 	} else {
 		defer db.Close()
 		identityStore = authn.NewStore(db, dialect)
@@ -403,7 +412,9 @@ func Run(bi BuildInfo) int {
 		default:
 			logger.Error("scheduled store open failed — txco://schedule is disabled on this node",
 				zap.String("store", conf.ScheduledStore), zap.String("err", serr.Error()))
-			ready.Down("scheduled store", serr.Error())
+			ready.Down("scheduled store", serr.Error(), reopens(func() (*scheduled.Store, error) {
+				return scheduled.Open(conf.ScheduledStore, scheduled.Config{DBPath: conf.ScheduledDBPath})
+			}))
 		}
 	default:
 		logger.Info("skipping scheduled store open — scheduled personality not active and the store is node-local",
@@ -444,7 +455,9 @@ func Run(bi BuildInfo) int {
 		case ierr != nil:
 			logger.Warn("imap store open failed; txco://imap/* answer txco_imap_disabled on this node until restart",
 				zap.String("store", conf.IMAPStore), zap.String("err", ierr.Error()))
-			ready.Down("imap store", ierr.Error())
+			ready.Down("imap store", ierr.Error(), reopens(func() (*chimap.Store, error) {
+				return chimap.Open(conf.IMAPStore, chimap.Config{DBPath: conf.IMAPDBPath})
+			}))
 		default:
 			defer st.Close()
 			imapStore = st
@@ -469,7 +482,9 @@ func Run(bi BuildInfo) int {
 		case cerr != nil:
 			logger.Warn("calendar store open failed; txco://calendar/* answer txco_calendar_disabled on this node until restart",
 				zap.String("store", conf.CalendarStore), zap.String("err", cerr.Error()))
-			ready.Down("calendar store", cerr.Error())
+			ready.Down("calendar store", cerr.Error(), reopens(func() (*chcal.Store, error) {
+				return chcal.Open(conf.CalendarStore, chcal.Config{DBPath: conf.CalendarDBPath})
+			}))
 		default:
 			defer st.Close()
 			calendarStore = st
@@ -492,7 +507,9 @@ func Run(bi BuildInfo) int {
 		case cerr != nil:
 			logger.Warn("contacts store open failed; txco://contacts/* answer txco_contacts_disabled on this node until restart",
 				zap.String("store", conf.ContactsStore), zap.String("err", cerr.Error()))
-			ready.Down("contacts store", cerr.Error())
+			ready.Down("contacts store", cerr.Error(), reopens(func() (*chcon.Store, error) {
+				return chcon.Open(conf.ContactsStore, chcon.Config{DBPath: conf.ContactsDBPath})
+			}))
 		default:
 			defer st.Close()
 			contactsStore = st
@@ -526,7 +543,13 @@ func Run(bi BuildInfo) int {
 		case derr != nil:
 			logger.Warn("drive store open failed; txco://drive/* answer txco_drive_disabled on this node until restart",
 				zap.String("store", conf.DriveStore), zap.String("objects", conf.DriveObjects), zap.String("err", derr.Error()))
-			ready.Down("drive store", derr.Error())
+			ready.Down("drive store", derr.Error(), reopens(func() (*chdrive.Store, error) {
+				objects, err := chdrive.OpenObjects(conf.DriveObjects, chdrive.ObjectsConfig{FileDir: conf.DriveObjectsFileDir})
+				if err != nil {
+					return nil, err
+				}
+				return chdrive.Open(conf.DriveStore, chdrive.Config{DBPath: conf.DriveDBPath, Objects: objects})
+			}))
 		default:
 			defer st.Close()
 			st.SetLimits(chdrive.Limits{
@@ -575,7 +598,9 @@ func Run(bi BuildInfo) int {
 		case gerr != nil:
 			logger.Warn("git store open failed; txco://repo/* answer txco_repo_disabled on this node until restart",
 				zap.String("store", conf.GitStore), zap.String("err", gerr.Error()))
-			ready.Down("git store", gerr.Error())
+			ready.Down("git store", gerr.Error(), reopens(func() (*gitstore.Store, error) {
+				return gitstore.Open(conf.GitStore, gitstore.Config{DBPath: conf.GitDBPath})
+			}))
 		default:
 			defer st.Close()
 			gitStore = st
@@ -622,7 +647,9 @@ func Run(bi BuildInfo) int {
 		}
 		logger.Warn("notebook store open failed; txco://notebook/* answer txco_notebook_disabled on this node until restart",
 			zap.String("store", conf.NotebookStore), zap.String("err", nerr.Error()))
-		ready.Down("notebook store", nerr.Error())
+		ready.Down("notebook store", nerr.Error(), reopens(func() (*chnotebook.Store, error) {
+			return chnotebook.Open(conf.NotebookStore, chnotebook.Config{DBPath: conf.NotebookDBPath})
+		}))
 	} else {
 		defer st.Close()
 		st.SetLimits(chnotebook.Limits{
@@ -649,7 +676,9 @@ func Run(bi BuildInfo) int {
 		case serr != nil:
 			logger.Warn("state store open failed; txco://state/* answer txco_state_disabled on this node until restart",
 				zap.String("store", conf.StateStore), zap.String("err", serr.Error()))
-			ready.Down("state store", serr.Error())
+			ready.Down("state store", serr.Error(), reopens(func() (*chstate.Store, error) {
+				return chstate.Open(conf.StateStore, chstate.Config{DBPath: conf.StateDBPath})
+			}))
 		default:
 			defer st.Close()
 			st.SetMaxDataBytes(conf.StateMaxDataBytes)
@@ -840,11 +869,27 @@ func Run(bi BuildInfo) int {
 	signal.Notify(signalChannel, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP,
 		syscall.SIGUSR1, syscall.SIGUSR2)
 
+	// A node that started without part of itself, a store it couldn't
+	// reach, restarts once it could start it, where its operator asked
+	// for that: a supervisor then starts it again whole (chassis/ready).
+	recovered := make(chan []string, 1)
+	if conf.RestartToRecover {
+		go ready.Watch(ctx, ready.DefaultRecovery(started, logger), func(back []string) { recovered <- back })
+	}
+
 	logger.Info("-ready-")
 
+	code := 0
 	for {
 		exiting := false
 		select {
+		case back := <-recovered:
+			logger.Warn("Restarting so this node starts whole: what it started without can be reached again",
+				zap.Strings("back", back), zap.Int("exit_code", exitRestartToRecover))
+			stopWork("restart to recover")
+			cancel()
+			exiting = true
+			code = exitRestartToRecover
 		case <-ctx.Done(): // server shutdown
 			logger.Info("Server done")
 			exiting = true
@@ -881,8 +926,25 @@ func Run(bi BuildInfo) int {
 			break
 		}
 	}
-	return 0
+	return code
 }
+
+// reopens is a ready.Probe for a store that failed to open at start: it
+// opens it again as the node did, and closes it.
+func reopens[S interface{ Close() error }](open func() (S, error)) ready.Probe {
+	return func(context.Context) error {
+		st, err := open()
+		if err == nil {
+			_ = st.Close()
+		}
+		return err
+	}
+}
+
+// exitRestartToRecover is the exit code of a node that stops so that its
+// supervisor starts it again whole (--restart-to-recover): non-zero, so a
+// supervisor that restarts only what failed restarts it. EX_TEMPFAIL.
+const exitRestartToRecover = 75
 
 // roomAlias rewrites argv so that invoking the binary as `thanks` behaves as
 // `txco room`: `thanks <args>` → `txco room <args>`. Invoked as anything else

@@ -20,8 +20,8 @@ func TestNodeReadyBody(t *testing.T) {
 			t.Errorf("pinned %q, nothing down: %s", pinned, got)
 		}
 	}
-	ready.Down("notebook store", "dial tcp 10.0.0.7:5432: i/o timeout")
-	ready.Down("cron queue", "no such queue")
+	ready.Down("notebook store", "dial tcp 10.0.0.7:5432: i/o timeout", nil)
+	ready.Down("cron queue", "no such queue", nil)
 	got := nodeReadyBody("_sys")
 	if gjson.Get(got, "_txc.node.ready").Bool() || gjson.Get(got, "_txc.node.down").Raw != `["cron queue","notebook store"]` {
 		t.Errorf("two down: %s", got)

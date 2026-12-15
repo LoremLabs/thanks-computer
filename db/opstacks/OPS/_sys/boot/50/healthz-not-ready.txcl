@@ -3,17 +3,17 @@
 # off until the node restarts (`@node.down` names what; the node's log
 # says why).
 #
-# REPORTING ONLY, for now: it says so in the body and still answers 200,
-# so nothing that checks this endpoint treats the node differently yet.
-# To have a load balancer stop sending such a node work, and a deploy stop
-# at it, make the status 503. That one number is the whole decision, and
-# it is the operator's: a node that fails its check is out of rotation for
-# everything it serves, not only for what is down.
+# 503: a load balancer stops sending such a node work, and a deploy stops
+# at it and leaves the nodes it has not reached as they were. That one
+# number is the whole decision, and it is the operator's: a node that
+# fails its check is out of rotation for everything it serves, not only
+# for what is down. Make it 200 to have the node only report (it answered
+# 200 until 2026-12-15, while nothing was known to be down anywhere).
 #
 # `!= true` and not `== false`: a chassis without txco://node/ready leaves
 # `@node.ready` unset, and must not be left without an answer.
 WHEN @src == "http" && @web.req.url.path == "/_txc/healthz" && @node.ready != true
-  EMIT @web.res.status = 200,
+  EMIT @web.res.status = 503,
        @web.res.headers.content-type.0 = "text/plain; charset=utf-8",
        @web.res.body = b64"not ready\n",
        @halt = true

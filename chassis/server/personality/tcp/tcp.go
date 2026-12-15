@@ -352,7 +352,8 @@ func (tcp *TCPController) Start() {
 				tcp.pu.Logger.Error("tcp listener not opened: its handler can't serve on this node",
 					zap.String("listen", spec.Addr), zap.String("name", spec.Name),
 					zap.String("handler", spec.Handler), zap.String("why", why))
-				ready.Down("tcp listener "+spec.Name, spec.Handler+": "+why)
+				// Back with what it lacks, which is down too, and probed there.
+				ready.Down("tcp listener "+spec.Name, spec.Handler+": "+why, nil)
 				continue
 			}
 		}

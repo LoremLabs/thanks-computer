@@ -11,9 +11,9 @@ func TestReady(t *testing.T) {
 	if !OK() || len(State()) != 0 {
 		t.Fatalf("a node nothing has reported on: ok %v, %v", OK(), State())
 	}
-	Down("notebook store", "dial tcp: timeout")
-	Down("irc", "no notebook store")
-	Down("irc", "no notebook store on this node") // said again: one entry, the latest reason
+	Down("notebook store", "dial tcp: timeout", nil)
+	Down("irc", "no notebook store", nil)
+	Down("irc", "no notebook store on this node", nil) // said again: one entry, the latest reason
 	if OK() {
 		t.Error("ok with two parts down")
 	}

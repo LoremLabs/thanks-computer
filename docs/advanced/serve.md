@@ -170,13 +170,32 @@ run is running:
 |---|---|
 | `0/healthz.txcl` | `EXEC "txco://node/ready"`: writes `@node.ready`, and `@node.down`, the names of what isn't running |
 | `50/healthz.txcl` | `@node.ready == true`: `200 ok` |
-| `50/healthz-not-ready.txcl` | Otherwise: `not ready` |
+| `50/healthz-not-ready.txcl` | Otherwise: `503 not ready` |
 
-As shipped, a node that is not ready still answers `200`: it reports, and
-nothing treats it differently. Change that op's status to `503` to have a
-load balancer stop sending it work and a deploy stop at it. Weigh it
-first: a node that fails its check is out of rotation for everything it
-serves, not only for what is down.
+A node that is not ready fails its check: a load balancer stops sending
+it work, and a deploy stops at it and leaves the nodes it has not reached
+as they were. It is out of rotation for everything it serves, not only
+for what is down. To have a node only report, change that op's status to
+`200`.
+
+What is down stays down until the node restarts: a store is opened once,
+at start, and handed to everything that uses it. With
+`--restart-to-recover` a node restarts itself instead of waiting for
+someone to:
+
+- It asks every 10 seconds, then less often, to every 2 minutes, whether
+  what it started without would start now: each store that failed to open
+  is opened again, and closed.
+- Once one would, it waits 10 to 60 seconds, at random, so that nodes that
+  recovered together restart apart, and never restarts within 2 minutes of
+  starting. It asks again, and if one still would, stops as it does on
+  `SIGTERM`, with exit code `75`.
+- Its supervisor starts it again, whole. A supervisor that restarts only
+  what fails does: Fly's `on-failure`, systemd's `Restart=on-failure`,
+  Docker's `--restart on-failure`. Without one the node stays stopped, so
+  the flag is off by default.
+- Only what a restart could fix counts. The secret store's master key, the
+  dataset cache's directory and the cron queue's configuration don't.
 
 What counts is what was meant to run and isn't: a store that failed to
 open (secret, identity, scheduled, imap, calendar, contacts, drive, git,
