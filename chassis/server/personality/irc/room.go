@@ -679,7 +679,7 @@ func (c *client) kickCmd(m ircmsg.Message) error {
 	}
 	switch {
 	case err == nil:
-		c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+		c.rc.AddFuel(ch.fanOutFuel())
 	case errors.Is(err, errNotMember), errors.Is(err, errNotInvited):
 		c.numeric("441", nick, doc.Name, "They aren't on that channel")
 	case errors.Is(err, errRoomGone):
@@ -777,7 +777,7 @@ func (c *client) roomMode(ch *channel, m ircmsg.Message) error {
 	}
 	switch {
 	case err == nil:
-		c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+		c.rc.AddFuel(ch.fanOutFuel())
 	case errors.Is(err, errRoomGone):
 		c.numeric("442", ch.name, "You're not on that channel")
 	case errors.Is(err, errManyBans):

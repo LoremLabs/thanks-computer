@@ -532,5 +532,26 @@ The relay is a small interface (`irc.Relay`) open core defines and ships no
 backend for: thanks-computer-service registers `nats`, one wildcard
 subscription per node on `txco.irc.>`.
 
+## Metrics
+
+Each node reports, on its OpenTelemetry meter, counts and kinds only: never an
+account, a channel, a tenant or what was said.
+
+| Metric | What it counts |
+| --- | --- |
+| `chassis.irc.connections` | Connections open on the node |
+| `chassis.irc.arrivals` | By `irc.how`: `signed_in`, or `carried_on` from another node |
+| `chassis.irc.departures` | By `irc.how`: `quit`, `closed`, `ping_timeout`, `register_timeout`, `refused`, `send_queue_full`, `restart`, `handed_on` |
+| `chassis.irc.commands` | By `irc.command`; one not listed is `other` |
+| `chassis.irc.lines_out`, `chassis.irc.bytes_out` | Written to clients |
+| `chassis.irc.relay.frames`, `chassis.irc.relay.bytes` | By `irc.direction`; frames received also by `irc.kind` |
+| `chassis.irc.relay.missed` | Times the relay said frames may have been lost |
+| `chassis.irc.turned_away` | Sessions turned away while evening out |
+| `chassis.irc.append.duration` | A log taking a line, in ms |
+| `chassis.irc.snapshot.bytes` | A presence snapshot written |
+
+A run's own timing is `chassis.events.response_time` with `txco.events.source`
+`irc`.
+
 See [`examples/irc-hello`](../../../examples/irc-hello/) for a stack to try it
 with.

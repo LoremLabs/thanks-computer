@@ -438,6 +438,16 @@ func (ch *channel) nicks() []string {
 	return ch.nicksLocked()
 }
 
+// fanOutFuel is what a line said in the channel costs beyond its run:
+// about a fuel per 20 people it reaches. Counted, not listed: a big
+// channel's names aren't gathered and sorted for every line.
+func (ch *channel) fanOutFuel() int64 {
+	ch.mu.Lock()
+	n := len(ch.shown)
+	ch.mu.Unlock()
+	return 1 + int64(n)/20
+}
+
 func (ch *channel) nicksLocked() []string {
 	out := make([]string, 0, len(ch.shown))
 	for a := range ch.shown {

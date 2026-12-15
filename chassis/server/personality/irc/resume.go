@@ -203,6 +203,7 @@ func (c *client) release(unread []byte, tooLong bool) {
 	end := func(why string) {
 		c.log.Info("irc: ending a connection that couldn't be handed on", zap.String("why", why))
 		c.bye("Server restarting")
+		c.how = endRestart
 	}
 	switch {
 	case c.rc.Release == nil:
@@ -382,6 +383,7 @@ func (c *client) resume(token []byte) bool {
 	refuse := func(why string) bool {
 		c.log.Info("irc: a session couldn't be carried on; ending the connection", zap.String("why", why))
 		c.bye("Server restarting")
+		c.how = endRestart
 		return false
 	}
 	t, err := c.srv.spendResume(ctx, c.rc.Tenant, string(token))
@@ -424,6 +426,7 @@ func (c *client) resume(token []byte) bool {
 	}
 	c.log.Info("irc: carrying on a connection another node handed on", zap.String("account", c.account),
 		zap.String("conn", c.id), zap.Int("channels", len(t.Chans)), zap.Int("conversations", len(t.DMs)))
+	c.srv.met.arrived(arriveCarriedOn)
 	return true
 }
 

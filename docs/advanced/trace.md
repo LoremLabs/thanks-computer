@@ -20,6 +20,12 @@ The chassis records per-request artifacts (the inbound envelope, every op execut
 
 `--trace-async=true` buffers writes through a worker goroutine so the request path never blocks on disk I/O. Recommended in production.
 
+### Sampling a busy source
+
+`--trace-sample irc=100` keeps a request from that source whole only one in 100, and whenever it fails: a step or the request ends in error. The rest keep what `summary` keeps, and the sizes of their bodies. Name several sources with commas: `irc=100,web=10`. A sampled source's trace is written when its request ends, as only then is it known to have failed. Requests run the same either way.
+
+Use it where one source is most of the traffic and its bodies are rarely read: every chat message is a run.
+
 ## File layout
 
 Per request, under `<trace_dir>/requests/<rid>/`:

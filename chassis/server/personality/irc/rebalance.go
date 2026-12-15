@@ -185,6 +185,7 @@ func (s *server) Admit(rc tcp.RoutedConn) error {
 	until, ok := s.sent[hash]
 	s.mu.Unlock()
 	if ok && s.now().Before(until) {
+		s.met.turnedAway.Add(context.Background(), 1)
 		return errOwnTicket
 	}
 	return nil

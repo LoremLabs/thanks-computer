@@ -1569,6 +1569,15 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 				zap.String("mode", string(mode)),
 				zap.Bool("async", false))
 		}
+		if strings.TrimSpace(conf.TraceSample) != "" {
+			every, serr := trace.ParseSample(conf.TraceSample)
+			if serr != nil {
+				cancel()
+				return ctx, nil, serr
+			}
+			traceSink = trace.NewSampleSink(traceSink, every)
+			logger.Info("traces sampled", zap.Any("one_in", every))
+		}
 	}
 
 	// Usage sink. On by default — every completed request is folded

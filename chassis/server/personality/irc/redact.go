@@ -153,7 +153,7 @@ func (c *client) redactCmd(m ircmsg.Message) error {
 		}
 	}
 	data, _ := jsonMarshal(redactDoc{Seq: seq, By: c.account, Account: wrote.Account})
-	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
+	res, err := c.srv.appendLog(c.ctx, notebook.AppendReq{
 		Ref: log, Type: typeRedact, Data: data, ObjectKey: "redact." + strconv.FormatInt(seq, 36),
 		TTL: c.srv.cfg.historyTTL, IfGeneration: gen,
 	})
@@ -178,7 +178,7 @@ func (c *client) redactCmd(m ircmsg.Message) error {
 	if ch != nil {
 		ch.offer(res.Generation, entry)
 		c.net.publishSaid(ch.folded, res, typeRedact, data)
-		c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+		c.rc.AddFuel(ch.fanOutFuel())
 		return nil
 	}
 	cv, err := c.net.open(c.ctx, c.account, facts["target"].(string), false)

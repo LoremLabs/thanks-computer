@@ -146,6 +146,7 @@ type server struct {
 	now    func() time.Time
 	start  time.Time
 	cl     *cluster // nil: this node is the whole network
+	met    *meters
 
 	// Sharing a screen with a room (surface.go): the hub the frames move
 	// through, nil where there is none, and the grants being watched.
@@ -210,6 +211,9 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 	}
 	// The verifier's background key refreshes live as long as the node.
 	s := newServer(log, cfg, env, oidc.NewVerifier(context.Background(), trusts, nil))
+	if pu.Mc != nil && pu.Mc.Meter != nil {
+		s.met = newMeters(pu.Mc.Meter, s)
+	}
 	if pu.Surface != nil {
 		// This node's IRC is what grants shares of a screen, and says when a
 		// grant ends. Installed before any connection is taken.
@@ -243,13 +247,15 @@ func (unavailable) ServeConn(_ context.Context, rc tcp.RoutedConn) error {
 
 func newServer(log *zap.Logger, cfg settings, env tcp.Env, v verifier) *server {
 	now := time.Now
-	return &server{
+	s := &server{
 		log: log, cfg: cfg, lim: env.Limits, verify: v,
 		accts: accounts{kv: env.KV, now: now}, topics: topics{kv: env.KV}, kv: env.KV,
 		logs: env.Notebook, now: now, start: now(),
 		nets: map[string]*network{}, clients: map[*client]struct{}{},
 		sent: map[string]time.Time{},
 	}
+	s.met = newMeters(nil, s)
+	return s
 }
 
 func (s *server) ServeConn(ctx context.Context, rc tcp.RoutedConn) error {

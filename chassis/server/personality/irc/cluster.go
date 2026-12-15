@@ -127,12 +127,16 @@ func newInstanceID() string {
 func newCluster(s *server, open RelayConstructor, node string, kv *kvstore.KV) (*cluster, error) {
 	cl := &cluster{srv: s, kv: kv, inst: newInstanceID(), node: node, quit: make(chan struct{})}
 	s.cl = cl
-	r, err := open(RelayConfig{Origin: cl.inst, Logger: s.log, Deliver: cl.deliver, Missed: cl.missed})
+	missed := func() {
+		s.met.missed.Add(context.Background(), 1)
+		cl.missed()
+	}
+	r, err := open(RelayConfig{Origin: cl.inst, Logger: s.log, Deliver: cl.deliver, Missed: missed})
 	if err != nil {
 		s.cl = nil
 		return nil, err
 	}
-	cl.relay = r
+	cl.relay = countedRelay{Relay: r, m: s.met}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := cl.renewLease(ctx); err != nil {
@@ -365,6 +369,7 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 	if json.Unmarshal(b, &fr) != nil || fr.Inst == cl.inst || fr.Inst == "" {
 		return
 	}
+	cl.srv.met.delivered(fr.Kind, len(b))
 	// Before asking whether anyone here is on the network or in the
 	// channel: a share of a screen may be held here for someone whose IRC
 	// connection is on another node.
@@ -516,6 +521,7 @@ func (n *network) writeSnapshot() {
 
 		sort.Slice(doc.Conns, func(i, j int) bool { return doc.Conns[i].ID < doc.Conns[j].ID })
 		b, _ := json.Marshal(doc)
+		n.srv.met.snapBytes.Record(context.Background(), int64(len(b)))
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := cl.kv.Set(ctx, n.tenant, clusterNS, "snap."+cl.inst, b, cl.cfg().snapTTL)
 		cancel()

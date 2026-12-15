@@ -1044,7 +1044,7 @@ func (n *network) revokeLinks(ctx context.Context, folded, by string) (int, erro
 func (n *network) appendRoom(ctx context.Context, doc roomDoc, typ string, v any) error {
 	f := doc.Name
 	data, _ := jsonMarshal(v)
-	res, err := n.srv.logs.Append(ctx, notebook.AppendReq{
+	res, err := n.srv.appendLog(ctx, notebook.AppendReq{
 		Ref: chanRef(n.tenant, chanID(f)), Type: typ, Data: data, ObjectKey: objectKey(),
 		TTL: n.srv.cfg.historyTTL, IfGeneration: doc.Gen,
 	})

@@ -83,7 +83,7 @@ type client struct {
 	// (resume.go). Set before anyone else can see the connection.
 	id string
 
-	out      chan []byte   // the send queue
+	out      *sendq        // the send queue
 	done     chan struct{} // closed when the connection is ending
 	doneOnce sync.Once
 	wrote    sync.WaitGroup
@@ -123,7 +123,11 @@ type client struct {
 	net      *network
 	channels map[string]*channel // by folded name
 	why      string              // why the connection ended, for QUIT
+	how      string              // how it ended, as the metrics count it (metrics.go)
 	pingSent bool
+
+	// slow: the send queue filled, and the connection was dropped for it.
+	slow atomic.Bool
 }
 
 func newClient(s *server, ctx context.Context, rc tcp.RoutedConn) *client {
@@ -134,7 +138,7 @@ func newClient(s *server, ctx context.Context, rc tcp.RoutedConn) *client {
 	return &client{
 		srv: s, ctx: ctx, rc: rc, host: host, id: rc.RID,
 		log:      s.log.With(zap.String("rid", rc.RID)),
-		out:      make(chan []byte, s.cfg.sendQ),
+		out:      newSendq(s.cfg.sendQ),
 		done:     make(chan struct{}),
 		ended:    make(chan struct{}),
 		channels: map[string]*channel{},
@@ -170,6 +174,7 @@ func (c *client) serve() error {
 		}
 		if why := c.kicked.Load(); why != nil {
 			c.bye(*why)
+			c.how = endRestart
 			return nil
 		}
 		line, tooLong, rest, err := readLine(r)
@@ -185,22 +190,25 @@ func (c *client) serve() error {
 				switch {
 				case c.kicked.Load() != nil:
 					c.bye(*c.kicked.Load())
+					c.how = endRestart
 					return nil
 				case !c.registered && !c.srv.now().Before(registerBy):
 					c.bye("Registration timed out")
+					c.how = endRegister
 					return nil
 				case c.pingSent:
 					c.bye("Ping timeout: " + c.srv.cfg.pingTimeout.String())
+					c.how = endPing
 					return nil
 				}
 				c.pingSent, pingBy = true, c.srv.now().Add(c.srv.cfg.pingTimeout)
 				c.send(nil, "", "PING", c.host)
 				continue
 			case errors.Is(err, io.EOF):
-				c.why = "Connection closed"
+				c.why, c.how = "Connection closed", endClosed
 				return nil
 			}
-			c.why = "Connection closed"
+			c.why, c.how = "Connection closed", endClosed
 			if c.closing() {
 				return nil
 			}
@@ -264,6 +272,7 @@ func readLine(r *bufio.Reader) (line string, tooLong bool, rest []byte, err erro
 // handle answers one message. An error ends the connection.
 func (c *client) handle(m ircmsg.Message) error {
 	cmd := strings.ToUpper(m.Command)
+	c.srv.met.received(cmd)
 	switch cmd {
 	case "CAP":
 		return c.capCmd(m)
@@ -278,6 +287,7 @@ func (c *client) handle(m ircmsg.Message) error {
 			reason = "Quit: " + p
 		}
 		c.bye(reason)
+		c.how = endQuit
 		return errQuit
 	case "NICK":
 		return c.nickCmd(m)
@@ -547,6 +557,7 @@ func (c *client) loginFailed(reply, why string) error {
 func (c *client) tooManyFailures() error {
 	if c.failures >= c.srv.cfg.maxLogins {
 		c.bye("Too many failed sign-ins")
+		c.how = endRefused
 		return errQuit
 	}
 	return nil
@@ -561,12 +572,14 @@ func (c *client) tryRegister() error {
 	if c.account == "" {
 		c.numeric("904", "Sign in with SASL: an id_token as the password")
 		c.bye("Sign in with SASL to use this network")
+		c.how = endRefused
 		return errQuit
 	}
 	c.registered = true
 	c.nick = c.account
 	c.net = c.srv.network(c.rc.Tenant)
 	c.net.connect(c.ctx, c)
+	c.srv.met.arrived(arriveSignedIn)
 
 	network := c.host
 	c.numeric("001", "Welcome to the "+network+" IRC network, "+c.account)
@@ -818,7 +831,7 @@ func (c *client) topicCmd(m ircmsg.Message) error {
 			c.log.Warn("irc: changing a room's topic", zap.String("err", err.Error()))
 			c.fail("TOPIC", "TEMPORARILY_UNAVAILABLE", ch.name, "Topic not changed; try again")
 		default:
-			c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+			c.rc.AddFuel(ch.fanOutFuel())
 		}
 		return nil
 	}
@@ -828,7 +841,7 @@ func (c *client) topicCmd(m ircmsg.Message) error {
 		return nil
 	}
 	data, _ := jsonMarshal(t)
-	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
+	res, err := c.srv.appendLog(c.ctx, notebook.AppendReq{
 		Ref: ch.ref, Type: typeTopic, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL,
 	})
 	if err != nil {
@@ -840,7 +853,7 @@ func (c *client) topicCmd(m ircmsg.Message) error {
 	}
 	ch.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typeTopic, Data: data})
 	c.net.publishSaid(ch.folded, res, typeTopic, data)
-	c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+	c.rc.AddFuel(ch.fanOutFuel())
 	return nil
 }
 
@@ -927,7 +940,7 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 	if ch.room {
 		gen = ch.generation()
 	}
-	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
+	res, err := c.srv.appendLog(c.ctx, notebook.AppendReq{
 		Ref: ch.ref, Type: typ, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL, IfGeneration: gen,
 	})
 	var gerr *notebook.GenerationError
@@ -950,7 +963,7 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 		c.notifyLine(ch, res.Generation, private, msgid(ch.chanID, res.Generation, res.Seq), res.At, text, action)
 	}
 	// Fan-out is work outside the run: about a fuel per 20 deliveries.
-	c.rc.AddFuel(1 + int64(len(ch.nicks()))/20)
+	c.rc.AddFuel(ch.fanOutFuel())
 	return nil
 }
 
@@ -1045,7 +1058,7 @@ func (c *client) sayTo(cmd, target, text string) error {
 		typ = typeNotice
 	}
 	data, _ := jsonMarshal(said{Nick: c.account, Account: c.account, Text: text, Conn: c.id, To: peer})
-	res, err := c.srv.logs.Append(c.ctx, notebook.AppendReq{
+	res, err := c.srv.appendLog(c.ctx, notebook.AppendReq{
 		Ref: cv.ref, Type: typ, Data: data, ObjectKey: objectKey(), TTL: c.srv.cfg.historyTTL,
 	})
 	if err != nil {
@@ -1366,6 +1379,7 @@ func (c *client) bye(why string) {
 // stack's QUIT run, and the send queue flushed before the head closes the
 // socket.
 func (c *client) finish() {
+	c.srv.met.departed(c.endedHow())
 	if c.handed {
 		// Another node carries the session on (resume.go): nobody left,
 		// the stack hears no QUIT, and the socket is not this node's to
@@ -1384,6 +1398,19 @@ func (c *client) finish() {
 	c.doneOnce.Do(func() { close(c.done) })
 	c.wrote.Wait()
 	lingerClose(c.rc.Conn)
+}
+
+// endedHow is how the connection ended, for the metrics.
+func (c *client) endedHow() string {
+	switch {
+	case c.handed:
+		return endHandedOn
+	case c.slow.Load():
+		return endSendQ
+	case c.how != "":
+		return c.how
+	}
+	return endOther
 }
 
 // leaveAll takes the connection out of its channels. If the account is
@@ -1436,30 +1463,38 @@ func (c *client) writer() {
 	defer c.wrote.Done()
 	write := func(b []byte) bool {
 		_ = c.rc.Conn.SetWriteDeadline(time.Now().Add(c.srv.lim.RespTimeout))
-		_, err := c.rc.Conn.Write(b)
-		return err == nil
+		if _, err := c.rc.Conn.Write(b); err != nil {
+			return false
+		}
+		c.srv.met.wrote(len(b))
+		return true
 	}
 	for {
-		select {
-		case b := <-c.out:
-			if !write(b) {
-				c.doneOnce.Do(func() { close(c.done) })
-				_ = c.rc.Conn.Close()
-				return
-			}
-		case <-c.done:
+		if c.closing() {
 			stop := time.Now().Add(time.Second)
 			for time.Now().Before(stop) {
-				select {
-				case b := <-c.out:
-					if !write(b) {
-						return
-					}
-				default:
+				b, ok := c.out.pop()
+				if !ok {
 					c.flushed = true
 					return
 				}
+				if !write(b) {
+					return
+				}
 			}
+			return
+		}
+		b, ok := c.out.pop()
+		if !ok {
+			select {
+			case <-c.out.ready:
+			case <-c.done:
+			}
+			continue
+		}
+		if !write(b) {
+			c.doneOnce.Do(func() { close(c.done) })
+			_ = c.rc.Conn.Close()
 			return
 		}
 	}
@@ -1480,9 +1515,8 @@ func (c *client) enqueue(b []byte) {
 	if c.closing() {
 		return
 	}
-	select {
-	case c.out <- b:
-	default:
+	if !c.out.push(b) {
+		c.slow.Store(true)
 		c.log.Info("irc: send queue full; dropping the connection")
 		c.doneOnce.Do(func() { close(c.done) })
 		_ = c.rc.Conn.Close()
