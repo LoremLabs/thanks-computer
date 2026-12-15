@@ -2950,8 +2950,9 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// (irc) installs itself in the hub. See chassis/server/surface_ops.go.
 	surfaceLim := surface.Limits{
 		Asks: conf.SurfaceAsks, PerAccount: conf.SurfaceWatchConns, DayBytes: int64(conf.SurfaceDayBytes), Rate: conf.SurfaceRate,
-		Input: conf.SurfaceInput,
-		Self:  conf.SurfaceSelf,
+		Input:   conf.SurfaceInput,
+		Self:    conf.SurfaceSelf,
+		DropMax: int64(conf.SurfaceDropMax), DropsDay: conf.SurfaceDropsDay, DropDayBytes: int64(conf.SurfaceDropDayBytes),
 	}
 	if v := strings.TrimSpace(conf.SurfaceMaxAge); v != "" {
 		d, derr := time.ParseDuration(v)
@@ -2962,6 +2963,32 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		surfaceLim.MaxAge = d
 	}
 	pu.Surface = surface.New(kvstore.New(kv, 0, 0), resolveUsageNodeID(conf.Fqdn), surfaceLim, logger)
+	// Files dropped into a shared screen (--surface-drops): kept beside the
+	// share, by URLs the hub gives its publisher. On this node's disk, the
+	// web head takes and serves them; anywhere else, the backend does.
+	var surfaceDisk *surface.DiskDrops
+	switch name := strings.TrimSpace(conf.SurfaceDrops); {
+	case name == "", name == "off":
+	case !conf.SurfaceInput:
+		logger.Warn("surface drops not opened: they need --surface-input", zap.String("drops", name))
+	case name == "disk":
+		d, derr := surface.NewDiskDrops(conf.SurfaceDropsDir, signedURLBase(conf), logger)
+		if derr != nil {
+			cancel()
+			return ctx, nil, fmt.Errorf("surface drops on disk: %w", derr)
+		}
+		surfaceDisk = d
+		pu.Surface.SetDrops(d)
+		logger.Info("surface drops on this node's disk", zap.String("dir", conf.SurfaceDropsDir), zap.String("base", signedURLBase(conf)))
+	default:
+		d, derr := surface.OpenDropStore(name, surface.DropStoreConfig{Logger: logger})
+		if derr != nil {
+			cancel()
+			return ctx, nil, fmt.Errorf("surface drops %q: %w", name, derr)
+		}
+		pu.Surface.SetDrops(d)
+		logger.Info("surface drops enabled", zap.String("drops", name))
+	}
 	// Between nodes (--surface-relay): the directory of shares is in the
 	// shared KV store and the frames ride the named relay backend. As for
 	// --websocket-relay, a node-local store makes the flag a
@@ -3097,6 +3124,11 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// ordinary one the catch-all answers.
 	if driveStore != nil && driveSigner != nil {
 		webCtrl.SetSignedHandler(signedHandler(driveStore, driveSigner, pu.Admission, pu.Logger))
+	}
+	// And of --surface-drops=disk: where a shared screen's drops are put
+	// and fetched.
+	if surfaceDisk != nil {
+		webCtrl.SetDropHandler(surfaceDisk)
 	}
 
 	// The login resolver (chassis/authn) the four credential heads share —

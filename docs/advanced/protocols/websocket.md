@@ -444,6 +444,40 @@ frame type here is refused as unknown, and `watchers` doesn't say
 - Between nodes these are three more kinds of the relay's message, which
   carries any kind. A node that doesn't know them drops them.
 
+**Drops** (`--surface-drops`, off by default; `chassis/surface/drop.go`).
+With typing on, the watcher typing may give the publisher's program a
+file, as one pastes an image or drops a file on a terminal. The bytes go
+beside the share, to a store that keeps them for minutes; the publisher
+asks for a place for them, passes the URL to put them to on to that
+watcher in a `note`, and keeps the URL to fetch them from. The watcher
+seals the bytes with a key that reaches the publisher alone, inside an
+`input`: the hub and the store see only a size.
+
+| Direction | Text frame |
+|---|---|
+| chassis → publisher | `watchers` gains `"drops":<bytes>`: it may ask for places, each of at most that many bytes |
+| publisher → chassis | `{"type":"slot","to":"<id>","size":<n>,"ref":"…"}`: a place for n bytes, for the watcher named by `open` |
+| chassis → publisher | `{"type":"slot","ref":"…","id":"…","put":"<url>","get":"<url>","for":<seconds>}`, or `{"type":"slot","ref":"…","error":"…"}` |
+| publisher → chassis | `{"type":"dropped","id":"…"}`: it has the drop, which is deleted |
+
+- The bytes are PUT to `put`, with their length, which must be the size
+  asked for, and fetched with a GET of `get`. Both last `for` seconds
+  (600). A drop not said to be dropped is deleted when they run out, and
+  when the share ends.
+- `error` is `off` (nobody named by `open`), `not typing` (`to` isn't the
+  one named), `too large`, `too many` (the share has 4 drops not yet
+  dropped), `allowance` (the account's drops or bytes for the day are
+  spent) or `failed` (the store made no place).
+- **Limits:** a drop is at most `--surface-drop-max` bytes (20 MiB); an
+  account may ask for `--surface-drops-day` (100) of them a day and
+  `--surface-drop-day-bytes` (500 MiB) of them, by this node's count.
+  A refused ask isn't counted.
+- `--surface-drops=disk` keeps them on the node's own disk, under
+  `--surface-drops-dir`, and its web head takes and serves them at
+  `/_txc/drop/<token>` on `--signed-url-base`: for a server on its own.
+  Otherwise the flag names a registered `DropStore` backend.
+- Only the publisher asks, so nothing about a drop crosses between nodes.
+
 **Usage.** A bound session writes a billable usage event a minute, and
 one as it ends, with `src = "surface"`, `stack = <app>/surface/<verb>`
 and the bytes it moved, priced per MiB as a TCP stream's are. One that

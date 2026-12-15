@@ -29,6 +29,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/processor"
 	websocketp "github.com/loremlabs/thanks-computer/chassis/server/personality/websocket"
 	"github.com/loremlabs/thanks-computer/chassis/signedurl"
+	"github.com/loremlabs/thanks-computer/chassis/surface"
 	"github.com/loremlabs/thanks-computer/chassis/trace"
 )
 
@@ -75,6 +76,12 @@ type WebController struct {
 	// /_txc/signed/<token>: the by-reference read of one drive document
 	// (txco://drive/sign). Nil ⇒ the path falls through to the catch-all.
 	signedHandler http.HandlerFunc
+
+	// dropHandler, when set (via SetDropHandler), takes PUT and serves
+	// GET/HEAD at /_txc/drop/<token>: files dropped into a shared screen,
+	// kept on this node's disk (chassis/surface DiskDrops). Nil ⇒ the path
+	// falls through to the catch-all.
+	dropHandler http.Handler
 
 	// davMounts, when set (via MountDAV / SetCalendar), serve a DAV
 	// personality — the calendar's CalDAV + ICS feeds, the contacts' CardDAV
@@ -128,6 +135,12 @@ func (web *WebController) SetSandboxGateway(h http.HandlerFunc) { web.sandboxHan
 // the opstack bus like the continuation callback does; the access log
 // redacts the token (redactURI).
 func (web *WebController) SetSignedHandler(h http.HandlerFunc) { web.signedHandler = h }
+
+// SetDropHandler mounts h at /_txc/drop/ (surface.DropPath): the token in
+// the path is the authorization, so like the signed route it bypasses the
+// operator BasicAuth wrapper and the opstack bus, its body is never
+// buffered here, and the access log redacts the token. Call before Start.
+func (web *WebController) SetDropHandler(h http.Handler) { web.dropHandler = h }
 
 // hostMount is one personality's claim on a whole CLASS of hostnames — the
 // inverse of a davMount, which claims a path on every hostname.
@@ -378,6 +391,10 @@ func (web *WebController) Start() {
 			if web.signedHandler != nil {
 				r.PathPrefix(signedurl.PathPrefix).HandlerFunc(web.signedHandler).
 					Methods(http.MethodGet, http.MethodHead)
+			}
+			if web.dropHandler != nil {
+				r.PathPrefix(surface.DropPath).Handler(web.dropHandler).
+					Methods(http.MethodGet, http.MethodHead, http.MethodPut)
 			}
 
 			// DAV personalities (calendar: CalDAV + ICS feeds; contacts:

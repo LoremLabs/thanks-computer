@@ -58,6 +58,10 @@ type share struct {
 	handq     [][]byte  // its words about the handover, which go first
 	notes     allowance // the notes the publisher may send
 
+	// Drops (drop.go).
+	drops   map[string]openDrop // not yet said to be done: by id
+	answers [][]byte            // answers to the publisher's slots, waiting for it
+
 	notify chan struct{} // something for the publisher to read
 	done   chan struct{} // closed when the share ends
 }
@@ -287,8 +291,12 @@ func (s *share) end(reason string) {
 	peers := s.peers
 	s.peers = nil
 	doc := s.doc
+	drops := s.takeDropsLocked(time.Time{})
 	close(s.done)
 	s.mu.Unlock()
+	if len(drops) > 0 {
+		go s.hub.deleteDrops(nil, drops)
+	}
 
 	told := ReasonEnded
 	if s.mirror {
@@ -469,12 +477,17 @@ func (p *Pub) ReadFrame() (bool, []byte, error) {
 				Rate  int      `json:"rate,omitempty"`
 				Burst int      `json:"burst,omitempty"`
 				Input bool     `json:"input,omitempty"`
+				Drops int64    `json:"drops,omitempty"`
 			}{Type: "watchers"}
-			if s.v2 {
+			v2 := s.v2
+			s.mu.Unlock()
+			if v2 {
 				msg.Rate, msg.Burst = s.hub.lim.Rate, s.hub.lim.Burst
 				msg.Input = s.hub.lim.Input // it may hand its keyboard to a watcher (hand.go)
+				if s.hub.dropStore() != nil {
+					msg.Drops = s.hub.lim.DropMax // and its typist may drop files this large (drop.go)
+				}
 			}
-			s.mu.Unlock()
 			sort.Strings(nicks)
 			sortWho(who)
 			for i := range who {
@@ -482,6 +495,10 @@ func (p *Pub) ReadFrame() (bool, []byte, error) {
 			}
 			msg.Nicks, msg.Who = slices.Compact(nicks), who
 			b, _ := json.Marshal(msg)
+			return true, b, nil
+		case len(s.answers) > 0:
+			b := s.nextAnswerLocked()
+			s.mu.Unlock()
 			return true, b, nil
 		case len(s.handq)+len(s.inq) > 0:
 			b := s.nextInputLocked()
@@ -505,8 +522,9 @@ func (p *Pub) ReadFrame() (bool, []byte, error) {
 // frames will be sealed; and a box: the screen's key sealed for one
 // watcher, {"type":"key","to":id,"box":…}, which goes to that watcher
 // and no other, unread. Where typing is on, also whose input it will hear
-// and a note for one watcher (hand.go).
-func (p *Pub) Control(_ context.Context, typ string, data []byte) error {
+// and a note for one watcher (hand.go); and where drops are on, a place
+// for one and that it is done with (drop.go).
+func (p *Pub) Control(ctx context.Context, typ string, data []byte) error {
 	s := p.s
 	switch typ {
 	case "hb":
@@ -543,6 +561,10 @@ func (p *Pub) Control(_ context.Context, typ string, data []byte) error {
 	case "open", "note":
 		if s.hub.lim.Input {
 			return s.handControl(typ, data)
+		}
+	case "slot", "dropped":
+		if store := s.hub.dropStore(); store != nil {
+			return s.dropControl(ctx, store, typ, data)
 		}
 	}
 	return fmt.Errorf("unknown control type %q", typ)

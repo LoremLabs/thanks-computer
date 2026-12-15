@@ -61,6 +61,15 @@ type Limits struct {
 	InputBurst int  // and at once
 	InputQueue int  // inputs that may wait for the publisher
 
+	// Drops (drop.go): files the watcher typing gives the publisher's
+	// program, kept beside the share. Off unless the hub has somewhere
+	// to keep them (SetDrops) and Input is on.
+	DropMax      int64         // bytes in one drop
+	DropsOpen    int           // drops one share may have that it hasn't said are done
+	DropsDay     int           // drops an account may ask for in a day (UTC), over all its shares; -1: any number
+	DropDayBytes int64         // and bytes of them; -1: any number
+	DropFor      time.Duration // how long a drop's URLs last; one not said to be done is deleted then
+
 	// Self says an account may share a screen with itself: with its own
 	// other connections and nobody else. It is whoever grants shares that
 	// acts on it (the IRC personality); the hub carries such a share as it
@@ -123,6 +132,17 @@ func (l Limits) withDefaults() Limits {
 	def(&l.InputRate, 4096)
 	def(&l.InputBurst, 16384)
 	def(&l.InputQueue, 32)
+	if l.DropMax == 0 {
+		l.DropMax = 20 << 20
+	}
+	def(&l.DropsOpen, 4)
+	def(&l.DropsDay, 100)
+	if l.DropDayBytes == 0 {
+		l.DropDayBytes = 500 << 20
+	}
+	if l.DropFor == 0 {
+		l.DropFor = 10 * time.Minute
+	}
 	return l
 }
 
@@ -141,11 +161,13 @@ type Hub struct {
 	mirrors map[string]*share // published on another node and watched here: by tenant and id
 	relay   Relay             // nil: this node's hub is on its own
 	pending map[string]held   // by tenant and session id
+	drops   DropStore         // nil: drops are off (drop.go)
 	closed  bool
 
-	useMu sync.Mutex
-	asks  map[string]*asked // by tenant and account: tickets asked for
-	spent map[string]*spent // by tenant and account: bytes published today
+	useMu    sync.Mutex
+	asks     map[string]*asked   // by tenant and account: tickets asked for
+	spent    map[string]*spent   // by tenant and account: bytes published today
+	dropDays map[string]*dropDay // by tenant and account: drops asked for today
 
 	stop chan struct{}
 	wg   sync.WaitGroup
@@ -470,6 +492,7 @@ func (h *Hub) refresh() {
 		for _, s := range shares {
 			s.renew()
 			s.age()
+			s.expireDrops()
 		}
 		for _, s := range mirrors {
 			s.renewMirror()

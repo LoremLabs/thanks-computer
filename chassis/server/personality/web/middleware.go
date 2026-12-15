@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/loremlabs/thanks-computer/chassis/signedurl"
+	"github.com/loremlabs/thanks-computer/chassis/surface"
 )
 
 type LogEntry struct {
@@ -165,6 +166,9 @@ func (web *WebController) LogFromRequest(crw *contextResponseWriter, r *http.Req
 func redactURI(uri string) string {
 	if strings.HasPrefix(uri, signedurl.PathPrefix) {
 		return signedurl.PathPrefix + "<redacted>"
+	}
+	if strings.HasPrefix(uri, surface.DropPath) {
+		return surface.DropPath + "<redacted>"
 	}
 	return uri
 }
