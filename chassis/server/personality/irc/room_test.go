@@ -31,6 +31,11 @@ func roomRules(facts map[string]any) (map[string]any, error) {
 			}
 			return map[string]any{"action": "deny", "reason": "only its owner can"}, nil
 		}
+	case "LINK": // one's own invitation link
+		if facts["account"] == "nolinks" {
+			return map[string]any{"action": "deny", "reason": "not you"}, nil
+		}
+		return allow, nil
 	case "INVITE", "KICK", "MODE":
 		if facts["owner"] == true {
 			return allow, nil
@@ -627,7 +632,7 @@ func TestLastMemberKickedThenRejoin(t *testing.T) {
 	bob.quiet()
 }
 
-// linkOf has c make an invitation link to room, open for 7 days from
+// linkOf has c make an invitation link to room, open for 30 days from
 // now, and returns its token.
 func (c *testClient) linkOf(room string, now func() time.Time) string {
 	c.t.Helper()
@@ -643,20 +648,41 @@ func (c *testClient) linkOf(room string, now func() time.Time) string {
 	return f[4]
 }
 
-// TestInvitationLinks — a room's owner makes links; each brings one
-// person in, for 7 days, unless revoked, and never a banned one; deleting
-// the room closes them. A token is said once, and is in no run and no
-// log.
+// TestALinkToAFullRoom — a link lets in nobody past the room's people
+// (its failsafe, lowered here to 3: alice, the link, and bob).
+func TestALinkToAFullRoom(t *testing.T) {
+	h := newHarness(t, func(s *settings) { s.limits.people = 3 })
+	h.setRules(roomRules)
+	alice, bob, carol := h.dial("alice"), h.dial("bob"), h.dial("carol")
+	alice.signIn("alice", h.token("a", "chat-app"))
+	bob.signIn("bob", h.token("b", "chat-app"))
+	carol.signIn("carol", h.token("c", "chat-app"))
+	room := alice.makeRoom("#club", "private")
+	token := alice.linkOf(room, h.srv.now)
+	bob.send("ROOM REDEEM " + token)
+	bob.expect("ROOM REDEEMED " + room + " alice private")
+	carol.send("ROOM REDEEM " + token)
+	carol.expect("FAIL ROOM ROOM_FULL REDEEM " + room + " :That room is full")
+	if d := roomOf(h, h.srv, room); d.people() != 3 || d.invited("carol") {
+		t.Fatalf("the room after: %+v", d)
+	}
+}
+
+// TestInvitationLinks — a room's owner makes links; each brings in
+// anyone who has it, for 30 days, unless revoked, and never a banned one;
+// deleting the room closes them. A token is said once, and is in no run
+// and no log.
 func TestInvitationLinks(t *testing.T) {
 	h := newHarness(t, func(s *settings) { s.limits.links = 5 })
 	var skew atomic.Int64
 	h.srv.now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
 	h.setRules(roomRules)
-	alice, bob, carol, dave, oper := h.dial("alice"), h.dial("bob"), h.dial("carol"), h.dial("dave"), h.dial("oper")
+	alice, bob, carol, dave, erin, oper := h.dial("alice"), h.dial("bob"), h.dial("carol"), h.dial("dave"), h.dial("erin"), h.dial("oper")
 	alice.signIn("alice", h.token("a", "chat-app"))
 	bob.signIn("bob", h.token("b", "chat-app"))
 	carol.signIn("carol", h.token("c", "chat-app"))
 	dave.signIn("dave", h.token("d", "chat-app"))
+	erin.signIn("erin", h.token("e", "chat-app"))
 	oper.signIn("oper", h.token("o", "chat-app"))
 	room := alice.makeRoom("#club", "private")
 	alice.join(room)
@@ -678,39 +704,43 @@ func TestInvitationLinks(t *testing.T) {
 		t.Fatalf("the record: %+v", d)
 	}
 
-	// One person comes in by it, whatever case it's typed in; then it's
-	// used up.
+	// Anyone with it comes in by it, whatever case it's typed in, and
+	// it stays open.
 	carol.send("ROOM REDEEM " + strings.ToUpper(token))
 	carol.expect("alice!alice@user/alice INVITE carol " + room)
 	carol.expect("ROOM REDEEMED " + room + " alice private")
 	carol.join(room)
 	alice.expect("carol!carol@user/carol JOIN " + room)
-	for _, l := range []string{token, "nonsense", strings.Repeat("a", 26)} {
+	erin.send("ROOM REDEEM " + token)
+	erin.expect("alice!alice@user/alice INVITE erin " + room)
+	erin.expect("ROOM REDEEMED " + room + " alice private")
+	for _, l := range []string{"nonsense", strings.Repeat("a", 26)} {
 		dave.send("ROOM REDEEM " + l)
-		dave.expect("FAIL ROOM INVALID_LINK REDEEM :That invitation link was used, revoked or has expired")
+		dave.expect("FAIL ROOM INVALID_LINK REDEEM :That invitation link was revoked or has expired")
 	}
-	if d := roomOf(h, h.srv, room); len(d.Links) != 0 || d.people() != 3 {
-		t.Fatalf("used: %+v", d)
+	if d := roomOf(h, h.srv, room); len(d.Links) != 1 || d.people() != 5 {
+		t.Fatalf("taken twice: %+v", d)
 	}
 
 	// Revoked, they let nobody in.
 	l1, l2 := alice.linkOf(room, h.srv.now), alice.linkOf(room, h.srv.now)
 	alice.send("ROOM REVOKE " + room)
-	alice.expect("ROOM REVOKED " + room + " 2")
+	alice.expect("ROOM REVOKED " + room + " 3")
 	alice.send("ROOM REVOKE " + room)
 	alice.expect("ROOM REVOKED " + room + " 0")
-	dave.send("ROOM REDEEM "+l1, "ROOM REDEEM "+l2)
+	dave.send("ROOM REDEEM "+token, "ROOM REDEEM "+l1, "ROOM REDEEM "+l2)
+	dave.expect("FAIL ROOM INVALID_LINK REDEEM")
 	dave.expect("FAIL ROOM INVALID_LINK REDEEM")
 	dave.expect("FAIL ROOM INVALID_LINK REDEEM")
 
-	// Expired, the same. (The clock stays a week on.)
+	// Expired, the same. (The clock stays a month on.)
 	l3 := alice.linkOf(room, h.srv.now)
 	skew.Store(int64(linkTTL + time.Minute))
 	dave.send("ROOM REDEEM " + l3)
 	dave.expect("FAIL ROOM INVALID_LINK REDEEM")
 
-	// Banned, nobody gets in by one, and it stays open; someone in the
-	// room already doesn't use it up.
+	// Banned, nobody gets in by one; someone in the room already is told
+	// so.
 	l4 := alice.linkOf(room, h.srv.now)
 	alice.send("MODE " + room + " +b dave")
 	alice.expect("MODE " + room + " +b dave!*@*")

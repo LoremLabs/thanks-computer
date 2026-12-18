@@ -71,20 +71,6 @@ func (a accounts) lookup(ctx context.Context, tenant, iss, sub string) (string, 
 	return fold(d.Nick), nil
 }
 
-// identOf is the identity account (a folded nick) is bound to, as acctKey
-// names it; "" when the nick is bound to none.
-func (a accounts) identOf(ctx context.Context, tenant, account string) (string, error) {
-	raw, found, err := a.kv.Get(ctx, tenant, nsNick, account)
-	if err != nil || !found {
-		return "", err
-	}
-	var d nickDoc
-	if err := json.Unmarshal(raw, &d); err != nil || d.Iss == "" || d.Sub == "" {
-		return "", fmt.Errorf("irc: nick record is unreadable")
-	}
-	return acctKey(d.Iss, d.Sub), nil
-}
-
 // bind binds nick (folded) to (iss, sub), which lookup found unbound, and
 // returns the nick bound: nick, or another this identity bound meanwhile
 // on another connection. errNickTaken: someone else holds nick. from is

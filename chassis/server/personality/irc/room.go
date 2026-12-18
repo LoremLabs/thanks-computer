@@ -55,10 +55,17 @@ func (c *client) roomCmd(m ircmsg.Message) error {
 	case "LEAVE", "DECLINE", "DELETE":
 		return c.roomChange(verb, param(m, 1))
 	case "LINK":
+		if len(m.Params) < 2 {
+			return c.ownLinkCmd()
+		}
 		return c.roomLink(param(m, 1))
 	case "REDEEM":
 		c.roomRedeem(param(m, 1))
 	case "REVOKE":
+		if len(m.Params) < 2 {
+			c.ownRevoke()
+			return nil
+		}
 		c.roomRevoke(param(m, 1))
 	default:
 		if !roomVerb.MatchString(verb) {
@@ -292,8 +299,8 @@ func (c *client) roomFor(cmd, verb, name string) (roomDoc, bool) {
 }
 
 // roomLink is ROOM LINK <room>: by a member, with the stack's allow, an
-// invitation link that brings one person in, for 7 days. Its token is
-// said once, here.
+// invitation link that brings in anyone who has it, for 30 days. Its
+// token is said once, here.
 func (c *client) roomLink(name string) error {
 	doc, ok := c.roomOf("LINK", name)
 	if !ok {
@@ -349,31 +356,37 @@ func (c *client) roomLink(name string) error {
 func (c *client) roomRedeem(token string) {
 	token = strings.ToLower(token)
 	bad := func() {
-		c.fail("ROOM", "INVALID_LINK", "REDEEM", "That invitation link was used, revoked or has expired")
+		c.fail("ROOM", "INVALID_LINK", "REDEEM", "That invitation link was revoked or has expired")
 	}
 	if !linkToken.MatchString(token) {
 		bad()
 		return
 	}
-	// Whose identity c's account is, for a link a first sign-in of it
-	// holds (holdLink): known from its sign-in, or, carried on from
-	// another node, read.
-	ident := c.ident
-	if ident == "" {
-		var err error
-		if ident, err = c.srv.accts.identOf(c.ctx, c.rc.Tenant, c.account); err != nil {
-			c.log.Warn("irc: reading an account's identity", zap.String("err", err.Error()))
-			c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "REDEEM", "Nothing changed; try again")
-			return
-		}
+	switch by, own, err := c.net.ownLinkOf(c.ctx, token); {
+	case err != nil:
+		c.log.Warn("irc: reading a link", zap.String("err", err.Error()))
+		c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "REDEEM", "Nothing changed; try again")
+		return
+	case own && by == "":
+		bad()
+		return
+	case own:
+		// Someone's own link: nothing to take, but whose it is, for the
+		// client to open their conversation.
+		c.send(nil, c.host, "ROOM", "REDEEMED", "*", by, "link")
+		c.rc.AddFuel(1)
+		return
 	}
-	doc, by, used, err := c.net.redeemLink(c.ctx, token, c.account, ident)
+	doc, by, used, err := c.net.redeemLink(c.ctx, token, c.account)
 	switch {
 	case errors.Is(err, errBadLink):
 		bad()
 		return
 	case errors.Is(err, errBanned):
 		c.fail("ROOM", "BANNED", "REDEEM", doc.Name, "You're banned from that room")
+		return
+	case errors.Is(err, errRoomFull):
+		c.fail("ROOM", "ROOM_FULL", "REDEEM", doc.Name, "That room is full")
 		return
 	case err != nil:
 		c.log.Warn("irc: redeeming a link", zap.String("err", err.Error()))

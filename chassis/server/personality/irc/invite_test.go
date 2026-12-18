@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,9 +12,9 @@ import (
 )
 
 // A first sign-in that brings an invitation link's token as PASS (pause
-// docs/0026): the stack is told it is invited, and by whom; the link is
-// held for the identity, then used; who made it is kept in the account's
-// record.
+// docs/0026): the stack is told it is invited, and by whom; they are
+// invited to the link's room, which stays open for anyone else with it;
+// who made it is kept in the account's record.
 
 // gateRules is roomRules with the gate pause's rules add (docs/0026, M2):
 // a new identity is let in only with an invitation.
@@ -119,9 +120,9 @@ func noTokens(h *harness, tokens ...string) {
 
 // TestFirstSignInWithAnInvitation — a newcomer brings a room's link as
 // PASS: the run is told they are invited, by whom and how; they are let
-// in, invited to the room, and their record says who invited them. The
-// link is used: redeemed again by them it says they are invited, and
-// to anyone else it is used. An account that exists uses none.
+// in, invited to the room, and their record says who invited them.
+// Redeemed again by them, it says they are invited; and it lets in
+// anyone else who has it, the same. An account that exists takes none.
 func TestFirstSignInWithAnInvitation(t *testing.T) {
 	h := newHarness(t, nil)
 	h.setRules(roomRules)
@@ -140,8 +141,8 @@ func TestFirstSignInWithAnInvitation(t *testing.T) {
 	if f := lastLogin(h); f["new"] != false || f["invited"] != false || f["by"] != nil {
 		t.Fatalf("an account's sign-in: %v", f)
 	}
-	if d := roomOf(h, h.srv, room); len(d.Links) != 1 {
-		t.Fatalf("an account's sign-in used the link: %+v", d.Links)
+	if d := roomOf(h, h.srv, room); len(d.Links) != 1 || len(d.Invited) != 0 {
+		t.Fatalf("an account's sign-in took the link: %+v", d)
 	}
 
 	// The newcomer, whatever case the token is in.
@@ -157,7 +158,7 @@ func TestFirstSignInWithAnInvitation(t *testing.T) {
 		t.Fatalf("the newcomer's record: %+v", d)
 	}
 	d := roomOf(h, h.srv, room)
-	if len(d.Links) != 0 || d.Invited["lejamon"].By != "alice" {
+	if len(d.Links) != 1 || d.Invited["lejamon"].By != "alice" {
 		t.Fatalf("the room after: links %+v, invited %+v", d.Links, d.Invited)
 	}
 
@@ -168,30 +169,32 @@ func TestFirstSignInWithAnInvitation(t *testing.T) {
 	lej.join(room)
 	alice.expect("lejamon!lejamon@user/lejamon JOIN " + room)
 
-	// To anyone else it is used: not an invitation at sign-in, and not
-	// a way into the room.
-	mal := h.dial("mallory")
-	if l := mal.authWith(token, "mallory", h.token("m", "chat-app")); !strings.Contains(l, " 900 ") {
-		t.Fatalf("mallory: %q", l) // the gate is off: let in, uninvited
+	// Anyone else who has it, the same.
+	mo := h.dial("mo")
+	if l := mo.authWith(token, "mo", h.token("m", "chat-app")); !strings.Contains(l, " 900 ") {
+		t.Fatalf("mo: %q", l)
 	}
-	mal.registered()
-	if f := lastLogin(h); f["new"] != true || f["invited"] != false || f["by"] != nil {
-		t.Fatalf("mallory's run: %v", f)
+	mo.registered()
+	if f := lastLogin(h); f["new"] != true || f["invited"] != true || f["by"] != "alice" {
+		t.Fatalf("mo's run: %v", f)
 	}
-	if d, _ := acctOf(h, h.srv, "m"); d.By != "" || d.Via != "" {
-		t.Fatalf("mallory's record: %+v", d)
+	if d, _ := acctOf(h, h.srv, "m"); d.By != "alice" || d.Via != "room" {
+		t.Fatalf("mo's record: %+v", d)
 	}
-	mal.send("ROOM REDEEM " + token)
-	mal.expect("FAIL ROOM INVALID_LINK REDEEM")
+	mo.send("ROOM REDEEM " + token)
+	mo.expect("ROOM REDEEMED " + room + " alice private")
+	if d := roomOf(h, h.srv, room); len(d.Links) != 1 || d.Invited["mo"].By != "alice" {
+		t.Fatalf("the room after mo: %+v", d)
+	}
 
 	noTokens(h, token)
 }
 
-// TestAnInvitationHeldAcrossATakenNick — a newcomer whose nick is taken
-// keeps their invitation: the link is held for their identity, so no one
-// else can use it, and their next sign-in, with another nick, is let in
-// by it.
-func TestAnInvitationHeldAcrossATakenNick(t *testing.T) {
+// TestAnInvitationAcrossATakenNick — a newcomer whose nick is taken is
+// bound to nothing, and keeps their invitation: their next sign-in, with
+// another nick, is let in by the same link. Someone else with it,
+// meanwhile, is let in too.
+func TestAnInvitationAcrossATakenNick(t *testing.T) {
 	h := newHarness(t, nil)
 	h.setRules(roomRules) // alice and bob came before the gate
 	alice, bob := h.dial("alice"), h.dial("bob")
@@ -205,25 +208,14 @@ func TestAnInvitationHeldAcrossATakenNick(t *testing.T) {
 	if l := n1.authWith(token, "bob", h.token("n", "chat-app")); !strings.Contains(l, " 902 ") {
 		t.Fatalf("a taken nick: %q", l)
 	}
-	if l, ok := roomOf(h, h.srv, room).Links[linkHash(token)]; !ok || l.For != acctKey(testIssuer, "n") {
-		t.Fatalf("the link isn't held for the newcomer: %+v", l)
-	}
 	if _, ok := acctOf(h, h.srv, "n"); ok {
 		t.Fatal("a refused nick is bound")
 	}
 
-	// Someone else, meanwhile: not invited by it, so not let in.
 	other := h.dial("other")
-	if l := other.authWith(token, "other", h.token("o", "chat-app")); !strings.Contains(l, " 904 ") ||
-		!strings.Contains(l, "pause is by invitation") {
-		t.Fatalf("someone else with the held link: %q", l)
+	if l := other.authWith(token, "other", h.token("o", "chat-app")); !strings.Contains(l, " 900 ") {
+		t.Fatalf("someone else with the link: %q", l)
 	}
-	if f := lastLogin(h); f["invited"] != false {
-		t.Fatalf("someone else's run: %v", f)
-	}
-	// Nor into the room, though it is public.
-	bob.send("ROOM REDEEM " + token)
-	bob.expect("FAIL ROOM INVALID_LINK REDEEM")
 
 	// The newcomer again, as pause does, on a new connection.
 	n2 := h.dial("newt2")
@@ -234,7 +226,7 @@ func TestAnInvitationHeldAcrossATakenNick(t *testing.T) {
 	if d, ok := acctOf(h, h.srv, "n"); !ok || d.Nick != "newt" || d.By != "alice" {
 		t.Fatalf("the newcomer's record: %+v", d)
 	}
-	if d := roomOf(h, h.srv, room); len(d.Links) != 0 || d.Invited["newt"].By != "alice" {
+	if d := roomOf(h, h.srv, room); len(d.Links) != 1 || d.Invited["newt"].By != "alice" || d.Invited["other"].By != "alice" {
 		t.Fatalf("the room after: links %+v, invited %+v", d.Links, d.Invited)
 	}
 	noTokens(h, token)
@@ -289,9 +281,9 @@ func TestTheGate(t *testing.T) {
 	noTokens(h, revoked, expired)
 }
 
-// TestAnInvitationRacedOnTwoNodes — two newcomers bring one link at once,
-// on two nodes: exactly one is let in.
-func TestAnInvitationRacedOnTwoNodes(t *testing.T) {
+// TestOneLinkOnTwoNodes — two newcomers bring one link at once, on two
+// nodes: both are let in, and invited.
+func TestOneLinkOnTwoNodes(t *testing.T) {
 	h, a, b := newClusterHarness(t)
 	h.setRules(roomRules) // alice came before the gate
 	alice := h.dialTo(a, "alice")
@@ -303,24 +295,135 @@ func TestAnInvitationRacedOnTwoNodes(t *testing.T) {
 	x, y := h.dialTo(a, "xavier"), h.dialTo(b, "yolanda")
 	x.sendAuth(token, "xavier", h.token("x", "chat-app"))
 	y.sendAuth(token, "yolanda", h.token("y", "chat-app"))
-	lx, ly := x.authAnswer(), y.authAnswer()
-	in := 0
-	for _, l := range []string{lx, ly} {
-		switch {
-		case strings.Contains(l, " 900 "):
-			in++
-		case strings.Contains(l, "that invitation was just used"), strings.Contains(l, "pause is by invitation"):
-		default:
+	for _, l := range []string{x.authAnswer(), y.authAnswer()} {
+		if !strings.Contains(l, " 900 ") {
 			t.Fatalf("an answer: %q", l)
 		}
 	}
-	if in != 1 {
-		t.Fatalf("%d let in by one link: %q, %q", in, lx, ly)
+	for sub, nick := range map[string]string{"x": "xavier", "y": "yolanda"} {
+		if d, ok := acctOf(h, a, sub); !ok || d.Nick != nick || d.By != "alice" {
+			t.Fatalf("%s's record: %+v", nick, d)
+		}
 	}
-	_, xin := acctOf(h, a, "x")
-	_, yin := acctOf(h, a, "y")
-	if xin == yin {
-		t.Fatalf("records: x %v, y %v", xin, yin)
+	if d := roomOf(h, a, room); len(d.Links) != 1 || d.Invited["xavier"].By != "alice" || d.Invited["yolanda"].By != "alice" {
+		t.Fatalf("the room after: %+v", d)
 	}
 	noTokens(h, token)
+}
+
+// ownLinkOf has c ask for its own invitation link, open for 30 days
+// from when it was made, and returns its token and expiry.
+func (c *testClient) ownLinkOf() (string, int64) {
+	c.t.Helper()
+	c.send("ROOM LINK")
+	f := strings.Fields(c.expect(" ROOM LINK * "))
+	if len(f) != 6 || !linkToken.MatchString(f[4]) {
+		c.t.Fatalf("an own link: %q", f)
+	}
+	exp, err := strconv.ParseInt(f[5], 10, 64)
+	if err != nil {
+		c.t.Fatalf("an own link's expiry: %q", f[5])
+	}
+	return f[4], exp
+}
+
+// TestOwnLinks — anyone makes their own link to the network (pause
+// docs/0026, M1): one, the same until it expires or is revoked, asked of
+// the stack only when made. Everyone new who brings it is let in, told
+// whose it was, and begins a conversation with them, which both see and
+// whose maker is notified of it; ROOM REDEEM says whose it is. Revoked or
+// expired, it is no invitation, and the next is another.
+func TestOwnLinks(t *testing.T) {
+	h := newHarness(t, nil)
+	var skew atomic.Int64
+	h.srv.now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	h.setRules(roomRules) // alice and nolinks came before the gate
+	start := time.Now().Add(-time.Minute)
+	alice, nolinks := h.dial("alice"), h.dial("nolinks")
+	alice.signIn("alice", h.token("a", "chat-app"))
+	nolinks.signIn("nolinks", h.token("z", "chat-app"))
+	h.setRules(gateRules)
+
+	// The stack may say no, and says why.
+	nolinks.send("ROOM LINK")
+	nolinks.expect("FAIL ROOM NOT_ALLOWED LINK * :You can't make an invitation link: not you")
+
+	token, exp := alice.ownLinkOf()
+	if left := time.Unix(exp, 0).Sub(time.Now()); left < linkTTL-time.Minute || left > linkTTL {
+		t.Fatalf("an own link's expiry: %v from now", left)
+	}
+	if again, exp2 := alice.ownLinkOf(); again != token || exp2 != exp {
+		t.Fatal("asked again, an own link is another")
+	}
+	if runs := h.eventsWith("LINK"); len(runs) != 2 || runs[1]["account"] != "alice" { // nolinks', then alice's once
+		t.Fatalf("LINK runs: %v", runs)
+	}
+
+	// A newcomer brings it: let in, told whose it was, and their
+	// conversation with alice begins; alice, on, sees it.
+	lej := h.dial("lejamon")
+	if l := lej.authWith(token, "lejamon", h.token("l", "chat-app")); !strings.Contains(l, " 900 ") {
+		t.Fatalf("the newcomer: %q", l)
+	}
+	lej.registered()
+	if f := lastLogin(h); f["new"] != true || f["invited"] != true || f["by"] != "alice" || f["via"] != "link" {
+		t.Fatalf("the newcomer's run: %v", f)
+	}
+	if d, ok := acctOf(h, h.srv, "l"); !ok || d.Nick != "lejamon" || d.By != "alice" || d.Via != "link" {
+		t.Fatalf("the newcomer's record: %+v", d)
+	}
+	first := "lejamon!lejamon@user/lejamon PRIVMSG alice :\x01ACTION joined with alice's invitation\x01"
+	alice.expect(first)
+	runs := notifies(t, h, 1)
+	if r := runs[0]; r["kind"] != "direct" || r["target"] != "alice" || r["account"] != "lejamon" ||
+		r["action"] != true || r["first"] != true || r["text"] != "joined with alice's invitation" {
+		t.Fatalf("the NOTIFY run: %v", r)
+	}
+
+	// The newcomer, on another device, finds the conversation.
+	caps := []string{"batch", "message-tags", "server-time", "draft/chathistory"}
+	lej2 := h.dial("lejamon2")
+	lej2.signIn("lejamon", h.token("l", "chat-app"), caps...)
+	lej2.send("CHATHISTORY TARGETS " + stamp(start) + " " + stamp(time.Now().Add(time.Minute)) + " 10")
+	lej2.expect("CHATHISTORY TARGETS alice ")
+	lej2.send("CHATHISTORY LATEST alice * 10")
+	lej2.expect(first)
+
+	// pause join's redeem after: whose it is, nothing taken.
+	lej.send("ROOM REDEEM " + token)
+	lej.expect("ROOM REDEEMED * alice link")
+
+	// Anyone else new who brings it, the same.
+	mo := h.dial("mo")
+	if l := mo.authWith(token, "mo", h.token("m", "chat-app")); !strings.Contains(l, " 900 ") {
+		t.Fatalf("mo: %q", l)
+	}
+	alice.expect("mo!mo@user/mo PRIVMSG alice :\x01ACTION joined with alice's invitation\x01")
+
+	// Revoked, it is no invitation, and the next is another.
+	alice.send("ROOM REVOKE")
+	alice.expect("ROOM REVOKED * 1")
+	alice.send("ROOM REVOKE")
+	alice.expect("ROOM REVOKED * 0")
+	late := h.dial("late")
+	if l := late.authWith(token, "late", h.token("late", "chat-app")); !strings.Contains(l, "pause is by invitation") {
+		t.Fatalf("a revoked link: %q", l)
+	}
+	lej.send("ROOM REDEEM " + token)
+	lej.expect("FAIL ROOM INVALID_LINK REDEEM")
+	next, _ := alice.ownLinkOf()
+	if next == token {
+		t.Fatal("a revoked link made again")
+	}
+
+	// Expired, the same.
+	skew.Store(int64(linkTTL + time.Minute))
+	later := h.dial("later")
+	if l := later.authWith(next, "later", h.token("later", "chat-app")); !strings.Contains(l, "pause is by invitation") {
+		t.Fatalf("an expired link: %q", l)
+	}
+	if last, _ := alice.ownLinkOf(); last == next {
+		t.Fatal("an expired link given again")
+	}
+	noTokens(h, token, next)
 }
