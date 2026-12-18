@@ -119,6 +119,13 @@ type client struct {
 	failures    int
 	account     string // set on sign-in, then fixed; read by others
 	registered  bool
+	// invitation is an invitation link's token, given as PASS by someone
+	// without an account yet (pause docs/0026), until they are signed in.
+	// A bearer secret: never logged, never in a fact, never in a reply.
+	invitation string
+	// ident is the identity the account is bound to (acctKey), from its
+	// sign-in; "" on a connection carried on from another node.
+	ident string
 
 	net      *network
 	channels map[string]*channel // by folded name
@@ -305,7 +312,15 @@ func (c *client) handle(m ircmsg.Message) error {
 	case "AUTHENTICATE":
 		return c.authenticate(m)
 	case "PASS":
-		return nil // the password is the SASL one
+		// The password is the SASL one. Before sign-in, a PASS that is an
+		// invitation link's token is kept, for a first sign-in to bring
+		// (login); anything else is ignored, as it always was.
+		if c.account == "" && len(m.Params) == 1 {
+			if t := strings.ToLower(m.Params[0]); linkToken.MatchString(t) {
+				c.invitation = t
+			}
+		}
+		return nil
 	}
 	if !c.registered {
 		c.numeric("451", "You have not registered")
@@ -513,11 +528,30 @@ func (c *client) login(data []byte) error {
 	if nick == "" {
 		nick = asked
 	}
-	// The stack decides, and must say yes: no verdict is no.
-	v, err := c.ask(map[string]any{
+	// A first sign-in may bring an invitation (PASS): the stack is told
+	// whether it does, and by whom, never the token (pause docs/0026).
+	// One with an account already uses none.
+	ident := acctKey(claims.Issuer, claims.Subject)
+	var (
+		n   *network // only with an invitation to look up
+		inv invitation
+	)
+	if bound == "" && c.invitation != "" {
+		n = c.srv.network(tenant)
+		if inv, err = n.invitationFor(c.ctx, c.invitation, ident); err != nil {
+			c.log.Warn("irc: looking up an invitation", zap.String("err", err.Error()))
+			return c.loginFailed("SASL authentication failed: try again", "invitation lookup failed")
+		}
+	}
+	facts := map[string]any{
 		"cmd": "LOGIN", "iss": claims.Issuer, "sub": claims.Subject, "aud": claims.Audience,
-		"nick": nick, "account": nick, "new": bound == "",
-	})
+		"nick": nick, "account": nick, "new": bound == "", "invited": inv.ok(),
+	}
+	if inv.ok() {
+		facts["by"], facts["via"] = inv.by, inv.via
+	}
+	// The stack decides, and must say yes: no verdict is no.
+	v, err := c.ask(facts)
 	if err != nil {
 		if terminal(err) {
 			return err
@@ -528,7 +562,19 @@ func (c *client) login(data []byte) error {
 		return c.loginFailed("SASL authentication failed"+v.reasonSuffix(), "the stack did not allow it")
 	}
 	if bound == "" {
-		bound, err = c.srv.accts.bind(c.ctx, tenant, claims.Issuer, claims.Subject, asked)
+		// The stack was told of the invitation: hold it for this identity
+		// before its nick is bound, or, taken meanwhile, refuse; the next
+		// sign-in is asked about again, without it.
+		if inv.ok() {
+			switch err := n.holdLink(c.ctx, c.invitation, ident); {
+			case errors.Is(err, errBadLink):
+				return c.loginFailed("SASL authentication failed: that invitation was just used", "the invitation was taken meanwhile")
+			case err != nil:
+				c.log.Warn("irc: holding an invitation", zap.String("err", err.Error()))
+				return c.loginFailed("SASL authentication failed: try again", "holding the invitation failed")
+			}
+		}
+		bound, err = c.srv.accts.bind(c.ctx, tenant, claims.Issuer, claims.Subject, asked, origin{By: inv.by, Via: inv.via})
 		if errors.Is(err, errNickTaken) {
 			c.failures++
 			c.numeric("902", asked+" belongs to someone else; sign in with another nick")
@@ -538,7 +584,17 @@ func (c *client) login(data []byte) error {
 			c.log.Warn("irc: binding a nick", zap.String("err", err.Error()))
 			return c.loginFailed("SASL authentication failed: try again", "binding failed")
 		}
+		// Bound, use it: the account is invited to the link's room. A
+		// failure here leaves the link held for this identity, which its
+		// ROOM REDEEM can still use.
+		if inv.ok() {
+			if _, _, _, err := n.redeemLink(c.ctx, c.invitation, bound, ident); err != nil {
+				c.log.Warn("irc: using a first sign-in's invitation", zap.String("err", err.Error()))
+			}
+		}
 	}
+	c.invitation = ""
+	c.ident = ident
 	c.account = bound
 	c.log.Info("irc: signed in", zap.String("account", bound), zap.String("issuer", claims.Issuer))
 	c.numeric("900", c.mask(), bound, "You are now logged in as "+bound)

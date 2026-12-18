@@ -355,7 +355,19 @@ func (c *client) roomRedeem(token string) {
 		bad()
 		return
 	}
-	doc, by, used, err := c.net.redeemLink(c.ctx, token, c.account)
+	// Whose identity c's account is, for a link a first sign-in of it
+	// holds (holdLink): known from its sign-in, or, carried on from
+	// another node, read.
+	ident := c.ident
+	if ident == "" {
+		var err error
+		if ident, err = c.srv.accts.identOf(c.ctx, c.rc.Tenant, c.account); err != nil {
+			c.log.Warn("irc: reading an account's identity", zap.String("err", err.Error()))
+			c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "REDEEM", "Nothing changed; try again")
+			return
+		}
+	}
+	doc, by, used, err := c.net.redeemLink(c.ctx, token, c.account, ident)
 	switch {
 	case errors.Is(err, errBadLink):
 		bad()

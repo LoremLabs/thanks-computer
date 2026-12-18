@@ -56,8 +56,15 @@ import (
 // (ROOM REDEEM), it is used up, and they are invited as if by whoever
 // made it. A link is open for 7 days, and counts among the room's people
 // until it is used, revoked or expired. The record keeps each open link
-// by its token's hash, and link.<hash> finds the room from a token; the
-// record is the truth.
+// by its token's hash, and link.<hash> finds the room from a token, for
+// the 7 days, used or not; the record is the truth.
+//
+// A link also lets someone without an account sign in for the first time
+// (pause docs/0026): their client sends its token as PASS, the sign-in's
+// LOGIN run is told they are invited, and by whom, and the link is held
+// for their identity (roomLink.For) while their nick is bound, then used
+// as a ROOM REDEEM would. Whoever made it is kept in their account's
+// record (acctDoc.By).
 //
 // The stack decides policy: who may make a room, invite, remove or ban
 // people, make links, set a topic, switch a room's mode or delete it, and
@@ -123,7 +130,14 @@ type roomLink struct {
 	By      string    `json:"by"`
 	At      time.Time `json:"at"`
 	Expires time.Time `json:"expires"`
+	// For is the identity (acctKey) a first sign-in holds the link for,
+	// while it binds a nick (holdLink): to anyone else it is used. "" for
+	// none.
+	For string `json:"for,omitempty"`
 }
+
+// heldFor reports whether l is held for an identity other than ident.
+func (l roomLink) heldFor(ident string) bool { return l.For != "" && l.For != ident }
 
 // linkDoc is link.<hash>: the room an invitation link is to.
 type linkDoc struct {
@@ -935,13 +949,86 @@ func (n *network) makeLink(ctx context.Context, folded, by string, gen int64) (s
 	return token, expires, nil
 }
 
-// redeemLink takes an invitation link's token for account, and returns
-// its room and who invited them. An open link is used up, and account
-// invited, as if by whoever made the link (used is true). Already in the
-// room or invited, the link stays open. A link used, revoked, expired, or
-// to a room since deleted is errBadLink; one account banned there,
-// errBanned.
-func (n *network) redeemLink(ctx context.Context, token, account string) (doc roomDoc, by string, used bool, err error) {
+// invitation is what an invitation link a first sign-in brings is: who
+// made it, and how it invites (via; "room": to a room). The zero one is
+// none.
+type invitation struct{ by, via string }
+
+func (i invitation) ok() bool { return i.by != "" }
+
+// invitationFor looks up, without changing anything, the invitation an
+// identity signing in for the first time brings as a link's token: one
+// open, unexpired, and held for no one else. None, if the token is no
+// such link.
+func (n *network) invitationFor(ctx context.Context, token, ident string) (invitation, error) {
+	hash := linkHash(token)
+	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, linkKey(hash))
+	if err != nil {
+		return invitation{}, err
+	}
+	var ld linkDoc
+	if !found || json.Unmarshal(raw, &ld) != nil {
+		return invitation{}, nil
+	}
+	doc, found, err := n.room(ctx, ld.Room)
+	if err != nil {
+		return invitation{}, err
+	}
+	l, open := doc.Links[hash]
+	if !found || !doc.live() || doc.Gen != ld.Gen || !open || !n.srv.now().Before(l.Expires) || l.heldFor(ident) {
+		return invitation{}, nil
+	}
+	return invitation{by: l.By, via: "room"}, nil
+}
+
+// holdLink holds an open invitation link for an identity whose first
+// sign-in brings it, before its nick is bound: to anyone else it is then
+// used, and to that identity, a sign-in after a refused nick finds it
+// still its own. Used, revoked, expired, held for someone else, or to a
+// room since deleted, it is errBadLink.
+func (n *network) holdLink(ctx context.Context, token, ident string) error {
+	hash := linkHash(token)
+	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, linkKey(hash))
+	if err != nil {
+		return err
+	}
+	var ld linkDoc
+	if !found || json.Unmarshal(raw, &ld) != nil {
+		return errBadLink
+	}
+	_, err = n.editRoom(ctx, ld.Room, ld.Gen, 0, func(d *roomDoc) error {
+		l, open := d.Links[hash] // an expired one is gone already
+		switch {
+		case !open || l.heldFor(ident):
+			return errBadLink
+		case l.For == ident:
+			return errUnchanged
+		}
+		l.For = ident
+		d.Links[hash] = l
+		return nil
+	})
+	switch {
+	case errors.Is(err, errRoomGone):
+		return errBadLink
+	case errors.Is(err, errUnchanged):
+		return nil
+	}
+	return err
+}
+
+// redeemLink takes an invitation link's token for account, whose identity
+// is ident, and returns its room and who invited them. An open link is
+// used up, and account invited, as if by whoever made the link (used is
+// true). Already in the room or invited, the link stays open. A link
+// used, revoked, expired, held for another identity, or to a room since
+// deleted is errBadLink; one account banned there, errBanned.
+//
+// link.<hash> is kept until the link would have expired, so that the
+// account it invited, redeeming it again, is told it is invited: a first
+// sign-in uses its link (pause docs/0026), and `pause join` redeems it
+// after.
+func (n *network) redeemLink(ctx context.Context, token, account, ident string) (doc roomDoc, by string, used bool, err error) {
 	hash := linkHash(token)
 	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, linkKey(hash))
 	if err != nil {
@@ -963,7 +1050,7 @@ func (n *network) redeemLink(ctx context.Context, token, account string) (doc ro
 		return doc, doc.Owner, false, nil
 	case doc.invited(account):
 		return doc, doc.Invited[account].By, false, nil
-	case !open || !n.srv.now().Before(l.Expires):
+	case !open || !n.srv.now().Before(l.Expires) || l.heldFor(ident):
 		return roomDoc{}, "", false, errBadLink
 	case doc.banned(account):
 		return doc, "", false, errBanned
@@ -981,7 +1068,7 @@ func (n *network) redeemLink(ctx context.Context, token, account string) (doc ro
 		case d.invited(account):
 			by = d.Invited[account].By
 			return errUnchanged
-		case !open:
+		case !open || l.heldFor(ident):
 			return errBadLink
 		case d.banned(account):
 			return errBanned
@@ -997,11 +1084,6 @@ func (n *network) redeemLink(ctx context.Context, token, account string) (doc ro
 	}
 	if err != nil {
 		return roomDoc{}, "", false, err
-	}
-	if used {
-		if err := n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(hash)); err != nil {
-			n.srv.log.Warn("irc: deleting a used link", zap.String("err", err.Error()))
-		}
 	}
 	return doc, by, used, nil
 }

@@ -76,6 +76,21 @@ told so (`904`) and disconnected. In order:
 
 Three failed sign-ins on one connection close it.
 
+**An invitation can come with a first sign-in.** A client may send `PASS` with
+a [room's invitation link](#rooms)'s token before signing in (as a server
+password: IRC clients send it first). The chassis reads it only when the
+identity has no nick yet, and an account that exists uses none. If the token
+is a link that is open, the `LOGIN` run is told `invited = true`, who made the
+link (`by`) and how it invites (`via = "room"`); a stack can require that of
+every new identity. On the stack's allow, the link is held for the identity
+before its nick is bound, so that nobody else can use it, and a sign-in
+retried after a `902` still finds it; if somebody's sign-in held or used it
+meanwhile, the sign-in is refused (`904`, "that invitation was just used").
+Once the nick is bound, the link is used as `ROOM REDEEM` uses it, and who made
+it is kept, for good, in the account's record (`irc.acct`, as `by` and `via`),
+where the tenant's rules can read it. Like the id_token, the token is never a
+fact, a log line or a reply.
+
 **The token stays in the handler.** It is not a fact, a body, a log line, an
 error message or part of a trace, whatever the trace settings.
 
@@ -92,7 +107,7 @@ under `@irc.res.*`.
 
 | `@irc.cmd` | Facts | Verdict | Without a verdict |
 |---|---|---|---|
-| `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in) | `action = "allow"`; `reason` is shown on a refusal | refused |
+| `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in), `invited` (true when a first sign-in brings an open invitation link as `PASS`), and with it `by` (who made the link) and `via` (`room`); never the token | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `JOIN` | `channel`, `room` (whether a [room](#rooms) has the name), `account`, `nick`; of a room, also `private`, `member`, `invited`, `owner` (each true or false), `members` (its members, invitations and open links), and for someone not yet a member `rooms` (how many rooms they own or are in) | `action = "allow"`; `reason` is shown on a refusal (`474`) | refused (`474`) |
 | `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `room`, `private` (true in a private room), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404`; `action = "shadow"` → [echoed to its sender only](#shadowing-a-message) | sent |
 | `PRIVMSG`, `NOTICE` to a nick (a [direct message](#direct-messages)) | `target` (the recipient's account), `direct` (true), `first` (true on the pair's first message), `text`, `action`, `account`, `nick` | `action = "allow"`; `action = "deny"`, `reason` → `FAIL PRIVMSG MESSAGE_REFUSED`; `action = "shadow"` → [echoed to its sender only](#shadowing-a-message) | refused: `401 … :Direct messages are off` |
@@ -374,7 +389,11 @@ that each need `allow` (see [Events](#events)).
   link that was used, revoked or has expired, or whose room was deleted, is
   `FAIL ROOM INVALID_LINK`, the same for each. A banned account gets `FAIL
   ROOM BANNED`, and the link stays open, as it does for someone already in
-  the room or invited. It is not a run.
+  the room or invited, who is told `ROOM REDEEMED` without using it. So is
+  the account a link invited, redeeming it again, for as long as the link
+  would have been open (a first sign-in that brought the link used it
+  already). A link held for another identity's first sign-in is used, to
+  anyone else. It is not a run.
 - **`ROOM REVOKE <room>`** closes the open links the account made, or, for
   the room's owner, all of them: `ROOM REVOKED <room> <how many>`. It is
   not a run. Deleting a room closes its links.

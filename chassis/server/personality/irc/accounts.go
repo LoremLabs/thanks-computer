@@ -40,7 +40,16 @@ type acctDoc struct {
 	Sub  string    `json:"sub"`
 	Nick string    `json:"nick"`
 	At   time.Time `json:"at"`
+	// By and Via: who invited the identity, and how ("room": by a link to
+	// a room), when its first sign-in brought an invitation; written once,
+	// with the nick. Empty for one that came in without.
+	By  string `json:"by,omitempty"`
+	Via string `json:"via,omitempty"`
 }
+
+// origin is who invited an identity being bound, and how: acctDoc's By
+// and Via. The zero origin is none.
+type origin struct{ By, Via string }
 
 // acctKey is a KV key for an identity: an issuer is a URL, and a key
 // can't hold '/'.
@@ -62,10 +71,26 @@ func (a accounts) lookup(ctx context.Context, tenant, iss, sub string) (string, 
 	return fold(d.Nick), nil
 }
 
+// identOf is the identity account (a folded nick) is bound to, as acctKey
+// names it; "" when the nick is bound to none.
+func (a accounts) identOf(ctx context.Context, tenant, account string) (string, error) {
+	raw, found, err := a.kv.Get(ctx, tenant, nsNick, account)
+	if err != nil || !found {
+		return "", err
+	}
+	var d nickDoc
+	if err := json.Unmarshal(raw, &d); err != nil || d.Iss == "" || d.Sub == "" {
+		return "", fmt.Errorf("irc: nick record is unreadable")
+	}
+	return acctKey(d.Iss, d.Sub), nil
+}
+
 // bind binds nick (folded) to (iss, sub), which lookup found unbound, and
 // returns the nick bound: nick, or another this identity bound meanwhile
-// on another connection. errNickTaken: someone else holds nick.
-func (a accounts) bind(ctx context.Context, tenant, iss, sub, nick string) (string, error) {
+// on another connection. errNickTaken: someone else holds nick. from is
+// who invited it, kept in its record; nothing, if another connection's
+// bind won.
+func (a accounts) bind(ctx context.Context, tenant, iss, sub, nick string, from origin) (string, error) {
 	now := a.now().UTC().Truncate(time.Second)
 	claim, _ := json.Marshal(nickDoc{Iss: iss, Sub: sub, At: now})
 	swapped, cur, err := a.kv.CAS(ctx, tenant, nsNick, nick, true, nil, claim, 0)
@@ -80,7 +105,7 @@ func (a accounts) bind(ctx context.Context, tenant, iss, sub, nick string) (stri
 		// Ours already: an earlier bind wrote the nick and not the
 		// account. Finish it.
 	}
-	acct, _ := json.Marshal(acctDoc{Iss: iss, Sub: sub, Nick: nick, At: now})
+	acct, _ := json.Marshal(acctDoc{Iss: iss, Sub: sub, Nick: nick, At: now, By: from.By, Via: from.Via})
 	swapped, cur, err = a.kv.CAS(ctx, tenant, nsAcct, acctKey(iss, sub), true, nil, acct, 0)
 	if err != nil {
 		return "", err
