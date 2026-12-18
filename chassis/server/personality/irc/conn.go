@@ -555,6 +555,16 @@ func (c *client) login(data []byte) error {
 		return c.loginFailed("SASL authentication failed: sign-in is unavailable just now", "login run: "+err.Error())
 	}
 	if v.action != "allow" {
+		if bound == "" && v.need == "invitation" {
+			// The stack would let this identity in with an invitation
+			// link: said, so that a client can ask the person for one, and
+			// sign in again bringing it (PASS).
+			why := strings.TrimPrefix(v.reasonSuffix(), ": ")
+			if why == "" {
+				why = "An invitation link is needed"
+			}
+			c.fail("AUTHENTICATE", "INVITATION_NEEDED", why)
+		}
 		return c.loginFailed("SASL authentication failed"+v.reasonSuffix(), "the stack did not allow it")
 	}
 	if bound == "" {
@@ -1365,7 +1375,10 @@ func (c *client) targetsCmd(m ircmsg.Message) {
 // ---- policy
 
 // verdict is a run's answer, under @irc.res.
-type verdict struct{ action, reason string }
+// verdict is what the stack said of a run: its action, and why, shown on
+// a refusal. need, on a refused first sign-in, is what would let the
+// identity in: "invitation", an invitation link (pause docs/0026).
+type verdict struct{ action, reason, need string }
 
 // reasonSuffix is the stack's reason as the end of a reply: ": reason".
 func (v verdict) reasonSuffix() string {
@@ -1393,6 +1406,7 @@ func (c *client) ask(facts map[string]any) (verdict, error) {
 	return verdict{
 		action: gjson.Get(res.Payload.Raw, "_txc.irc.res.action").String(),
 		reason: gjson.Get(res.Payload.Raw, "_txc.irc.res.reason").String(),
+		need:   gjson.Get(res.Payload.Raw, "_txc.irc.res.need").String(),
 	}, nil
 }
 

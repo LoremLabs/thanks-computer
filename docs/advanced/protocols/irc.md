@@ -92,6 +92,12 @@ the link is kept, for good, in the account's record (`irc.acct`, as `by` and
 where the tenant's rules can read it. Like the id_token, the token is never a
 fact, a log line or a reply.
 
+A stack that refuses someone new for want of an invitation can say so
+(`need = "invitation"`): the chassis then sends `FAIL AUTHENTICATE
+INVITATION_NEEDED :<reason>` before the `904`, so that a client can ask the
+person for a link, after they have signed in to the issuer, and sign in again
+bringing it.
+
 **The token stays in the handler.** It is not a fact, a body, a log line, an
 error message or part of a trace, whatever the trace settings.
 
@@ -108,7 +114,7 @@ under `@irc.res.*`.
 
 | `@irc.cmd` | Facts | Verdict | Without a verdict |
 |---|---|---|---|
-| `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in), `invited` (true when a first sign-in brings an open invitation link as `PASS`), and with it `by` (who made the link) and `via` (`room`, a room's link; `link`, an account's own); never the token | `action = "allow"`; `reason` is shown on a refusal | refused |
+| `LOGIN` | `iss`, `sub`, `aud` (the audience it was accepted for), `nick`, `account`, `new` (true on the identity's first sign-in), `invited` (true when a first sign-in brings an open invitation link as `PASS`), and with it `by` (who made the link) and `via` (`room`, a room's link; `link`, an account's own); never the token | `action = "allow"`; `reason` is shown on a refusal; on refusing someone new, `need = "invitation"` says an invitation link would let them in (`FAIL AUTHENTICATE INVITATION_NEEDED :<reason>` before the `904`) | refused |
 | `JOIN` | `channel`, `room` (whether a [room](#rooms) has the name), `account`, `nick`; of a room, also `private`, `member`, `invited`, `owner` (each true or false), `members` (its members, invitations and open links), and for someone not yet a member `rooms` (how many rooms they own or are in) | `action = "allow"`; `reason` is shown on a refusal (`474`) | refused (`474`) |
 | `PRIVMSG`, `NOTICE` to a channel | `target` (the channel), `room`, `private` (true in a private room), `text`, `action` (true for `/me`), `account`, `nick` | `action = "deny"`, `reason` → `404`; `action = "shadow"` → [echoed to its sender only](#shadowing-a-message) | sent |
 | `PRIVMSG`, `NOTICE` to a nick (a [direct message](#direct-messages)) | `target` (the recipient's account), `direct` (true), `first` (true on the pair's first message), `text`, `action`, `account`, `nick` | `action = "allow"`; `action = "deny"`, `reason` → `FAIL PRIVMSG MESSAGE_REFUSED`; `action = "shadow"` → [echoed to its sender only](#shadowing-a-message) | refused: `401 … :Direct messages are off` |

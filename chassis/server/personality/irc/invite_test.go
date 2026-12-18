@@ -20,7 +20,7 @@ import (
 // a new identity is let in only with an invitation.
 func gateRules(facts map[string]any) (map[string]any, error) {
 	if facts["cmd"] == "LOGIN" && facts["new"] == true && facts["invited"] != true {
-		return map[string]any{"action": "deny", "reason": "pause is by invitation: ask someone on pause for an invitation link"}, nil
+		return map[string]any{"action": "deny", "need": "invitation", "reason": "pause is by invitation: ask someone on pause for an invitation link"}, nil
 	}
 	return roomRules(facts)
 }
@@ -253,7 +253,9 @@ func TestTheGate(t *testing.T) {
 	refused := func(name, pass string) {
 		t.Helper()
 		c := h.dial(name)
-		l := c.authWith(pass, name, h.token(name, "chat-app"))
+		c.sendAuth(pass, name, h.token(name, "chat-app"))
+		c.expect("FAIL AUTHENTICATE INVITATION_NEEDED :pause is by invitation: ask someone on pause for an invitation link")
+		l := c.authAnswer()
 		if !strings.HasSuffix(l, ":SASL authentication failed: pause is by invitation: ask someone on pause for an invitation link") {
 			t.Fatalf("%s: %q", name, l)
 		}
