@@ -130,7 +130,7 @@ under `@irc.res.*`.
 | `REDACT` ([deleting a message](#deleting-a-message)) | `channel`, `room`, `private`, `owner` (whether the account owns the room); or, of a direct message, `target` (the other account) and `direct` (true); and `author` (who wrote the message), `own` (whether that is the account asking), `age` (seconds since it was said), `account`, `nick`. Never the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL REDACT REDACT_FORBIDDEN`) | refused |
 | `SURFACE` ([sharing a screen](#sharing-a-screen), by a member of a room) | `verb` (`share` or `watch`), `channel`, `room` (true), `private`, `owner`, `target` (whose screen: the account itself to share), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
-| `NOTIFY` (see "Telling people", below) | `kind` (`direct` or `mention`), `target` (whom it's for), `on` (whether `target` has a connection anywhere on the network), `account` and `nick` (who wrote), `text` (as a person reads it: no formatting codes, a `/me` unwrapped), `action`, `msgid`, `at_ms` (when it was stored, Unix ms), `conv` (the conversation or channel's id), `read_key` (`target`'s read marker, in `irc.read`); for a direct message `first`, for a mention `channel`, `room` and `private` | none: it runs after the fact | — |
+| `NOTIFY` (see "Telling people", below) | `kind` (`direct`, `mention` or `group`), `target` (whom it's for), `on` (whether `target` has a connection anywhere on the network), `account` and `nick` (who wrote), `text` (as a person reads it: no formatting codes, a `/me` unwrapped), `action`, `msgid`, `at_ms` (when it was stored, Unix ms), `conv` (the conversation or channel's id), `read_key` (`target`'s read marker, in `irc.read`); for a direct message `first`, for a mention `channel`, `room` and `private`, for a group's line `channel`, `room`, `private` and `title` (what the group is called for `target`: its name, or the others in it) | none: it runs after the fact | — |
 
 A JOIN of several channels is one run per channel. **A JOIN fails closed**,
 like a sign-in: without `allow` it is refused, so a network has exactly the
@@ -234,7 +234,9 @@ A direct message is for its recipient. A channel line (a `PRIVMSG`, never a
 `NOTICE`) is for each account it names the way a client marks a mention (the
 nick as a whole word, in any case) that may read the channel: a room's
 members, or, in one of the network's own channels, any account with a nick.
-So nobody outside a private room learns of it. A line starts at most 5 runs,
+So nobody outside a private room learns of it. A line in a group of at most
+10 people is for everyone else in it, as a direct message is (`kind` =
+`group`); a bigger group's lines are a room's. A channel line starts at most 5 runs,
 for those who aren't on first, then those who are, and a speaker naming
 themselves none. Nothing waits for a
 `NOTIFY` run, and what it says changes nothing.
@@ -527,6 +529,7 @@ A **group** is a private room with no name of its own and no owner. Everyone in 
   - Everyone in the group hears it as `INVITE <nick> <group>` from whoever added them, as IRCv3's `invite-notify` has it.
   - By someone the nick has muted, it's only an invitation, which they never see.
 - **`TOPIC <group>`** is its name. It's a run with `group` = true.
+- **Every line** in a group of at most 10 people is a `NOTIFY` run for each of the others in it, with `kind` = `group` and `title`, what the group is called for them (see "Telling people" under [History](#history)). A bigger group's lines tell only those they name, as a room's do.
 - **`ROOM LEAVE <group>`** is open to anyone in it. Everyone in it hears the `PART`, online or not, and the last one out deletes it.
 - **No modes:** `MODE` changes are refused (`482`). Nobody can be removed but by themselves, since `KICK` needs an owner.
 - **`ROOM LIST`** says `group` where it says a room's mode, and who added the account where it says the owner.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,10 +27,15 @@ import (
 //     read the channel: a room's members, or anyone with a nick, for a
 //     channel of the network's own, such as #lobby. Nobody outside a
 //     private room learns of it.
+//   - a PRIVMSG to a group (rooms.go) of at most maxGroupNotify people:
+//     everyone else in it, as a direct message is its recipient's (kind
+//     "group"), with what the group is called for them (title). A bigger
+//     group is a room's: its mentions.
 //
 // A NOTICE is never one. What a run says changes nothing here, and nothing
 // waits for it: it runs on its own goroutine, after the fact.
 const (
+	maxGroupNotify  = 10               // people a group may have for every line to be a run for each
 	maxMentionWords = 20               // distinct nick-shaped words of a line looked up
 	maxNotifies     = 5                // NOTIFY runs one line can start
 	notifyTimeout   = 30 * time.Second // to work out who, and run them
@@ -86,12 +92,64 @@ func (c *client) notifyLine(ch *channel, gen int64, private bool, msgID string, 
 	}()
 }
 
+// notifyGroup is the NOTIFY runs for a line in a group: one for each of
+// the others in it, while it has at most maxGroupNotify people; past
+// that, its mentions', as a room's (notifyLine).
+func (c *client) notifyGroup(ch *channel, gen int64, msgID string, at time.Time, text string, action bool) {
+	facts := c.notifyFacts("group", ch.chanID, msgID, at, text, action)
+	facts["channel"], facts["room"], facts["private"] = ch.name, true, true
+	ctx := context.WithoutCancel(c.ctx)
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
+		defer cancel()
+		doc, found, err := c.net.room(ctx, ch.folded)
+		if err != nil {
+			c.log.Warn("irc: reading a group", zap.String("err", err.Error()))
+			return
+		}
+		if !found || !doc.live() || doc.Gen != gen || !doc.group() {
+			return
+		}
+		if len(doc.Members) > maxGroupNotify {
+			c.notifyLine(ch, gen, true, msgID, at, text, action)
+			return
+		}
+		for _, a := range doc.memberNames() {
+			if a == c.account {
+				continue
+			}
+			f := maps.Clone(facts)
+			f["title"] = groupTitle(doc, a)
+			c.runNotify(ctx, a, f, c.net.stillOn(a))
+		}
+	}()
+}
+
+// groupTitle is what group doc is called for account: its name (its
+// topic), or the others in it, as a client calls it: "emma, luc", then
+// "+3" past three.
+func groupTitle(doc roomDoc, account string) string {
+	if t := doc.topic().Text; t != "" {
+		return t
+	}
+	var others []string
+	for _, a := range doc.memberNames() {
+		if a != account {
+			others = append(others, a)
+		}
+	}
+	if len(others) > 3 {
+		return strings.Join(others[:3], ", ") + " +" + strconv.Itoa(len(others)-3)
+	}
+	return strings.Join(others, ", ")
+}
+
 // notifyFacts are what every NOTIFY run says, but whom it is for.
 func (c *client) notifyFacts(kind, convID, msgID string, at time.Time, text string, action bool) map[string]any {
 	return map[string]any{
 		"cmd": "NOTIFY", "kind": kind, "account": c.account, "nick": c.account,
 		"text": plainText(text), "action": action, "msgid": msgID, "at_ms": at.UnixMilli(),
-		"conv": convID,
+		"conv": convID, "title": "",
 	}
 }
 

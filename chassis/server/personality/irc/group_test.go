@@ -171,3 +171,38 @@ func TestTwoNodesGroup(t *testing.T) {
 	luc.expect(":emma!emma@user/emma PART " + g)
 	matt.expect(":emma!emma@user/emma PART " + g)
 }
+
+// TestGroupNotify — every line in a group is a NOTIFY run for each of the
+// others in it, as a direct message is (kind "group"), with what the group
+// is called for them; its name, once it has one.
+func TestGroupNotify(t *testing.T) {
+	h := newHarness(t, nil)
+	h.setRules(roomRules)
+	matt, luc, emma := h.dial("matt"), h.dial("luc"), h.dial("emma")
+	matt.signIn("matt", h.token("m", "chat-app"))
+	luc.signIn("luc", h.token("l", "chat-app"))
+	emma.signIn("emma", h.token("e", "chat-app"))
+	g := matt.startGroup("luc emma")
+	matt.join(g)
+
+	matt.send("PRIVMSG " + g + " :anyone around?")
+	runs := notifies(t, h, 2)
+	titles := map[string]string{}
+	for _, r := range runs {
+		if r["kind"] != "group" || r["channel"] != g || r["account"] != "matt" || r["text"] != "anyone around?" {
+			t.Fatalf("a run: %v", r)
+		}
+		titles[r["target"].(string)] = r["title"].(string)
+	}
+	if titles["luc"] != "emma, matt" || titles["emma"] != "luc, matt" || len(titles) != 2 {
+		t.Fatalf("the titles: %v", titles)
+	}
+
+	matt.send("TOPIC " + g + " :Trip plans")
+	matt.expect("TOPIC " + g)
+	matt.send("PRIVMSG " + g + " :named now")
+	runs = notifies(t, h, 4)
+	if r := runs[len(runs)-1]; r["title"] != "Trip plans" {
+		t.Fatalf("named: %v", r)
+	}
+}

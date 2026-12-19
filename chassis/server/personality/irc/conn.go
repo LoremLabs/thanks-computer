@@ -1021,7 +1021,11 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 	}
 	ch.offer(res.Generation, notebook.Entry{Seq: res.Seq, At: res.At, Type: typ, Data: data})
 	c.net.publishSaid(ch.folded, res, typ, data)
-	if !notice {
+	switch {
+	case notice:
+	case ch.isGroup():
+		c.notifyGroup(ch, res.Generation, msgid(ch.chanID, res.Generation, res.Seq), res.At, text, action)
+	default:
 		c.notifyLine(ch, res.Generation, private, msgid(ch.chanID, res.Generation, res.Seq), res.At, text, action)
 	}
 	// Fan-out is work outside the run: about a fuel per 20 deliveries.
