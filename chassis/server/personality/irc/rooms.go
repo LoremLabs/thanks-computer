@@ -65,6 +65,13 @@ import (
 // bound they are invited to the room as a ROOM REDEEM would. Whoever made
 // it is kept in their account's record (acctDoc.By).
 //
+// A group (pause docs/0031) is a private room with no name of its own and
+// no owner: core names it (#_ and 16 base32 characters, which no room's
+// name can be), and everyone in it is equal. Anyone in it adds people,
+// who are members at once, not invited; anyone may leave, and the last
+// to leave deletes it. It has no modes. Someone who has muted the one
+// adding them is only invited, which they never see (people.go).
+//
 // The stack decides policy: who may make a room, invite, remove or ban
 // people, make links, set a topic, switch a room's mode or delete it, and
 // how many rooms, people and links there may be: the runs' facts say how
@@ -75,6 +82,7 @@ import (
 const (
 	modePublic  = "public"
 	modePrivate = "private"
+	kindGroup   = "group" // a roomDoc's Kind, and what ROOM LIST says of it
 
 	linkTTL = 30 * 24 * time.Hour // how long a link stays open
 	kickLen = 255                 // KICKLEN
@@ -99,6 +107,7 @@ var (
 	errBadLink    = errors.New("irc: the link was revoked or has expired")
 	errManyLinks  = errors.New("irc: the room has as many open links as it can")
 	errManyBans   = errors.New("irc: the room has as many bans as it can")
+	errGroupMode  = errors.New("irc: a group has no modes")
 )
 
 // Room roles, as an index and ROOM LIST name them.
@@ -144,8 +153,9 @@ type roomDoc struct {
 	Name    string                `json:"name"` // folded, as claimed
 	Owner   string                `json:"owner"`
 	Created time.Time             `json:"created"`
-	Gen     int64                 `json:"gen"`  // the log's generation
-	Mode    string                `json:"mode"` // public or private
+	Gen     int64                 `json:"gen"`            // the log's generation
+	Mode    string                `json:"mode"`           // public or private
+	Kind    string                `json:"kind,omitempty"` // "group", or a room
 	Topic   *topicDoc             `json:"topic,omitempty"`
 	Members map[string]roomMember `json:"members"`
 	Invited map[string]roomInvite `json:"invited,omitempty"`
@@ -165,6 +175,40 @@ func (d *roomDoc) mode() string {
 		return modePrivate
 	}
 	return modePublic
+}
+
+// group reports whether the room is a group: private, without an owner.
+func (d *roomDoc) group() bool { return d.Kind == kindGroup }
+
+// listed is what ROOM LIST and the like say of the room: group, public or
+// private.
+func (d *roomDoc) listed() string {
+	if d.group() {
+		return kindGroup
+	}
+	return d.mode()
+}
+
+// byFor is who a member of the room is there by: its owner, or in a
+// group, whoever added them (themselves, if they started it).
+func (d *roomDoc) byFor(account string) string {
+	if !d.group() {
+		return d.Owner
+	}
+	if by := d.Members[account].By; by != "" {
+		return by
+	}
+	return account
+}
+
+// memberNames are the room's members' accounts, in order.
+func (d *roomDoc) memberNames() []string {
+	out := make([]string, 0, len(d.Members))
+	for a := range d.Members {
+		out = append(out, a)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (d *roomDoc) member(account string) bool {
@@ -234,6 +278,13 @@ type roomsDoc struct {
 
 type directoryDoc struct {
 	Rooms map[string]time.Time `json:"rooms"` // folded name → when listed
+}
+
+// addDoc is an add entry in a group's log: Account added by By, a member
+// at once. Its members hear it as an INVITE (invite-notify).
+type addDoc struct {
+	Account string `json:"account"`
+	By      string `json:"by"`
 }
 
 // kickDoc is a kick entry in a room's log: Account removed by By. By the
@@ -538,7 +589,7 @@ func (n *network) myRooms(ctx context.Context, account string) ([]roomView, erro
 		case doc.member(account) && doc.Owner == account:
 			v.role, v.by = roleOwner, account
 		case doc.member(account):
-			v.role, v.by = roleMember, doc.Owner
+			v.role, v.by = roleMember, doc.byFor(account)
 		case doc.invited(account):
 			v.role, v.by = roleInvited, doc.Invited[account].By
 		}
@@ -614,37 +665,157 @@ func (n *network) createRoom(ctx context.Context, owner, folded, mode string) (r
 	if err := n.setRoomEntry(ctx, owner, folded, roleOwner); err != nil {
 		return roomDoc{}, err
 	}
-	ref := chanRef(n.tenant, chanID(folded))
-	if err := n.srv.logs.SetTTL(ctx, ref, n.srv.cfg.historyTTL); err != nil {
-		return roomDoc{}, err
-	}
-	head, ok, err := n.srv.logs.Stat(ctx, ref)
+	gen, err := n.newRoomLog(ctx, folded)
 	if err != nil {
 		return roomDoc{}, err
-	}
-	if !ok {
-		return roomDoc{}, errors.New("irc: a room's log wasn't made")
-	}
-	if head.HighSeq > 0 {
-		return roomDoc{}, errNameTaken // a channel spoke there first
 	}
 	now := n.srv.now().UTC()
 	doc := roomDoc{
-		V: 2, Name: folded, Owner: owner, Created: now, Gen: head.Generation, Mode: mode,
+		V: 2, Name: folded, Owner: owner, Created: now, Gen: gen, Mode: mode,
 		Members: map[string]roomMember{owner: {Since: 1, At: now}},
 	}
-	b, _ := json.Marshal(doc)
-	swapped, _, err := n.srv.kv.CAS(ctx, n.tenant, clusterNS, roomKey(folded), true, nil, b, 0)
-	if err != nil {
-		return roomDoc{}, err
-	}
-	if !swapped {
-		return roomDoc{}, errNameTaken // the owner's entry, if not theirs, is mended away
+	if err := n.claimRoom(ctx, doc); err != nil {
+		return roomDoc{}, err // the owner's entry, if not theirs, is mended away
 	}
 	if mode == modePublic {
 		n.list(ctx, folded, true)
 	}
 	return doc, nil
+}
+
+// newRoomLog makes a room's log, empty, and returns its generation.
+func (n *network) newRoomLog(ctx context.Context, folded string) (int64, error) {
+	ref := chanRef(n.tenant, chanID(folded))
+	if err := n.srv.logs.SetTTL(ctx, ref, n.srv.cfg.historyTTL); err != nil {
+		return 0, err
+	}
+	head, ok, err := n.srv.logs.Stat(ctx, ref)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, errors.New("irc: a room's log wasn't made")
+	}
+	if head.HighSeq > 0 {
+		return 0, errNameTaken // a channel spoke there first
+	}
+	return head.Generation, nil
+}
+
+// claimRoom writes a new room's record, which only the first to write it
+// gets: errNameTaken for anyone after.
+func (n *network) claimRoom(ctx context.Context, doc roomDoc) error {
+	b, _ := json.Marshal(doc)
+	swapped, _, err := n.srv.kv.CAS(ctx, n.tenant, clusterNS, roomKey(doc.Name), true, nil, b, 0)
+	if err != nil {
+		return err
+	}
+	if !swapped {
+		return errNameTaken
+	}
+	return nil
+}
+
+// newGroupName names a group: #_ and 80 random bits in lowercase base32,
+// which no room's name can be (roomName starts with a letter or digit).
+func newGroupName() (string, error) {
+	b := make([]byte, 10)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "#_" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)), nil
+}
+
+// createGroup starts a group, named folded (newGroupName), of by and
+// people, each a member from its first line; those in invite (who have
+// muted by) are only invited. The index entries go first, then the log,
+// then the record.
+func (n *network) createGroup(ctx context.Context, folded, by string, people []string, invite map[string]bool) (roomDoc, error) {
+	now := n.srv.now().UTC()
+	doc := roomDoc{
+		V: 2, Name: folded, Created: now, Mode: modePrivate, Kind: kindGroup,
+		Members: map[string]roomMember{by: {Since: 1, At: now, By: by}},
+		Invited: map[string]roomInvite{},
+	}
+	for _, p := range people {
+		if invite[p] {
+			doc.Invited[p] = roomInvite{By: by, At: now}
+		} else {
+			doc.Members[p] = roomMember{Since: 1, At: now, By: by}
+		}
+	}
+	for a := range doc.Members {
+		if err := n.setRoomEntry(ctx, a, folded, roleMember); err != nil {
+			return roomDoc{}, err
+		}
+	}
+	for a := range doc.Invited {
+		if err := n.setRoomEntry(ctx, a, folded, roleInvited); err != nil {
+			return roomDoc{}, err
+		}
+	}
+	gen, err := n.newRoomLog(ctx, folded)
+	if err != nil {
+		return roomDoc{}, err
+	}
+	doc.Gen = gen
+	if err := n.claimRoom(ctx, doc); err != nil {
+		return roomDoc{}, err
+	}
+	return doc, nil
+}
+
+// addToGroup makes account a member of the group at generation gen, by
+// by, reading from what comes next; its members hear it from the log.
+// Already a member, nothing happens (added is false).
+func (n *network) addToGroup(ctx context.Context, folded, account, by string, gen int64) (added bool, err error) {
+	head, ok, err := n.srv.logs.Stat(ctx, chanRef(n.tenant, chanID(folded)))
+	if err != nil {
+		return false, err
+	}
+	if !ok || head.Generation != gen {
+		return false, errRoomGone
+	}
+	if err := n.setRoomEntry(ctx, account, folded, roleMember); err != nil {
+		return false, err
+	}
+	now := n.srv.now().UTC()
+	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		added = false // a retry starts again
+		_, invited := d.Invited[account]
+		switch {
+		case !d.group():
+			return errRoomGone
+		case d.member(account):
+			return errUnchanged
+		case !invited && d.people() >= n.srv.cfg.limits.people:
+			return errRoomFull
+		}
+		delete(d.Invited, account)
+		d.Members[account] = roomMember{Since: head.HighSeq + 1, At: now, By: by}
+		added = true
+		return nil
+	})
+	if err != nil || !added {
+		return false, err
+	}
+	return true, n.appendRoom(ctx, doc, typeAdd, addDoc{Account: account, By: by})
+}
+
+// endIfEmpty deletes the group folded once nobody is in it: its last
+// member left.
+func (n *network) endIfEmpty(ctx context.Context, folded, by string) {
+	doc, found, err := n.room(ctx, folded)
+	if err != nil {
+		n.srv.log.Warn("irc: reading a group", zap.String("err", err.Error()))
+		return
+	}
+	if !found || !doc.live() || !doc.group() || len(doc.Members) > 0 {
+		return
+	}
+	if _, err := n.deleteRoom(ctx, folded, by); err != nil && !errors.Is(err, errRoomGone) {
+		n.srv.log.Warn("irc: ending an empty group", zap.String("err", err.Error()))
+	}
 }
 
 // enter makes account a member of the room at generation gen, which
@@ -760,6 +931,9 @@ func (n *network) setMode(ctx context.Context, folded, by, mode string, gen int6
 	var changed bool
 	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
 		changed = false // a retry starts again
+		if d.group() {
+			return errGroupMode // never public, so never listed
+		}
 		if d.mode() == mode {
 			return errUnchanged
 		}
@@ -1137,6 +1311,20 @@ type roomJoin struct {
 // hears it, and the account's connections here are taken out. A leave
 // (the account kicking itself) is a PART, heard by those who knew it was
 // here.
+// addLocked takes an add from a group's log: its members here hear it as
+// an INVITE (invite-notify), but from someone they've muted.
+func (ch *channel) addLocked(e notebook.Entry) {
+	var a addDoc
+	if json.Unmarshal(e.Data, &a) != nil || a.Account == "" {
+		return
+	}
+	for m := range ch.members {
+		if !m.mutes(a.By) {
+			m.sendFrom(a.By, "INVITE", a.Account, ch.name)
+		}
+	}
+}
+
 func (ch *channel) kickLocked(e notebook.Entry) {
 	var k kickDoc
 	if json.Unmarshal(e.Data, &k) != nil || k.Account == "" {
@@ -1155,7 +1343,8 @@ func (ch *channel) kickLocked(e notebook.Entry) {
 			}
 		case !leaving:
 			m.sendFrom(k.By, "KICK", ch.name, k.Account, k.Reason)
-		case ch.shown[k.Account]:
+		case ch.shown[k.Account], ch.group:
+			// In a group, everyone hears it: who is in it changed.
 			m.sendFrom(k.Account, "PART", ch.name, k.Reason)
 		}
 	}

@@ -869,7 +869,7 @@ func (c *client) topicCmd(m ircmsg.Message) error {
 	private, owner := ch.roomFacts()
 	v, err := c.ask(map[string]any{
 		"cmd": "TOPIC", "channel": ch.name, "topic": text, "account": c.account, "nick": c.account,
-		"room": ch.room, "private": private, "owner": ch.room && owner == c.account,
+		"room": ch.room, "private": private, "owner": ch.room && owner == c.account, "group": ch.isGroup(),
 	})
 	if err != nil {
 		if terminal(err) {

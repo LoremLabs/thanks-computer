@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -201,6 +202,7 @@ type channel struct {
 	mu       sync.Mutex
 	private  bool              // a room's mode: kept by its log once it starts here
 	owner    string            // a room's owner
+	group    bool              // a group's (rooms.go): its kind never changes
 	members  map[*client]int64 // → the first seq the member may read (0: all)
 	accounts map[string]int    // account → its connections in the channel, here
 	shown    map[string]bool   // the accounts the members here know are present
@@ -287,6 +289,7 @@ func (n *network) joinAt(ctx context.Context, c *client, name, mark string, rj *
 		}
 	}
 	var since int64
+	var members []string // a group's, for ROOM MEMBERS
 	if ch.room {
 		doc, found, err := n.room(ctx, f)
 		if err != nil {
@@ -307,9 +310,12 @@ func (n *network) joinAt(ctx context.Context, c *client, name, mark string, rj *
 			return fail(errRoomGone)
 		}
 		if started {
-			ch.private, ch.owner, ch.topic = doc.private(), doc.Owner, doc.topic()
+			ch.private, ch.owner, ch.topic, ch.group = doc.private(), doc.Owner, doc.topic(), doc.group()
 		}
 		since = doc.Members[c.account].Since
+		if doc.group() {
+			members = doc.memberNames()
+		}
 	}
 	if at != nil {
 		if err := ch.catchUpLocked(ctx, c, since, at); err != nil {
@@ -329,6 +335,10 @@ func (n *network) joinAt(ctx context.Context, c *client, name, mark string, rj *
 		c.sendTopic(ch.name, ch.topic)
 	}
 	c.names(ch.name, ch.nicksLocked(), mark)
+	if members != nil {
+		// Who is in a group, online or not, for a client to name it by.
+		c.send(nil, c.host, "ROOM", "MEMBERS", ch.name, strings.Join(members, " "))
+	}
 	return ch, nil
 }
 
@@ -470,6 +480,13 @@ func (ch *channel) roomFacts() (private bool, owner string) {
 	return ch.private, ch.owner
 }
 
+// isGroup reports whether the channel is a group's (rooms.go).
+func (ch *channel) isGroup() bool {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	return ch.room && ch.group
+}
+
 func (ch *channel) generation() int64 {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
@@ -517,6 +534,11 @@ func (ch *channel) deliverLocked(e notebook.Entry) {
 	case typeMode:
 		if ch.room {
 			ch.modeLocked(e)
+		}
+		return
+	case typeAdd:
+		if ch.room {
+			ch.addLocked(e)
 		}
 		return
 	case typeEnd:

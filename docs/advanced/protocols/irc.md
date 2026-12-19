@@ -512,6 +512,33 @@ WHEN @irc.cmd == "TOPIC" && @irc.room == true && @irc.owner == true
   EMIT @irc.res.action = "allow"
 ```
 
+### Groups
+
+A **group** is a private room with no name of its own and no owner. Everyone in it is equal.
+
+- **`ROOM CREATE group <nick> [<nick>…]`** starts one, of the account and the people named. The reply is `ROOM CREATED <group> group`.
+  - The chassis names it `#_` and 16 lowercase base32 letters. No room's name can have that form, so nobody can claim one.
+  - Everyone named is a member at once, not invited. Their connections, on every node, are told with `INVITE <nick> <group>`.
+  - Someone who has muted the account starting it is only invited, which they never see ([stars and mutes](#stars-mutes-and-profiles)).
+  - It's the `ROOM CREATE` run, with `kind` = `group` and `people` (how many in all).
+- **`JOIN <group>`** is answered as for any room, then `ROOM MEMBERS <group> :<nick> …`: everyone in it, online or not, for a client to name it by.
+- **`INVITE <nick> <group>`**, by anyone in it, adds someone.
+  - With the stack's allow (`group` = true, `owner` = false), they're a member at once and read from then on.
+  - Everyone in the group hears it as `INVITE <nick> <group>` from whoever added them, as IRCv3's `invite-notify` has it.
+  - By someone the nick has muted, it's only an invitation, which they never see.
+- **`TOPIC <group>`** is its name. It's a run with `group` = true.
+- **`ROOM LEAVE <group>`** is open to anyone in it. Everyone in it hears the `PART`, online or not, and the last one out deletes it.
+- **No modes:** `MODE` changes are refused (`482`). Nobody can be removed but by themselves, since `KICK` needs an owner.
+- **`ROOM LIST`** says `group` where it says a room's mode, and who added the account where it says the owner.
+
+```txcl
+# Anyone in a group adds people and names it.
+WHEN @irc.cmd == "INVITE" && @irc.group == true && @irc.members < 50
+  EMIT @irc.res.action = "allow"
+WHEN @irc.cmd == "TOPIC" && @irc.room == true && @irc.group == true
+  EMIT @irc.res.action = "allow"
+```
+
 ## Sharing a screen
 
 A member of a room can share a screen with it, and another member watch it.

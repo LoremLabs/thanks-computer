@@ -105,6 +105,9 @@ func (c *client) roomInterest(m ircmsg.Message) error {
 }
 
 func (c *client) roomCreate(m ircmsg.Message) error {
+	if strings.EqualFold(param(m, 1), kindGroup) {
+		return c.groupCreate(m.Params[2:])
+	}
 	busy := func() { c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "CREATE", "No room made; try again") }
 	name, mode := fold(param(m, 1)), strings.ToLower(param(m, 2))
 	if !validRoomName(name) {
@@ -166,6 +169,102 @@ func (c *client) roomCreate(m ircmsg.Message) error {
 	return nil
 }
 
+// groupCreate is ROOM CREATE group <nick> [<nick>…]: with the stack's
+// allow, a group (rooms.go) of c and the people named, each a member at
+// once, and told so by an INVITE on every node; someone who has muted c is
+// only invited, which they never see. Its name is core's, said back in
+// ROOM CREATED.
+func (c *client) groupCreate(nicks []string) error {
+	busy := func() { c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "CREATE", "No group started; try again") }
+	var people []string
+	seen := map[string]bool{c.account: true}
+	for _, n := range nicks {
+		for _, nick := range strings.Split(n, ",") {
+			if nick == "" {
+				continue
+			}
+			if !validNick(nick) {
+				c.numeric("401", nick, "No such nick")
+				return nil
+			}
+			if f := fold(nick); !seen[f] {
+				seen[f] = true
+				people = append(people, f)
+			}
+		}
+	}
+	switch {
+	case len(people) == 0:
+		c.fail("ROOM", "NEED_MORE_PARAMS", "CREATE", "Say who with: ROOM CREATE group <nick> [<nick>…]")
+		return nil
+	case len(people)+1 > c.srv.cfg.limits.people:
+		c.fail("ROOM", "ROOM_FULL", "CREATE", "That's more people than a group can have")
+		return nil
+	}
+	for _, p := range people {
+		_, exists, err := c.srv.kv.Get(c.ctx, c.net.tenant, nsNick, p)
+		if err != nil {
+			c.log.Warn("irc: looking up an account", zap.String("err", err.Error()))
+			busy()
+			return nil
+		}
+		if !exists {
+			c.numeric("401", p, "No such nick")
+			return nil
+		}
+	}
+	views, err := c.net.myRooms(c.ctx, c.account)
+	if err != nil {
+		c.log.Warn("irc: reading an account's rooms", zap.String("err", err.Error()))
+		busy()
+		return nil
+	}
+	owned, rooms := roomCounts(views)
+	if rooms >= c.srv.cfg.limits.rooms {
+		c.fail("ROOM", "TOO_MANY_ROOMS", "CREATE", "You're in as many rooms as you can be")
+		return nil
+	}
+	name, err := newGroupName()
+	if err != nil {
+		busy()
+		return nil
+	}
+	v, err := c.ask(map[string]any{
+		"cmd": "ROOM", "verb": "CREATE", "channel": name, "kind": kindGroup, "people": len(people) + 1,
+		"owned": owned, "rooms": rooms, "account": c.account, "nick": c.account,
+	})
+	if err != nil {
+		if terminal(err) {
+			return err
+		}
+		busy()
+		return nil
+	}
+	if v.action != "allow" {
+		c.fail("ROOM", "NOT_ALLOWED", "CREATE", "You can't start a group here"+v.reasonSuffix())
+		return nil
+	}
+	invite := map[string]bool{}
+	for _, p := range people {
+		if c.net.mutedBy(c.ctx, p, c.account) {
+			invite[p] = true
+		}
+	}
+	doc, err := c.net.createGroup(c.ctx, name, c.account, people, invite)
+	if err != nil {
+		c.log.Warn("irc: starting a group", zap.String("err", err.Error()))
+		busy()
+		return nil
+	}
+	c.send(nil, c.host, "ROOM", "CREATED", doc.Name, kindGroup)
+	for _, p := range people {
+		c.net.invited(c.account, p, doc.Name)
+		c.net.publishInvite(c.account, p, doc.Name)
+	}
+	c.rc.AddFuel(1 + int64(len(people))/5)
+	return nil
+}
+
 func (c *client) roomList() {
 	views, err := c.net.myRooms(c.ctx, c.account)
 	if err != nil {
@@ -177,7 +276,7 @@ func (c *client) roomList() {
 		if v.role == roleInvited && c.mutes(v.by) {
 			continue // an invitation from someone muted (people.go)
 		}
-		c.send(nil, c.host, "ROOM", "LIST", v.doc.Name, v.role, v.by, v.doc.mode())
+		c.send(nil, c.host, "ROOM", "LIST", v.doc.Name, v.role, v.by, v.doc.listed())
 	}
 	c.send(nil, c.host, "ROOM", "LISTEND", "End of ROOM LIST")
 	c.rc.AddFuel(1)
@@ -222,6 +321,9 @@ func (c *client) roomChange(verb, name string) error {
 			err = c.net.removeMember(c.ctx, f, c.account, c.account, "")
 		}
 		if err == nil {
+			if doc.group() {
+				c.net.endIfEmpty(c.ctx, f, c.account) // the last one out
+			}
 			c.send(nil, c.host, "ROOM", "LEFT", doc.Name)
 		}
 	case "DECLINE":
@@ -400,7 +502,7 @@ func (c *client) roomRedeem(token string) {
 		c.net.invited(by, c.account, doc.Name)
 		c.net.publishInvite(by, c.account, doc.Name)
 	}
-	c.send(nil, c.host, "ROOM", "REDEEMED", doc.Name, by, doc.mode())
+	c.send(nil, c.host, "ROOM", "REDEEMED", doc.Name, by, doc.listed())
 	c.rc.AddFuel(1)
 }
 
@@ -596,7 +698,7 @@ func (c *client) inviteCmd(m ircmsg.Message) error {
 	}
 	v, err := c.ask(map[string]any{
 		"cmd": "INVITE", "channel": doc.Name, "target": target, "room": true, "private": doc.private(),
-		"owner": doc.Owner == c.account, "members": doc.people(), "invited": doc.invited(target),
+		"owner": doc.Owner == c.account, "group": doc.group(), "members": doc.people(), "invited": doc.invited(target),
 		"account": c.account, "nick": c.account,
 	})
 	if err != nil {
@@ -610,7 +712,17 @@ func (c *client) inviteCmd(m ircmsg.Message) error {
 		c.numeric("482", doc.Name, "You can't invite to this room"+v.reasonSuffix())
 		return nil
 	}
-	switch err := c.net.invite(c.ctx, ch.folded, target, c.account, doc.Gen); {
+	var err2 error
+	switch {
+	case doc.group() && !c.net.mutedBy(c.ctx, target, c.account):
+		// In a group, a member at once; its members hear it from the log.
+		_, err2 = c.net.addToGroup(c.ctx, ch.folded, target, c.account, doc.Gen)
+	default:
+		// Or, by someone the invitee has muted, an invitation they never
+		// see (people.go), in a group too.
+		err2 = c.net.invite(c.ctx, ch.folded, target, c.account, doc.Gen)
+	}
+	switch err := err2; {
 	case errors.Is(err, errRoomFull):
 		c.fail("INVITE", "ROOM_FULL", doc.Name, "This room is full")
 		return nil
@@ -768,6 +880,10 @@ func (c *client) roomMode(ch *channel, m ircmsg.Message) error {
 	}
 	doc, ok := c.roomRecord("MODE", ch)
 	if !ok {
+		return nil
+	}
+	if doc.group() {
+		c.numeric("482", doc.Name, "A group has no modes; anyone in it can leave")
 		return nil
 	}
 	if change == "+b" && (target == c.account || target == doc.Owner) {

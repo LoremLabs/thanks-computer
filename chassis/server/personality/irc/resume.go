@@ -530,6 +530,11 @@ func (ch *channel) sayToLocked(c *client, since int64, e notebook.Entry) (gone b
 		default:
 			c.sendFrom(k.By, "KICK", ch.name, k.Account, k.Reason)
 		}
+	case typeAdd:
+		var a addDoc
+		if ch.room && json.Unmarshal(e.Data, &a) == nil && a.Account != "" && !c.mutes(a.By) {
+			c.sendFrom(a.By, "INVITE", a.Account, ch.name)
+		}
 	case typeMode:
 		var md modeDoc
 		if !ch.room || json.Unmarshal(e.Data, &md) != nil {

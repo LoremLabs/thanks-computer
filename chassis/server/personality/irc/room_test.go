@@ -37,12 +37,13 @@ func roomRules(facts map[string]any) (map[string]any, error) {
 		}
 		return allow, nil
 	case "INVITE", "KICK", "MODE":
-		if facts["owner"] == true {
+		// In a group, anyone in it invites (pause docs/0031).
+		if facts["owner"] == true || facts["cmd"] == "INVITE" && facts["group"] == true {
 			return allow, nil
 		}
 		return map[string]any{"action": "deny", "reason": "only its owner can"}, nil
 	case "TOPIC":
-		if facts["room"] == true && facts["owner"] == true {
+		if facts["room"] == true && (facts["owner"] == true || facts["group"] == true) {
 			return allow, nil
 		}
 	case "JOIN":
