@@ -162,7 +162,7 @@ sender's next event.
   `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`,
   `REDACT` ([deleting a message](#deleting-a-message)),
   `ROOM`, `INVITE`, `KICK`, `MODE` and `LIST` ([rooms](#rooms)),
-  `PEOPLE` ([stars and mutes](#stars-and-mutes)), `QUIT`,
+  `PEOPLE` ([stars, mutes and profiles](#stars-mutes-and-profiles)), `QUIT`,
   and minimal `WHO`, `WHOIS` and `AWAY` replies. `ISUPPORT` says
   `ROOMS=public,private` and `PEOPLE`, so a client can tell they are there
   before asking.
@@ -356,7 +356,7 @@ INVALID_TARGET`.
   `_txc.irc` namespace), written once per pair and read when the account
   connects to a node: never per message. An account may have up to 1,000.
 
-## Stars and mutes
+## Stars, mutes and profiles
 
 An account can star people ("I would like to encounter this person
 again") and mute them ("I would rather not hear this person"). A person
@@ -384,6 +384,13 @@ Each `PEOPLE` costs a fuel unit.
 
 The muted person isn't told: their messages are logged as anyone's. After
 `PEOPLE CLEAR`, history has them again. Stars change nothing on the server.
+
+**A profile** is a line an account says of itself, and it is public: anyone signed in may read anyone's. `PEOPLE SETPROFILE :<text>` keeps yours, and nothing after `SETPROFILE` takes it away. `PEOPLE PROFILE <nick>` reads one. Both are answered with `PEOPLE PROFILE <nick> :<text>`, where the text is empty when there is none. A profile must be:
+- what a message may be;
+- at most 140 characters;
+- with at most one link, which begins `https://`.
+
+Otherwise the answer is `FAIL PEOPLE INVALID_PARAMS SETPROFILE`, saying why. Profiles are kept in KV (`irc.profile/<account>`), and are never in a run's facts or in the log.
 
 ## Rooms
 

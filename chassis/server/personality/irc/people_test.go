@@ -3,6 +3,7 @@ package irc
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -203,4 +204,44 @@ func TestMuteMovesNodes(t *testing.T) {
 	other.send("PEOPLE STAR bob")
 	other.expect(" PEOPLE STAR bob")
 	alice.expect(" PEOPLE STAR bob")
+}
+
+// TestProfiles — PEOPLE SETPROFILE keeps what an account says of itself,
+// and PEOPLE PROFILE reads anyone's; nothing set reads as nothing, and
+// setting nothing takes it away.
+func TestProfiles(t *testing.T) {
+	h := newHarness(t, nil)
+	alice := h.dial("alice")
+	alice.signIn("alice", h.token("a", "chat-app"))
+	bob := h.dial("bob")
+	bob.signIn("bob", h.token("b", "chat-app"))
+
+	alice.send("PEOPLE SETPROFILE :  Building things with Go. https://example.com/me  ")
+	alice.expect(":chat.example PEOPLE PROFILE alice :Building things with Go. https://example.com/me")
+	bob.send("PEOPLE PROFILE ALICE")
+	bob.expect(":chat.example PEOPLE PROFILE alice :Building things with Go. https://example.com/me")
+	bob.send("PEOPLE PROFILE carol")
+	if l := bob.expect("PEOPLE PROFILE carol"); strings.TrimSuffix(l, ":") != ":chat.example PEOPLE PROFILE carol " {
+		t.Errorf("no profile: %q", l)
+	}
+
+	alice.send("PEOPLE SETPROFILE")
+	alice.expect("PEOPLE PROFILE alice")
+	bob.send("PEOPLE PROFILE alice")
+	if l := bob.expect("PEOPLE PROFILE alice"); strings.Contains(l, "Building") {
+		t.Errorf("cleared, still: %q", l)
+	}
+	for line, want := range map[string]string{
+		"PEOPLE SETPROFILE :" + strings.Repeat("x", 141): "at most 140",
+		"PEOPLE SETPROFILE :see http://example.com":      "must begin https://",
+		"PEOPLE SETPROFILE :www.example.com":             "must begin https://",
+		"PEOPLE SETPROFILE :https://a.com https://b.com": "at most one link",
+		"PEOPLE SETPROFILE :\x1b[31mred":                 "Control characters",
+		"PEOPLE PROFILE #room":                           "FAIL PEOPLE INVALID_PARAMS PROFILE",
+	} {
+		alice.send(line)
+		alice.expect(want, ":chat.example PEOPLE PROFILE")
+	}
+	alice.send("PEOPLE SETPROFILE :" + strings.Repeat("é", 140)) // characters, not bytes
+	alice.expect("PEOPLE PROFILE alice é")
 }

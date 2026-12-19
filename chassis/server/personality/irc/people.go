@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ergochat/irc-go/ircmsg"
 	"go.uber.org/zap"
@@ -33,6 +34,12 @@ import (
 //	PEOPLE STAR <nick>    PEOPLE STAR <nick>, to every connection of the
 //	PEOPLE MUTE <nick>    account that has listed, on every node; a change
 //	PEOPLE CLEAR <nick>   that changes nothing is answered with the state
+//
+// A profile is a line an account says of itself, with at most one link,
+// and it is public: anyone signed in may read anyone's.
+//
+//	PEOPLE PROFILE <nick>       PEOPLE PROFILE <nick> :<text>, empty if none
+//	PEOPLE SETPROFILE [:<text>] PEOPLE PROFILE <you> :<text>; none clears it
 const (
 	nsPeople = "irc.people"
 	// maxPeople is how many an account may star and mute, in all.
@@ -41,7 +48,62 @@ const (
 	personStar  = "STAR"
 	personMute  = "MUTE"
 	personClear = "CLEAR"
+
+	nsProfile = "irc.profile"
+	// profileLen is how long a profile may be, in characters.
+	profileLen = 140
 )
+
+type profileDoc struct {
+	Text string `json:"text"`
+}
+
+// profileWhy says why text can't be a profile, or "" when it can: it is
+// what a message may be (cleanText), at most profileLen characters, with
+// at most one link, https.
+func profileWhy(text string) string {
+	if why := cleanText(text); why != "" {
+		return why
+	}
+	if utf8.RuneCountInString(text) > profileLen {
+		return "A profile is at most 140 characters"
+	}
+	links := 0
+	for _, w := range strings.Fields(strings.ToLower(text)) {
+		if !strings.Contains(w, "://") && !strings.HasPrefix(w, "www.") {
+			continue
+		}
+		if links++; !strings.HasPrefix(w, "https://") {
+			return "A profile's link must begin https://"
+		}
+	}
+	if links > 1 {
+		return "A profile has at most one link"
+	}
+	return ""
+}
+
+// readProfile reads what account says of itself: "" if nothing.
+func (s *server) readProfile(ctx context.Context, tenant, account string) (string, error) {
+	raw, found, err := s.kv.Get(ctx, tenant, nsProfile, account)
+	if err != nil || !found {
+		return "", err
+	}
+	var d profileDoc
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return "", errors.New("irc: a profile is unreadable")
+	}
+	return d.Text, nil
+}
+
+// setProfile keeps what account says of itself; "" takes it away.
+func (s *server) setProfile(ctx context.Context, tenant, account, text string) error {
+	if text == "" {
+		return s.kv.Delete(ctx, tenant, nsProfile, account)
+	}
+	raw, _ := json.Marshal(profileDoc{Text: text})
+	return s.kv.Set(ctx, tenant, nsProfile, account, raw, 0)
+}
 
 var errTooManyPeople = errors.New("irc: too many people starred and muted")
 
@@ -228,6 +290,34 @@ func (c *client) peopleCmd(m ircmsg.Message) {
 		if !c.peopleOn.Load() {
 			c.send(nil, c.host, "PEOPLE", state, peer) // it hears changes only once it has listed
 		}
+	case "PROFILE":
+		target := param(m, 1)
+		if !validNick(target) {
+			c.fail("PEOPLE", "INVALID_PARAMS", "PROFILE", "Say whose: PEOPLE PROFILE <nick>")
+			return
+		}
+		peer := fold(target)
+		text, err := c.srv.readProfile(c.ctx, c.rc.Tenant, peer)
+		if err != nil {
+			c.log.Warn("irc: reading a profile", zap.String("err", err.Error()))
+			c.fail("PEOPLE", "TEMPORARILY_UNAVAILABLE", "PROFILE", "Profiles are unavailable just now")
+			return
+		}
+		c.rc.AddFuel(1)
+		c.send(nil, c.host, "PEOPLE", "PROFILE", peer, text)
+	case "SETPROFILE":
+		text := strings.TrimSpace(param(m, 1))
+		if why := profileWhy(text); why != "" {
+			c.fail("PEOPLE", "INVALID_PARAMS", "SETPROFILE", why)
+			return
+		}
+		if err := c.srv.setProfile(c.ctx, c.rc.Tenant, c.account, text); err != nil {
+			c.log.Warn("irc: keeping a profile", zap.String("err", err.Error()))
+			c.fail("PEOPLE", "TEMPORARILY_UNAVAILABLE", "SETPROFILE", "Nothing changed; try again")
+			return
+		}
+		c.rc.AddFuel(1)
+		c.send(nil, c.host, "PEOPLE", "PROFILE", c.account, text)
 	default:
 		if !roomVerb.MatchString(verb) {
 			verb = "*"
