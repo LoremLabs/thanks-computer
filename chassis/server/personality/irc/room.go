@@ -174,6 +174,9 @@ func (c *client) roomList() {
 		return
 	}
 	for _, v := range views {
+		if v.role == roleInvited && c.mutes(v.by) {
+			continue // an invitation from someone muted (people.go)
+		}
 		c.send(nil, c.host, "ROOM", "LIST", v.doc.Name, v.role, v.by, v.doc.mode())
 	}
 	c.send(nil, c.host, "ROOM", "LISTEND", "End of ROOM LIST")

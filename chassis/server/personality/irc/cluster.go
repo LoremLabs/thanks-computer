@@ -396,6 +396,10 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 		if fr.Acct != "" && fr.Target != "" && fr.By != "" {
 			n.invited(fr.By, fr.Acct, fr.Target)
 		}
+	case framePeople:
+		if fr.Acct != "" && validNick(fr.Target) && (fr.Type == personStar || fr.Type == personMute || fr.Type == personClear) {
+			n.peopleChanged(fr.Acct, fold(fr.Target), fr.Type)
+		}
 	case frameSurface:
 		if fr.Acct != "" && fr.Chan != "" {
 			n.surfaceShared(fr.Chan, fr.Gen, fr.Acct, !fr.Gone)

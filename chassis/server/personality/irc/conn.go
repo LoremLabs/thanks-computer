@@ -110,6 +110,12 @@ type client struct {
 
 	caps atomic.Uint32 // read by others
 
+	// Who the account has muted, and whether the connection has asked to
+	// hear what the account makes of people (people.go).
+	muted    atomic.Pointer[mutedSet]
+	muteMu   sync.Mutex // for changing muted
+	peopleOn atomic.Bool
+
 	// Registration.
 	negotiating bool   // CAP LS seen, CAP END not yet
 	nick        string // the nick asked for, folded
@@ -338,6 +344,8 @@ func (c *client) handle(m ircmsg.Message) error {
 		c.historyCmd(m)
 	case "MARKREAD":
 		c.markreadCmd(m)
+	case "PEOPLE":
+		c.peopleCmd(m)
 	case "ROOM":
 		return c.roomCmd(m)
 	case "SURFACE":
@@ -629,6 +637,7 @@ func (c *client) tryRegister() error {
 	}
 	c.registered = true
 	c.nick = c.account
+	c.loadMutes(c.ctx) // before anything can be sent to it
 	c.net = c.srv.network(c.rc.Tenant)
 	c.net.connect(c.ctx, c)
 	c.srv.met.arrived(arriveSignedIn)
@@ -647,7 +656,8 @@ func (c *client) tryRegister() error {
 	// ROOMS: rooms people make (ROOM CREATE), public and private, so a
 	// client can tell before asking.
 	// SURFACE: a screen can be shared with a room (SURFACE SHARE, surface.go).
-	extra := []string{"KICKLEN=" + strconv.Itoa(kickLen), "ROOMS=public,private"}
+	// PEOPLE: stars and mutes kept with the account (people.go).
+	extra := []string{"KICKLEN=" + strconv.Itoa(kickLen), "ROOMS=public,private", "PEOPLE"}
 	if c.srv.surf != nil {
 		extra = append(extra, "SURFACE")
 	}
@@ -1336,6 +1346,9 @@ func (c *client) targetsCmd(m ircmsg.Message) {
 		}
 	}
 	for _, q := range peers {
+		if c.mutes(q) {
+			continue // muted: not a conversation to list (people.go)
+		}
 		refs, names = append(refs, dmRef(c.rc.Tenant, convoID(c.account, q))), append(names, q)
 	}
 	var out []found
@@ -1695,8 +1708,12 @@ func (c *client) sendFrom(account, cmd string, params ...string) {
 	c.send(tags, account+"!"+account+"@"+cloak(account), cmd, params...)
 }
 
-// sendSaid sends a logged message to c, live or as history.
+// sendSaid sends a logged message to c, live or as history: but one from
+// someone c's account has muted (people.go).
 func (c *client) sendSaid(channel string, e notebook.Entry, s said, id, batch string) {
+	if s.Account != c.account && c.mutes(s.Account) {
+		return
+	}
 	cmd := "PRIVMSG"
 	if e.Type == typeNotice {
 		cmd = "NOTICE"

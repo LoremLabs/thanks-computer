@@ -181,9 +181,12 @@ func (n *network) publishMark(account, target string, at time.Time) {
 }
 
 // invited tells an account's connections here that by invited it to a
-// room.
+// room: those that haven't muted by (people.go).
 func (n *network) invited(by, account, room string) {
 	for _, m := range n.clientsOf(account) {
+		if m.mutes(by) {
+			continue
+		}
 		m.sendFrom(by, "INVITE", account, room)
 	}
 }

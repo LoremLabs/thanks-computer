@@ -68,7 +68,7 @@ var countedCommands = []string{
 	"AWAY", "WHOIS", "LIST",
 }
 
-var frameKinds = []string{frameMsg, frameDM, frameMark, frameInvite, frameSurface, frameConn, frameSync}
+var frameKinds = []string{frameMsg, frameDM, frameMark, frameInvite, framePeople, frameSurface, frameConn, frameSync}
 
 type meters struct {
 	arrivals, departures, commands, frames, relayBytes metric.Int64Counter

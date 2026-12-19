@@ -161,10 +161,11 @@ sender's next event.
   `JOIN`, `PART`, `PRIVMSG`, `NOTICE` (to a channel, or to a nick),
   `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`,
   `REDACT` ([deleting a message](#deleting-a-message)),
-  `ROOM`, `INVITE`, `KICK`, `MODE` and `LIST` ([rooms](#rooms)), `QUIT`,
+  `ROOM`, `INVITE`, `KICK`, `MODE` and `LIST` ([rooms](#rooms)),
+  `PEOPLE` ([stars and mutes](#stars-and-mutes)), `QUIT`,
   and minimal `WHO`, `WHOIS` and `AWAY` replies. `ISUPPORT` says
-  `ROOMS=public,private`, so a client can tell rooms are there before
-  asking.
+  `ROOMS=public,private` and `PEOPLE`, so a client can tell they are there
+  before asking.
 - **`ROOM INTEREST <kind>`** is a run and nothing else: no room is made. A
   stack that keeps who asked, as below, can count who would want a kind of
   room before anyone builds it. `ROOM` is not a standard IRC command; an
@@ -354,6 +355,35 @@ INVALID_TARGET`.
 - Which conversations an account has is an index in KV (in the reserved
   `_txc.irc` namespace), written once per pair and read when the account
   connects to a node: never per message. An account may have up to 1,000.
+
+## Stars and mutes
+
+An account can star people ("I would like to encounter this person
+again") and mute them ("I would rather not hear this person"). A person
+is one or the other, or neither. Both are kept with the account, in KV
+(`irc.people/<account>`), so all of its connections agree, on every node.
+They are private: nobody else is told, and nothing counts them. `PEOPLE`
+is not a standard IRC command.
+
+| Sent | Answer |
+|---|---|
+| `PEOPLE LIST` | `PEOPLE STAR <nick>` and `PEOPLE MUTE <nick>` for each, then `PEOPLE LISTEND`. From then on, the connection hears every change. |
+| `PEOPLE STAR <nick>`, `PEOPLE MUTE <nick>`, `PEOPLE CLEAR <nick>` | `PEOPLE <state> <nick>`, the person's state, to each connection of the account that has listed, on every node. A change that changes nothing is answered with the state as it stands. |
+
+Refusals:
+- `FAIL PEOPLE INVALID_PARAMS`, for what isn't a nick, or for yourself;
+- `FAIL PEOPLE LIMIT_EXCEEDED`, past 1,000 people starred and muted in all.
+
+Each `PEOPLE` costs a fuel unit.
+
+**A mute is applied by the server,** so that every client, and a stack's email or push, keeps a muted person out without doing anything. For each of the account's connections:
+- their messages, in channels and rooms and directly, aren't sent, live or as history;
+- `CHATHISTORY TARGETS` leaves out their conversation;
+- their room invitations aren't sent, and `ROOM LIST` leaves them out;
+- no `NOTIFY` run is started for a message or a mention of theirs.
+
+The muted person isn't told: their messages are logged as anyone's. After
+`PEOPLE CLEAR`, history has them again. Stars change nothing on the server.
 
 ## Rooms
 

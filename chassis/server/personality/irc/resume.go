@@ -79,6 +79,7 @@ type resumeTicket struct {
 	Account string `json:"a,omitempty"`
 	Caps    uint32 `json:"caps,omitempty"`
 	Exp     int64  `json:"exp,omitempty"` // Unix seconds
+	People  bool   `json:"pp,omitempty"`  // it had listed its account's people (people.go)
 
 	Chans []resumeLog `json:"ch,omitempty"`
 	// DMs are the account's conversations as the node held them. DMsAll
@@ -271,7 +272,7 @@ func (c *client) release(unread []byte, tooLong bool) {
 // log, the seq noted and the connection's going are one step under that
 // log's lock.
 func (c *client) detach() resumeTicket {
-	t := resumeTicket{V: resumeV, ID: c.id, Account: c.account, Caps: c.caps.Load()}
+	t := resumeTicket{V: resumeV, ID: c.id, Account: c.account, Caps: c.caps.Load(), People: c.peopleOn.Load()}
 	if !c.srv.draining.Load() {
 		// This node goes on serving: it goes on listing the connection
 		// too, and counts it present elsewhere from before it leaves the
@@ -400,6 +401,8 @@ func (c *client) resume(token []byte) bool {
 
 	c.id, c.account, c.nick = t.ID, t.Account, t.Account
 	c.caps.Store(t.Caps)
+	c.peopleOn.Store(t.People)
+	c.loadMutes(ctx) // before its channels and conversations catch it up
 	c.gotUser, c.registered, c.net = true, true, n
 	// No conversation delivers to it until that conversation has been
 	// read back (resumeDMs).

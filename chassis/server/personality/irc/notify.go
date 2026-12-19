@@ -100,6 +100,11 @@ func (c *client) notifyFacts(kind, convID, msgID string, at time.Time, text stri
 // that tells people who are on usually waits a little first, and asks the
 // read marker.
 func (c *client) runNotify(ctx context.Context, target string, base map[string]any, on bool) {
+	// Not for someone who would rather not hear the sender (people.go). A
+	// newcomer's first line comes before its connection has a network.
+	if sender, _ := base["account"].(string); c.srv.network(c.rc.Tenant).mutedBy(ctx, target, sender) {
+		return
+	}
 	facts := maps.Clone(base)
 	facts["target"] = target
 	facts["on"] = on

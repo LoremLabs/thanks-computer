@@ -103,6 +103,9 @@ const (
 	frameDM     = "dm"
 	frameMark   = "mark"
 	frameInvite = "invite" // an invitation to a private room, for the invitee's connections
+	// framePeople says Acct made Target, a nick, Type: STAR, MUTE or CLEAR
+	// (people.go).
+	framePeople = "people"
 	// frameSurface says Acct began sharing a screen with the room Chan,
 	// generation Gen, or (Gone) stopped: for the room's members here.
 	frameSurface = "surface"
