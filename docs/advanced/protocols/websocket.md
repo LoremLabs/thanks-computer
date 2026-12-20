@@ -483,6 +483,19 @@ one as it ends, with `src = "surface"`, `stack = <app>/surface/<verb>`
 and the bytes it moved, priced per MiB as a TCP stream's are. One that
 moved nothing writes none.
 
+**Metrics.** Each node reports, on its OpenTelemetry meter, counts and
+sizes only: never an account, a room or a tenant
+(`chassis/surface/metrics.go`).
+
+| Metric | What it counts |
+|---|---|
+| `chassis.surface.shares` | Shares published from the node, now |
+| `chassis.surface.mirrors` | Shares published on another node and watched on this one, now |
+| `chassis.surface.watchers` | Connections watching a share on the node, now |
+| `chassis.surface.bytes_in` | Bytes of frames publishers sent the node |
+| `chassis.surface.bytes_out` | Bytes given to watchers on the node |
+| `chassis.surface.relay.messages`, `chassis.surface.relay.bytes` | Sent to and taken from other nodes, by `surface.direction`; bytes are the messages' bodies, without the relay's own headers |
+
 **Several nodes** is `--surface-relay`, which names a registered relay
 backend (the hosted build: `nats`) and needs a shared `--kvstore`
 (redis), where the directory of shares is (namespace `_txc.surface`). A

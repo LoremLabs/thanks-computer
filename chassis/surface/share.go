@@ -231,6 +231,7 @@ func (s *share) publish(p []byte) error {
 		return fmt.Errorf("surface: %s", why)
 	}
 	s.tokens -= float64(len(p))
+	s.hub.met.bytesIn.Add(int64(len(p)))
 	if sealed {
 		s.v2 = true
 		s.fanoutSealedLocked(p)
@@ -651,6 +652,7 @@ func (w *Sub) ReadFrame() (bool, []byte, error) {
 		default:
 		}
 		if f, ok := w.q.pop(); ok {
+			w.s.hub.met.bytesOut.Add(int64(len(f.data)))
 			return f.text, f.data, nil
 		}
 		select {

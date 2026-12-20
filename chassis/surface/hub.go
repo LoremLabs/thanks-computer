@@ -169,6 +169,8 @@ type Hub struct {
 	spent    map[string]*spent   // by tenant and account: bytes published today
 	dropDays map[string]*dropDay // by tenant and account: drops asked for today
 
+	met meters // what it moves (metrics.go)
+
 	stop chan struct{}
 	wg   sync.WaitGroup
 }

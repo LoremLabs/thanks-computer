@@ -2963,6 +2963,9 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		surfaceLim.MaxAge = d
 	}
 	pu.Surface = surface.New(kvstore.New(kv, 0, 0), resolveUsageNodeID(conf.Fqdn), surfaceLim, logger)
+	if mc != nil {
+		pu.Surface.Measure(mc.Meter)
+	}
 	// Files dropped into a shared screen (--surface-drops): kept beside the
 	// share, by URLs the hub gives its publisher. On this node's disk, the
 	// web head takes and serves them; anywhere else, the backend does.

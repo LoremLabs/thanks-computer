@@ -112,6 +112,8 @@ func (h *Hub) send(node string, m Message) {
 		return
 	}
 	m.From = h.node
+	h.met.relayOut.Add(1)
+	h.met.relayOutB.Add(int64(len(m.Data)))
 	r.Send(node, m)
 }
 
@@ -171,6 +173,8 @@ func (h *Hub) mirrorOf(ctx context.Context, g Grant) (*share, error) {
 
 // deliver takes a message from another node's hub.
 func (h *Hub) deliver(m Message) {
+	h.met.relayIn.Add(1)
+	h.met.relayInB.Add(int64(len(m.Data)))
 	k := m.Tenant + "\x00" + m.Share
 	h.mu.Lock()
 	local, mirror := h.byID[k], h.mirrors[k]
