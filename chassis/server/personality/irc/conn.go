@@ -136,6 +136,11 @@ type client struct {
 	how      string              // how it ended, as the metrics count it (metrics.go)
 	pingSent bool
 
+	// The allowance of cards (surface_self.go): how many may be sent now,
+	// as of cardAt, when one last was.
+	cardLeft float64
+	cardAt   time.Time
+
 	// slow: the send queue filled, and the connection was dropped for it.
 	slow atomic.Bool
 }

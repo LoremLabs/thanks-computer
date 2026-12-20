@@ -70,6 +70,11 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 	if verb == "LIST" && !self {
 		return c.surfaceList(param(m, 1))
 	}
+	if verb == "CARD" && self {
+		// Not a request for anything, so not counted with them (Ask):
+		// it has an allowance of its own (surface_self.go).
+		return c.surfaceSelfCard(param(m, 2), param(m, 3), param(m, 4))
+	}
 	if verb != "SHARE" && verb != "WATCH" && verb != "LIST" {
 		if verb == "" {
 			c.fail("SURFACE", "NEED_MORE_PARAMS", "Missing parameters")

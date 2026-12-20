@@ -96,6 +96,9 @@ type frame struct {
 	Gone bool     `json:"gone,omitempty"` // the connection ended
 	Why  string   `json:"why,omitempty"`  // a PART or QUIT reason
 	Kick bool     `json:"kk,omitempty"`   // taken out of a room, which its log says
+
+	// card: a screen's card (surface_self.go), for the machine Target
+	Card string `json:"cd,omitempty"`
 }
 
 const (
@@ -109,7 +112,11 @@ const (
 	// frameSurface says Acct began sharing a screen with the room Chan,
 	// generation Gen, or (Gone) stopped: for the room's members here.
 	frameSurface = "surface"
-	frameConn    = "conn"
+	// frameCard is the card Card, for the machine Target, of the screen
+	// Acct shares with itself as Chan ("@" and its id): for Acct's
+	// connections here.
+	frameCard = "card"
+	frameConn = "conn"
 	// frameSync asks the other nodes to read the sender's snapshot again:
 	// it is back after its lease ran out, and they may have dropped it.
 	frameSync = "sync"

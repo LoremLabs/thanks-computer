@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -403,6 +404,11 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 	case frameSurface:
 		if fr.Acct != "" && fr.Chan != "" {
 			n.surfaceShared(fr.Chan, fr.Gen, fr.Acct, !fr.Gone)
+		}
+	case frameCard:
+		id := strings.TrimPrefix(fr.Chan, selfMark)
+		if fr.Acct != "" && isSelfRoom(fr.Chan) && surfaceSelfID.MatchString(id) && cardMachine.MatchString(fr.Target) && cardText.MatchString(fr.Card) {
+			n.surfaceSelfCard(fr.Acct, id, fr.Target, fr.Card)
 		}
 	case frameConn:
 		if fr.Conn != nil {

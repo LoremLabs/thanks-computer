@@ -2,6 +2,8 @@ package irc
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -258,6 +260,11 @@ func TestSurfaceSelfAcrossNodes(t *testing.T) {
 	if wg, err := hubB.Grants().Redeem(ctx, "t1", wt); err != nil || wg.Of != "alice" || wg.Room != "@"+selfID {
 		t.Fatalf("the ticket on the other node granted %+v, %v", wg, err)
 	}
+	// A card is told on the other node too, by the relay.
+	desk.send("SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA")
+	desk.expect("SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA")
+	laptop.expect("SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA")
+	bob.quiet()
 	_ = pub.Close()
 	laptop.expect("SURFACE STOPPED @ " + selfID)
 	bob.quiet()
@@ -287,4 +294,128 @@ func TestSurfaceSelfAcrossNodes(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	_ = pub.Close()
+}
+
+// cardFor is a machine's id, as a card names the one it is sealed for.
+const cardFor = "00112233445566ff"
+
+// TestSurfaceSelfCard — a screen shared with one's own account carries a
+// card for each of the account's machines: told to the account's
+// connections and nobody else's, kept for the list, gone with the share.
+// The server reads none of it, and asks no rules; a connection may send
+// only so many, and a share carries only so many.
+func TestSurfaceSelfCard(t *testing.T) {
+	h := newHarness(t, nil)
+	h.setRules(selfRules)
+	desk, laptop, bob := h.dialTo(h.srv, "desk"), h.dialTo(h.srv, "laptop"), h.dialTo(h.srv, "bob")
+	desk.signIn("alice", h.token("a", "chat-app"))
+	laptop.signIn("alice", h.token("a", "chat-app"))
+	bob.signIn("bob", h.token("b", "chat-app"))
+	hub := withSelf(h, h.srv)
+	ctx := context.Background()
+	grant := surface.Grant{Tenant: "t1", Room: "@" + selfID, Account: "alice", Verb: surface.VerbShare}
+
+	// Of no share, or a malformed one: refused.
+	for ask, want := range map[string]string{
+		"CARD @ " + selfID + " " + cardFor + " c2FpZA": "FAIL SURFACE NOT_SHARING CARD @ " + selfID,
+		"CARD @ " + selfID:                                                  "FAIL SURFACE INVALID_PARAMS CARD",
+		"CARD @ " + selfID + " laptop c2FpZA":                               "FAIL SURFACE INVALID_PARAMS CARD",
+		"CARD @ " + selfID + " " + cardFor + " not+base64url":               "FAIL SURFACE INVALID_PARAMS CARD",
+		"CARD @ desk " + cardFor + " c2FpZA":                                "FAIL SURFACE INVALID_PARAMS CARD",
+		"CARD @ " + selfID + " " + cardFor + " " + strings.Repeat("a", 401): "FAIL SURFACE INVALID_PARAMS CARD",
+	} {
+		desk.send("SURFACE " + ask)
+		desk.expect(want)
+	}
+	rulesAsked := len(h.eventsWith("SURFACE"))
+
+	pub, err := hub.Share(ctx, grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk.expect("SURFACE SHARING @ " + selfID)
+	laptop.expect("SURFACE SHARING @ " + selfID)
+
+	// Told at once to the account's connections, and nobody else.
+	desk.send("SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA")
+	desk.expect("SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA")
+	laptop.expect("SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA")
+	bob.quiet()
+	// The same again is nothing new.
+	desk.send("SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA")
+	laptop.quiet()
+	// Someone else can't give it one: it isn't theirs.
+	bob.send("SURFACE CARD @ " + selfID + " " + cardFor + " YmFk")
+	bob.expect("FAIL SURFACE NOT_SHARING CARD @ " + selfID)
+	laptop.quiet()
+	if n := len(h.eventsWith("SURFACE")); n != rulesAsked {
+		t.Fatalf("the rules were asked of a card: %d runs, was %d", n, rulesAsked)
+	}
+
+	// The list has it, after the share it is of, for someone who has just
+	// come; and the card changed is the card listed.
+	desk.send("SURFACE CARD @ " + selfID + " " + cardFor + " bmV3")
+	laptop.expect("SURFACE CARD @ " + selfID + " " + cardFor + " bmV3")
+	laptop.send("SURFACE LIST @")
+	laptop.expect("SURFACE SHARING @ " + selfID)
+	laptop.expect("SURFACE CARD @ " + selfID + " " + cardFor + " bmV3")
+	laptop.expect("SURFACE END @")
+	bob.send("SURFACE LIST @")
+	bob.expect("SURFACE END @", "CARD")
+
+	// A share carries cards for so many machines.
+	for i := range maxCardMachines - 1 {
+		m := fmt.Sprintf("%016x", i)
+		desk.send("SURFACE CARD @ " + selfID + " " + m + " c2FpZA")
+		desk.expect("SURFACE CARD @ " + selfID + " " + m + " c2FpZA")
+	}
+	desk.send("SURFACE CARD @ " + selfID + " ffffffffffffffff c2FpZA")
+	desk.expect("FAIL SURFACE LIMIT CARD @ " + selfID)
+
+	// A connection sends only so many at once.
+	tooMany := false
+	for range cardBurst + 1 {
+		laptop.send("SURFACE CARD @ " + selfID + " " + cardFor + " bmV3")
+	}
+	laptop.send("PING done")
+	for {
+		l := laptop.expect(" ")
+		if strings.Contains(l, "FAIL SURFACE TOO_MANY CARD") {
+			tooMany = true
+		}
+		if strings.Contains(l, "PONG") {
+			break
+		}
+	}
+	if !tooMany {
+		t.Fatal("a connection sent more cards than its allowance")
+	}
+
+	// Gone with the share: shared again under the same id, it has none.
+	_ = pub.Close()
+	laptop.expect("SURFACE STOPPED @ " + selfID)
+	if pub, err = hub.Share(ctx, grant); err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+	laptop.expect("SURFACE SHARING @ " + selfID)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		laptop.send("SURFACE LIST @")
+		var got []string
+		for {
+			l := laptop.expect(" SURFACE ")
+			if strings.HasSuffix(l, "SURFACE END @") {
+				break
+			}
+			got = append(got, l[strings.Index(l, "SURFACE "):])
+		}
+		if equal(got, []string{"SURFACE SHARING @ " + selfID}) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the list is %q: the share's cards outlived it", got)
+		}
+		time.Sleep(20 * time.Millisecond) // the record is written after the telling
+	}
 }

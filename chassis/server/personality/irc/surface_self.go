@@ -21,11 +21,15 @@ import (
 //	SURFACE SHARE @ id      publish this screen to your own account
 //	SURFACE WATCH @ id      watch the one your account publishes as id
 //	SURFACE LIST @          which your account is publishing now
+//	SURFACE CARD @ id machine card
+//	                        what the screen id says of itself, sealed for
+//	                        one of your machines (below)
 //
 // answered, and told, the same way, to this account's connections only:
 //
 //	SURFACE TICKET @ share|watch id token seconds
 //	SURFACE SHARING @ id
+//	SURFACE CARD @ id machine card
 //	SURFACE STOPPED @ id
 //	SURFACE END @
 //
@@ -44,6 +48,32 @@ import (
 //
 // It is off unless the node says so (--surface-self) and the tenant's
 // rules allow a SURFACE asked with self set.
+
+// A card (pause docs/0032) is what a screen shared with one's own account
+// says of itself to the account's other machines: what runs there, and
+// how it is. The pause sharing it seals one for each of its owner's
+// machines, named by the machine's id, and nobody else can read it, this
+// server included. Here it is carried and kept, never read: told at once
+// to the account's connections, kept beside the share's id, told again
+// after SHARING in LIST, and dropped when the share ends.
+//
+// It isn't a request for anything, so no rules are run and it doesn't
+// count against the asks for tickets (Ask). A connection has an allowance
+// of its own (cardBurst, then cardsPerSecond), for a share its account
+// holds now, of at most maxCardMachines machines a share. A pause sends a
+// card for each machine, at most every 5 seconds: the allowance keeps up
+// with that for as many machines as a share may have.
+
+var (
+	cardMachine = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	cardText    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,400}$`) // base64url, unpadded
+)
+
+const (
+	maxCardMachines = 8
+	cardBurst       = 16
+	cardsPerSecond  = 2
+)
 
 // selfMark is what stands where a room's name would: your own account.
 const selfMark = "@"
@@ -133,6 +163,15 @@ func (c *client) surfaceSelf(verb, id string) error {
 // each before it is told of, and one that is gone is dropped.
 type selfShares struct {
 	IDs map[string]int64 `json:"ids,omitempty"`
+	// Cards is each share's cards, by its id and then the machine each is
+	// sealed for.
+	Cards map[string]map[string]string `json:"cards,omitempty"`
+}
+
+// drop forgets the share id, and its cards.
+func (d *selfShares) drop(id string) {
+	delete(d.IDs, id)
+	delete(d.Cards, id)
 }
 
 // selfSharesTTL is how long the record outlives its last change. Longer
@@ -141,8 +180,9 @@ const selfSharesTTL = 7 * 24 * time.Hour
 
 func selfSharesKey(account string) string { return "surface-self." + account }
 
-// editSelfShares changes an account's record by compare-and-swap.
-func (s *server) editSelfShares(ctx context.Context, tenant, account string, edit func(map[string]int64) bool) error {
+// editSelfShares changes an account's record by compare-and-swap: edit
+// reports whether it changed anything.
+func (s *server) editSelfShares(ctx context.Context, tenant, account string, edit func(*selfShares) bool) error {
 	key := selfSharesKey(account)
 	for range 5 {
 		raw, found, err := s.kv.Get(ctx, tenant, clusterNS, key)
@@ -156,7 +196,7 @@ func (s *server) editSelfShares(ctx context.Context, tenant, account string, edi
 		if d.IDs == nil {
 			d.IDs = map[string]int64{}
 		}
-		if !edit(d.IDs) {
+		if !edit(&d) {
 			return nil
 		}
 		b, _ := json.Marshal(d)
@@ -193,13 +233,23 @@ func (g surfaceGrants) selfShared(grant surface.Grant, on bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		at := s.now().Unix()
-		err := s.editSelfShares(ctx, grant.Tenant, grant.Account, func(ids map[string]int64) bool {
-			_, had := ids[id]
+		// Begun again under the same id (a pause keeps one for its run)
+		// by the time this ending is written: these two writes may be
+		// made in either order, so the id stays, for the share that is
+		// up, and only the cards of the one that ended go.
+		again := false
+		if !on && s.surf != nil {
+			again, _ = s.surf.Sharing(ctx, grant.Tenant, grant.Room, 0, grant.Account)
+		}
+		err := s.editSelfShares(ctx, grant.Tenant, grant.Account, func(d *selfShares) bool {
+			_, had := d.IDs[id]
 			switch {
 			case on && !had:
-				ids[id] = at
-			case !on && had:
-				delete(ids, id)
+				d.IDs[id] = at
+			case !on && again && d.Cards[id] != nil:
+				delete(d.Cards, id)
+			case !on && !again && (had || d.Cards[id] != nil):
+				d.drop(id)
 			default:
 				return false
 			}
@@ -261,6 +311,14 @@ func (c *client) surfaceSelfList() error {
 		}
 		if on {
 			c.send(nil, c.host, "SURFACE", "SHARING", selfMark, id)
+			machines := make([]string, 0, len(d.Cards[id]))
+			for m := range d.Cards[id] {
+				machines = append(machines, m)
+			}
+			sort.Strings(machines)
+			for _, m := range machines {
+				c.send(nil, c.host, "SURFACE", "CARD", selfMark, id, m, d.Cards[id][m])
+			}
 		} else {
 			gone = append(gone, id)
 		}
@@ -270,11 +328,11 @@ func (c *client) surfaceSelfList() error {
 		// Ended with nobody to say so: their node went. Dropped, unless
 		// one has begun again since it was read.
 		began := d.IDs
-		_ = c.srv.editSelfShares(c.ctx, c.net.tenant, c.account, func(ids map[string]int64) bool {
+		_ = c.srv.editSelfShares(c.ctx, c.net.tenant, c.account, func(d *selfShares) bool {
 			changed := false
 			for _, id := range gone {
-				if at, had := ids[id]; had && at == began[id] {
-					delete(ids, id)
+				if at, had := d.IDs[id]; had && at == began[id] {
+					d.drop(id)
 					changed = true
 				}
 			}
@@ -282,4 +340,97 @@ func (c *client) surfaceSelfList() error {
 		})
 	}
 	return nil
+}
+
+// surfaceSelfCard is SURFACE CARD @ id machine card: the screen id's card
+// for machine, kept and told to the account's connections.
+func (c *client) surfaceSelfCard(id, machine, card string) error {
+	hub := c.srv.surf
+	if hub == nil || !hub.Self() {
+		c.fail("SURFACE", "UNAVAILABLE", "CARD", "Screens can't be shared with your own account on this server")
+		return nil
+	}
+	if !surfaceSelfID.MatchString(id) || !cardMachine.MatchString(machine) || !cardText.MatchString(card) {
+		c.fail("SURFACE", "INVALID_PARAMS", "CARD", "Which screen, for which machine?")
+		return nil
+	}
+	if !c.cardAllowed() {
+		c.fail("SURFACE", "TOO_MANY", "CARD", selfMark, "Too many cards; try again in a moment")
+		return nil
+	}
+	busy := func() { c.fail("SURFACE", "TEMPORARILY_UNAVAILABLE", "CARD", selfMark, "Nothing changed; try again") }
+	sharing, err := hub.Sharing(c.ctx, c.net.tenant, selfRoom(id), 0, c.account)
+	if err != nil {
+		c.log.Warn("irc: reading a share", zap.String("err", err.Error()))
+		busy()
+		return nil
+	}
+	if !sharing {
+		c.fail("SURFACE", "NOT_SHARING", "CARD", selfMark, id, "That screen isn't shared")
+		return nil
+	}
+	full, same := false, false
+	err = c.srv.editSelfShares(c.ctx, c.net.tenant, c.account, func(d *selfShares) bool {
+		cards := d.Cards[id]
+		if _, had := cards[machine]; !had && len(cards) >= maxCardMachines {
+			full = true
+			return false
+		}
+		if cards[machine] == card {
+			same = true
+			return false
+		}
+		if d.Cards == nil {
+			d.Cards = map[string]map[string]string{}
+		}
+		if cards == nil {
+			cards = map[string]string{}
+			d.Cards[id] = cards
+		}
+		cards[machine] = card
+		return true
+	})
+	switch {
+	case err != nil:
+		c.log.Warn("irc: keeping a card", zap.String("err", err.Error()))
+		busy()
+		return nil
+	case full:
+		c.fail("SURFACE", "LIMIT", "CARD", selfMark, id, "A screen can carry cards for only "+strconv.Itoa(maxCardMachines)+" machines")
+		return nil
+	case same:
+		return nil // told already
+	}
+	c.net.surfaceSelfCard(c.account, id, machine, card)
+	if cl := c.srv.cl; cl != nil {
+		b, _ := json.Marshal(frame{Kind: frameCard, Inst: cl.inst, Chan: selfRoom(id), Acct: c.account, Target: machine, Card: card})
+		cl.relay.Publish(c.net.tenant, b)
+	}
+	return nil
+}
+
+// cardAllowed spends one of the connection's allowance of cards: cardBurst
+// at once, and cardsPerSecond more each second after. Only the connection's own
+// goroutine, reading its lines, calls it.
+func (c *client) cardAllowed() bool {
+	now := c.srv.now()
+	if c.cardAt.IsZero() {
+		c.cardLeft = cardBurst
+	} else {
+		c.cardLeft = min(cardBurst, c.cardLeft+now.Sub(c.cardAt).Seconds()*cardsPerSecond)
+	}
+	c.cardAt = now
+	if c.cardLeft < 1 {
+		return false
+	}
+	c.cardLeft--
+	return true
+}
+
+// surfaceSelfCard tells account's connections here the card for machine
+// of the screen id.
+func (n *network) surfaceSelfCard(account, id, machine, card string) {
+	for _, c := range n.clientsOf(account) {
+		c.send(nil, c.host, "SURFACE", "CARD", selfMark, id, machine, card)
+	}
 }
