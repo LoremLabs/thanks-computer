@@ -381,6 +381,27 @@ byte 1   kind bits: 0x01 full screen | 0x02 its first part | 0x04 its last | 0x0
 What is sealed, how, and what that does and doesn't protect is the
 client's to say.
 
+**In one of the network's channels**
+(`chassis/server/personality/irc/surface_chan.go`). A channel that is no
+room, which anyone the tenant's rules let in may join, can have screens
+shared in it too. It is asked for and told as a room's is, by the
+channel's name (`SURFACE SHARE #lobby`, `WATCH #lobby <nick>`,
+`LIST #lobby`), by a connection that has joined the channel.
+
+- The rules are asked with `room` false and `sharers`, how many others
+  are sharing there now, so they say which channels, and how many at
+  once. A set of rules that allows `SURFACE` only where `room` is true
+  refuses it.
+- A channel has no record of who is in it. So whoever may join it may
+  share and watch there for as long as a grant lasts, nobody is removed
+  from it, and leaving it ends nothing.
+- The ticket names the room `+` and the channel's folded name, which no
+  room can be called, so the hub carries it as any other.
+- Who is sharing there is kept in a record of its own
+  (`surface-chan.<channel>`), since there is no list of members to ask
+  about one by one. It is a hint: `LIST`, and the count the rules are
+  told, ask the hub about each name in it, and drop those that are gone.
+
 **With yourself** (`--surface-self`, off by default;
 `chassis/server/personality/irc/surface_self.go`). An account may share
 a screen with its own other connections and nobody else. It is asked for

@@ -103,6 +103,11 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 		}
 		return c.surfaceSelf(verb, param(m, 2))
 	}
+	if ch := c.openChannel(param(m, 1)); ch != nil {
+		// One of the network's own channels, which the connection is in:
+		// not a room, and asked of the rules as that (surface_chan.go).
+		return c.surfaceChan(verb, ch, param(m, 2))
+	}
 	doc, ok := c.roomFor("SURFACE", verb, param(m, 1))
 	if !ok {
 		return nil
@@ -192,6 +197,9 @@ func (c *client) surfaceList(name string) error {
 		c.fail("SURFACE", "TOO_MANY", "LIST", "Too many requests; try again in a few minutes")
 		return nil
 	}
+	if ch := c.openChannel(name); ch != nil {
+		return c.surfaceChanList(ch)
+	}
 	doc, ok := c.roomFor("SURFACE", "LIST", name)
 	if !ok {
 		return nil
@@ -226,6 +234,10 @@ func (g surfaceGrants) Shared(grant surface.Grant, on bool) {
 		g.selfShared(grant, on)
 		return
 	}
+	if isChanRoom(grant.Room) {
+		g.chanShared(grant, on)
+		return
+	}
 	s := g.s
 	if n := s.existing(grant.Tenant); n != nil {
 		n.surfaceShared(grant.Room, grant.Gen, grant.Account, on)
@@ -244,6 +256,11 @@ func (n *network) surfaceShared(folded string, gen int64, account string, on boo
 		// Not a room: the account's own (surface_self.go), told by a node
 		// the share isn't on.
 		n.surfaceSelfShared(account, strings.TrimPrefix(folded, selfMark), on)
+		return
+	}
+	if isChanRoom(folded) {
+		// Nor this: one of the network's channels (surface_chan.go).
+		n.surfaceChanShared(strings.TrimPrefix(folded, chanMark), gen, account, on)
 		return
 	}
 	n.mu.Lock()
@@ -335,6 +352,13 @@ func (g surfaceGrants) memberIn(ctx context.Context, grant surface.Grant) (ok bo
 		hub := g.s.surf
 		return hub != nil && hub.Self() && (grant.Verb != surface.VerbWatch || grant.Of == grant.Account), "", nil
 	}
+	if isChanRoom(grant.Room) {
+		// One of the network's channels: there is no record of who is in
+		// it to read. The rules said this account might, when the ticket
+		// was asked for by a connection in the channel; the grant lasts
+		// its time (Limits.MaxAge) and is asked for again then.
+		return true, "", nil
+	}
 	doc, found, err := g.s.network(grant.Tenant).room(ctx, grant.Room)
 	if err != nil {
 		return false, "", err
@@ -350,6 +374,10 @@ func (g surfaceGrants) Watch(ctx context.Context, grant surface.Grant, gone func
 		// Nobody can be removed from their own account: there is nothing
 		// to watch for. The grant still runs its time (Limits.MaxAge), and
 		// is asked for again then.
+		return func() {}, nil
+	}
+	if isChanRoom(grant.Room) {
+		// Nor from one of the network's channels (surface_chan.go).
 		return func() {}, nil
 	}
 	w := &surfaceWatch{g: grant, gone: gone}
