@@ -621,3 +621,39 @@ func TestStepBodyStaysInsideTheTrace(t *testing.T) {
 		t.Errorf("a body linked out of its step: in %s, out %s, err %v; want the in and no out", got.In, got.Out, err)
 	}
 }
+
+// A rid that isn't a single plain name is never written: no rid names a
+// path outside requests/ or nests one inside it. The rids the readers
+// refuse (validRID) are the ones the sink refuses.
+func TestFileSinkRefusesUnsafeRID(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "traces")
+	s, err := NewFileSink(dir, ModeFull)
+	if err != nil {
+		t.Fatalf("NewFileSink: %v", err)
+	}
+	for _, rid := range []string{"../../escaped", "../escaped", "a/b", "..", ".", "", "has space"} {
+		tr := s.Begin(RequestInfo{RID: rid, Src: "http", StartedAt: time.Now(), Payload: []byte(`{}`)})
+		if _, ok := tr.(NoopTracer); !ok {
+			t.Errorf("Begin(%q) = %T, want NoopTracer", rid, tr)
+		}
+		tr.End("ok", "", []byte(`{}`))
+	}
+	for _, p := range []string{
+		filepath.Join(root, "escaped"),
+		filepath.Join(dir, "escaped"),
+		filepath.Join(dir, "requests", "a"),
+		filepath.Join(dir, "in.json"),
+		filepath.Join(dir, "requests", "in.json"),
+	} {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("%s was written", p)
+		}
+	}
+	// A UUID is a plain name, and is still written.
+	tr := s.Begin(RequestInfo{RID: "23724486-93ad-490b-80b7-9d689c337006", Src: "http", StartedAt: time.Now(), Payload: []byte(`{}`)})
+	tr.End("ok", "", []byte(`{}`))
+	if _, err := os.Stat(filepath.Join(dir, "requests", "23724486-93ad-490b-80b7-9d689c337006", "in.json")); err != nil {
+		t.Errorf("a plain rid was not written: %v", err)
+	}
+}

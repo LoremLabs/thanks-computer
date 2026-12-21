@@ -48,20 +48,20 @@ func TestLiveRunsRegistry(t *testing.T) {
 	}
 
 	// Another tenant's run is not reachable by rid.
-	if r.Abort("acme", "rid-c", "me", "") {
+	if r.Abort("acme", "rid-c", "me", "") != 0 {
 		t.Fatal("Abort across tenants succeeded")
 	}
 	if ctxC.Err() != nil {
 		t.Fatal("rid-c was cancelled by a foreign abort")
 	}
 	// An unknown rid.
-	if r.Abort("acme", "rid-zzz", "me", "") {
+	if r.Abort("acme", "rid-zzz", "me", "") != 0 {
 		t.Fatal("Abort of an unknown rid succeeded")
 	}
 
 	// By rid: the context ends with the AbortError as its cause.
-	if !r.Abort("acme", "rid-a", "matt", "closed the tab") {
-		t.Fatal("Abort(rid-a) = false")
+	if r.Abort("acme", "rid-a", "matt", "closed the tab") != 1 {
+		t.Fatal("Abort(rid-a) != 1")
 	}
 	select {
 	case <-ctxA.Done():
@@ -86,8 +86,8 @@ func TestLiveRunsRegistry(t *testing.T) {
 	if got := r.List("acme"); got[0].AbortedBy != "matt" {
 		t.Errorf("aborted run not marked: %+v", got[0])
 	}
-	if !r.Abort("acme", "rid-a", "someone-else", "") {
-		t.Error("second Abort = false")
+	if r.Abort("acme", "rid-a", "someone-else", "") != 1 {
+		t.Error("second Abort != 1")
 	}
 	if ab, _ := AbortCause(ctxA); ab.By != "matt" {
 		t.Errorf("second abort rewrote the cause: %+v", ab)
@@ -125,7 +125,7 @@ func TestLiveRunsRegistry(t *testing.T) {
 	var none *LiveRuns
 	ctx, done := none.Register(context.Background(), "x", "http")
 	done()
-	if ctx == nil || none.Count() != 0 || none.Abort("", "x", "", "") || none.AbortStack("", "s", "", "") != 0 || len(none.List("")) != 0 {
+	if ctx == nil || none.Count() != 0 || none.Abort("", "x", "", "") != 0 || none.AbortStack("", "s", "", "") != 0 || len(none.List("")) != 0 {
 		t.Error("nil registry is not inert")
 	}
 }
@@ -167,7 +167,7 @@ func TestRunAbortedWhileOpInFlight(t *testing.T) {
 	if len(runs) != 1 || runs[0].RID != "rid-1" || runs[0].Stage != "abtest/0" || runs[0].Stack != "abtest" {
 		t.Fatalf("List(acme) = %+v", runs)
 	}
-	if !pu.Live.Abort("acme", "rid-1", "matt", "test") {
+	if pu.Live.Abort("acme", "rid-1", "matt", "test") != 1 {
 		t.Fatal("Abort = false")
 	}
 
@@ -212,7 +212,7 @@ func TestLiveRunsAttach(t *testing.T) {
 	if got := r.List("acme"); len(got) != 1 || got[0].RID != "rid-1" || got[0].Stage != "loop/500" {
 		t.Fatalf("after the request returned: %+v", got)
 	}
-	if !r.Abort("acme", "rid-1", "matt", "stop") {
+	if r.Abort("acme", "rid-1", "matt", "stop") != 1 {
 		t.Fatal("Abort = false")
 	}
 	if workCtx.Err() == nil || reqCtx.Err() == nil {
@@ -239,5 +239,77 @@ func TestLiveRunsAttach(t *testing.T) {
 	defer done3()
 	if ctx3.Err() == nil || ctx2.Err() == nil {
 		t.Fatal("late attachment to an aborted run is not cancelled")
+	}
+}
+
+// A run named by the request id its client sent: the client's id is a label
+// beside the rid, listed with the run, and an abort by it ends every run of
+// the tenant whose client sent it — never another tenant's.
+func TestLiveRunsAbortByClientRequestID(t *testing.T) {
+	r := NewLiveRuns()
+	named := WithClientRequestID(context.Background(), "job-42")
+	ctxA, doneA := r.Register(named, "rid-a", "http")
+	ctxB, doneB := r.Register(named, "rid-b", "http")
+	ctxC, doneC := r.Register(named, "rid-c", "http")
+	ctxD, doneD := r.Register(context.Background(), "rid-d", "http")
+	defer doneA()
+	defer doneB()
+	defer doneC()
+	defer doneD()
+	WithTenant(ctxA, "acme")
+	WithTenant(ctxB, "acme")
+	WithTenant(ctxC, "other")
+	WithTenant(ctxD, "acme")
+
+	acme := r.List("acme")
+	if len(acme) != 3 {
+		t.Fatalf("List(acme) = %+v", acme)
+	}
+	for _, lr := range acme {
+		want := "job-42"
+		if lr.RID == "rid-d" {
+			want = ""
+		}
+		if lr.ClientRequestID != want {
+			t.Errorf("%s: ClientRequestID = %q, want %q", lr.RID, lr.ClientRequestID, want)
+		}
+	}
+
+	if n := r.Abort("acme", "job-42", "matt", ""); n != 2 {
+		t.Fatalf("Abort(job-42) = %d, want 2 (rid-a, rid-b)", n)
+	}
+	for name, ctx := range map[string]context.Context{"rid-a": ctxA, "rid-b": ctxB} {
+		if _, ok := AbortCause(ctx); !ok {
+			t.Errorf("%s not aborted", name)
+		}
+	}
+	if ctxC.Err() != nil {
+		t.Error("another tenant's run with the same client id was aborted")
+	}
+	if ctxD.Err() != nil {
+		t.Error("a run with no client id was aborted")
+	}
+	// The rid still names a run.
+	if n := r.Abort("acme", "rid-d", "matt", ""); n != 1 {
+		t.Errorf("Abort(rid-d) = %d, want 1", n)
+	}
+}
+
+// Only an id of a rid's shape is recorded: it has to fit in a URL path
+// segment to be aborted by, and nothing else of the client's rides along.
+func TestWithClientRequestID(t *testing.T) {
+	for in, want := range map[string]string{
+		"23724486-93ad-490b-80b7-9d689c337006": "23724486-93ad-490b-80b7-9d689c337006",
+		"  job_42  ":                           "job_42",
+		"":                                     "",
+		"../../escaped":                        "",
+		"a/b":                                  "",
+		"has space":                            "",
+		strings.Repeat("x", 128):               strings.Repeat("x", 128),
+		strings.Repeat("x", 129):               "",
+	} {
+		if got := ClientRequestID(WithClientRequestID(context.Background(), in)); got != want {
+			t.Errorf("WithClientRequestID(%q) recorded %q, want %q", in, got, want)
+		}
 	}
 }

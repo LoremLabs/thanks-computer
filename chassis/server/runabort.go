@@ -66,8 +66,9 @@ func runAbort(ctx context.Context, live *processor.LiveRuns, _ []byte) (event.Pa
 		n := live.AbortStack(tenant, stack, by, reason)
 		return identityOK(into, runAbortOut{Aborted: n, Stack: stack}), nil
 	}
-	if !live.Abort(tenant, rid, by, reason) {
+	n := live.Abort(tenant, rid, by, reason)
+	if n == 0 {
 		return identityErr(into, "run", "not_live", "no run "+rid+" is in flight on this chassis"), nil
 	}
-	return identityOK(into, runAbortOut{Aborted: 1, RID: rid}), nil
+	return identityOK(into, runAbortOut{Aborted: n, RID: rid}), nil
 }

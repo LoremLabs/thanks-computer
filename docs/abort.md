@@ -35,13 +35,23 @@ first, then asks — that is what the builtin is for (below).
 ## Naming a run
 
 Every run has a rid: the request id its inlet gave it, the one the trace
-and the usage line carry and `@rid` reads in a rule. An HTTP inlet takes
-it from an `x-request-id` header when the client sends one, so a client
-that may want to abort what it started can choose the name in advance.
+and the usage line carry and `@rid` reads in a rule. The chassis always
+makes the rid itself, and an HTTP client gets it back in the answer's
+`X-Request-ID`.
+
+A client that may want to abort what it started can choose a name in
+advance. It sends an `X-Request-ID` header, and the run keeps that id
+beside its rid. `txco abort <that id>` then reaches the run, and so does
+the admin API or `txco://run/abort WITH rid = <that id>`. The id must be
+letters, digits, `-` and `_`, up to 128 characters (a UUID fits); an id
+of another shape isn't kept. A client's id is not unique, so runs of the
+tenant whose clients sent the same id are aborted together. Another
+tenant's runs are never reached.
 
 `txco runs` lists the tenant's runs in flight on the chassis — rid, inlet,
 the stack the run was routed into, the scope it is in now, how long it has
-been running — and `txco abort <rid>` ends one. `txco abort --stack <name>`
+been running, and the client's id when it sent one — and `txco abort <rid>`
+ends one. `txco abort --stack <name>`
 ends every live run that entered at the stack or is in one of its scopes
 now; to keep new runs from starting as well, deactivate the stack first.
 Both take `--reason`, which lands in the trace and the chassis log.
@@ -62,7 +72,7 @@ EXEC "txco://run/abort"
   WITH rid = ._run.dispatch_rid, reason = "stopped by the owner", into = "_abort"
 ```
 
-`_abort = {aborted: 1, rid}`, or `_abort.error.{code, message}`. `WITH stack
+`_abort = {aborted: <n>, rid}`, or `_abort.error.{code, message}`. `WITH stack
 = "<name>"` ends every live run of the stack instead. The calling tenant's
 runs only; a run may abort itself. This is how an application builds its
 own stop with its own bookkeeping first: record that the run was stopped

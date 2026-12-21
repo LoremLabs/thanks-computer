@@ -132,10 +132,9 @@ func (g *Gateway) HandleCountTokens(w http.ResponseWriter, r *http.Request) {
 // forwards the request untouched and unrecorded.
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, runPolicy bool) {
 	start := time.Now()
-	rid := r.Header.Get("x-request-id")
-	if rid == "" {
-		rid = hxid.NewTimeSort().String()
-	}
+	// The chassis's own rid, never the client's X-Request-ID (see the web
+	// inlet); the client's id rides on the run as a label.
+	rid := hxid.NewTimeSort().String()
 	w.Header().Set("X-Request-ID", rid)
 
 	// 1. Body, capped like the web inlet (the read is pre-admission, so
@@ -207,6 +206,7 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, runPolicy bool) 
 		ctx, cancel := context.WithTimeout(r.Context(), g.maxWait)
 		defer cancel()
 		ctx = context.WithValue(ctx, config.CtxKeyRid, rid)
+		ctx = processor.WithClientRequestID(ctx, r.Header.Get("X-Request-ID"))
 		payload := requestPayload(rid, target.Tenant, target.Verified, r.Host, body, streamRequested, authMode, r.Header)
 		final, runErr := g.runStack(ctx, payload)
 		if runErr != nil {

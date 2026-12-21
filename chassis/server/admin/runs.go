@@ -54,6 +54,9 @@ type liveRunRecord struct {
 	Started   string `json:"started"`
 	AgeMs     int64  `json:"age_ms"`
 	AbortedBy string `json:"aborted_by,omitempty"`
+	// ClientRequestID is the X-Request-ID the run's client sent, when one
+	// did; an abort by it reaches the run.
+	ClientRequestID string `json:"client_request_id,omitempty"`
 }
 
 type listRunsResponse struct {
@@ -90,9 +93,10 @@ func (c *Controller) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		runs = append(runs, liveRunRecord{
 			RID: lr.RID, Tenant: lr.Tenant, Src: lr.Src,
 			Entry: lr.Entry, Stack: lr.Stack, Stage: lr.Stage,
-			Started:   lr.Started.UTC().Format(time.RFC3339Nano),
-			AgeMs:     now.Sub(lr.Started).Milliseconds(),
-			AbortedBy: lr.AbortedBy,
+			Started:         lr.Started.UTC().Format(time.RFC3339Nano),
+			AgeMs:           now.Sub(lr.Started).Milliseconds(),
+			AbortedBy:       lr.AbortedBy,
+			ClientRequestID: lr.ClientRequestID,
 		})
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -111,10 +115,7 @@ func (c *Controller) handleAbortRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "rid_missing", nil)
 		return
 	}
-	n := 0
-	if c.pu.Live.Abort(ac.TenantSlug, rid, by, reason) {
-		n = 1
-	}
+	n := c.pu.Live.Abort(ac.TenantSlug, rid, by, reason)
 	published, perr := c.publishRunAbort(r.Context(), ac, controlevent.RunAbortArtifact{Tenant: ac.TenantSlug, RID: rid, By: by, Reason: reason})
 	if perr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "run_abort_publish", map[string]any{"err": perr.Error(), "aborted_here": n})

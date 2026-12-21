@@ -52,6 +52,12 @@ func (s *FileSink) Close(context.Context) error { return nil }
 // timeline.jsonl. Returns a tracer that's safe for concurrent
 // Step/Event calls; End is expected exactly once.
 func (s *FileSink) Begin(info RequestInfo) RequestTracer {
+	// The rid becomes a directory name: one the readers would refuse
+	// (validRID) is never written, so no rid can name a path outside
+	// requests/ ("../x") or nest one ("a/b").
+	if !validRID.MatchString(info.RID) {
+		return NoopTracer{}
+	}
 	reqDir := filepath.Join(s.Dir, "requests", info.RID)
 	stepsDir := filepath.Join(reqDir, "steps")
 	if err := os.MkdirAll(stepsDir, 0o755); err != nil {

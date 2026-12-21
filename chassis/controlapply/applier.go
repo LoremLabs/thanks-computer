@@ -368,9 +368,7 @@ func (c *Controller) applyOne(ctx context.Context, ev controlevent.Event, cursor
 		n := 0
 		switch {
 		case art.RID != "":
-			if c.pu.Live.Abort(art.Tenant, art.RID, art.By, art.Reason) {
-				n = 1
-			}
+			n = c.pu.Live.Abort(art.Tenant, art.RID, art.By, art.Reason)
 		case art.Stack != "":
 			n = c.pu.Live.AbortStack(art.Tenant, art.Stack, art.By, art.Reason)
 		}

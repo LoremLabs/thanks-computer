@@ -3,7 +3,9 @@ package processor
 import (
 	"context"
 	"errors"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -39,6 +41,7 @@ type LiveRuns struct {
 type liveRun struct {
 	rid     string
 	src     string
+	client  string // the request id its client sent, when one did (WithClientRequestID)
 	started time.Time
 
 	mu      sync.Mutex
@@ -60,6 +63,9 @@ type LiveRun struct {
 	Stack   string    `json:"stack,omitempty"`
 	Stage   string    `json:"stage,omitempty"`
 	Started time.Time `json:"started"`
+	// ClientRequestID is the request id the run's client sent (an HTTP
+	// X-Request-ID), when one did. An abort by it reaches the run.
+	ClientRequestID string `json:"client_request_id,omitempty"`
 	// AbortedBy names who asked for the abort when one is in progress — the
 	// run is still listed until its goroutine returns.
 	AbortedBy string `json:"aborted_by,omitempty"`
@@ -95,17 +101,44 @@ func liveRunFromContext(ctx context.Context) *liveRun {
 	return lr
 }
 
+// ctxKeyClientRequestID carries the request id a run's client sent.
+var ctxKeyClientRequestID = ctxKeyType{name: "client-request-id"}
+
+// validClientRequestID is the shape of an id a client may give its request:
+// the characters a rid is made of, so it fits wherever a rid goes (a URL
+// path segment, `txco abort <id>`). UUIDs, ULIDs and hex ids fit.
+var validClientRequestID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// WithClientRequestID records the request id a run's client sent (an HTTP
+// X-Request-ID), so `txco abort` and txco://run/abort can name the run by
+// it as well as by its rid. A client's id is only a label: the run's rid —
+// its name in the trace, the usage line and `@rid` — is always one the
+// chassis made, since a client can send any id, another run's included.
+// An id of another shape is not recorded.
+func WithClientRequestID(ctx context.Context, id string) context.Context {
+	id = strings.TrimSpace(id)
+	if !validClientRequestID.MatchString(id) {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxKeyClientRequestID, id)
+}
+
+// ClientRequestID is the id WithClientRequestID recorded, or "".
+func ClientRequestID(ctx context.Context) string {
+	id, _ := ctx.Value(ctxKeyClientRequestID).(string)
+	return id
+}
+
 // Register enters a run under its rid and returns the context the run must
 // execute on — cancellable by Abort — and the func that releases the entry
 // when the run returns (call it once; more is a no-op). A second
-// registration of the same rid replaces the first in the registry (an inlet
-// that takes the rid from its client cannot promise uniqueness); the first
+// registration of the same rid replaces the first in the registry; the first
 // run keeps running and releases only itself.
 func (r *LiveRuns) Register(ctx context.Context, rid, src string) (context.Context, func()) {
 	if r == nil || rid == "" {
 		return ctx, func() {}
 	}
-	lr := &liveRun{rid: rid, src: src, started: time.Now()}
+	lr := &liveRun{rid: rid, src: src, client: ClientRequestID(ctx), started: time.Now()}
 	r.mu.Lock()
 	r.runs[rid] = lr
 	r.mu.Unlock()
@@ -127,7 +160,7 @@ func (r *LiveRuns) Attach(ctx context.Context, rid, src string) (context.Context
 	r.mu.Lock()
 	lr := r.runs[rid]
 	if lr == nil {
-		lr = &liveRun{rid: rid, src: src, started: time.Now(), tenant: tenantScope(ctx)}
+		lr = &liveRun{rid: rid, src: src, client: ClientRequestID(ctx), started: time.Now(), tenant: tenantScope(ctx)}
 		r.runs[rid] = lr
 	}
 	r.mu.Unlock()
@@ -204,21 +237,30 @@ func (r *LiveRuns) List(tenant string) []LiveRun {
 	return out
 }
 
-// Abort ends one run: its context is cancelled with the AbortError as the
-// cause. False when no run has the rid, or it belongs to another tenant
-// (an empty tenant matches any). Aborting a run twice is a no-op that
-// still answers true.
-func (r *LiveRuns) Abort(tenant, rid, by, reason string) bool {
-	if r == nil {
-		return false
+// Abort ends the run named id — by its rid, or by the request id its client
+// sent (WithClientRequestID) — and reports how many it ended: its context
+// is cancelled with the AbortError as the cause. Runs whose clients sent
+// the same id end together. Another tenant's run is not matched (an empty
+// tenant matches any). Aborting a run twice is a no-op that still counts.
+func (r *LiveRuns) Abort(tenant, id, by, reason string) int {
+	if r == nil || id == "" {
+		return 0
 	}
 	r.mu.Lock()
-	lr := r.runs[rid]
-	r.mu.Unlock()
-	if lr == nil {
-		return false
+	var named []*liveRun
+	for rid, lr := range r.runs {
+		if rid == id || lr.client == id {
+			named = append(named, lr)
+		}
 	}
-	return lr.abort(tenant, "", by, reason)
+	r.mu.Unlock()
+	n := 0
+	for _, lr := range named {
+		if lr.abort(tenant, "", by, reason) {
+			n++
+		}
+	}
+	return n
 }
 
 // AbortStack ends every live run of a tenant that was routed into the stack
@@ -272,6 +314,7 @@ func (lr *liveRun) snapshot() LiveRun {
 	s := LiveRun{
 		RID: lr.rid, Tenant: lr.tenant, Src: lr.src,
 		Entry: lr.entry, Stack: lr.stack, Stage: lr.stage, Started: lr.started,
+		ClientRequestID: lr.client,
 	}
 	if lr.aborted != nil {
 		s.AbortedBy = lr.aborted.By

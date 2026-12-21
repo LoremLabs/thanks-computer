@@ -20,6 +20,9 @@ type LiveRun struct {
 	Started   string `json:"started"`
 	AgeMs     int64  `json:"age_ms"`
 	AbortedBy string `json:"aborted_by,omitempty"`
+	// ClientRequestID is the X-Request-ID the run's client sent, when one
+	// did; `txco abort <it>` reaches the run.
+	ClientRequestID string `json:"client_request_id,omitempty"`
 }
 
 type listRunsResponse struct {

@@ -213,13 +213,19 @@ func TestPassthroughTransparent(t *testing.T) {
 	if got := gjson.Get(raw, "_txc.llm.completion.effective_request_model").String(); got != "claude-sonnet-4-5" {
 		t.Errorf("completion.effective_request_model = %q", got)
 	}
+	// The request's rid is the chassis's own, never the client's
+	// x-request-id, and the client gets it back in X-Request-ID.
+	rid := rr.Header().Get("X-Request-ID")
+	if rid == "" || rid == "rid-test-1" {
+		t.Errorf("X-Request-ID = %q, want a rid the chassis made", rid)
+	}
 	// The completion envelope runs under its OWN rid — the trace store
 	// keys a run by rid, and sharing the request's rid overwrote the
 	// request-phase trace. Correlation rides _txc.llm.request_id.
-	if got := gjson.Get(raw, "_txc.llm.request_id").String(); got != "rid-test-1" {
-		t.Errorf("completion request_id = %q, want the request rid", got)
+	if got := gjson.Get(raw, "_txc.llm.request_id").String(); got != rid {
+		t.Errorf("completion request_id = %q, want the request rid %q", got, rid)
 	}
-	if crid := gjson.Get(raw, "_txc.rid").String(); crid == "" || crid == "rid-test-1" {
+	if crid := gjson.Get(raw, "_txc.rid").String(); crid == "" || crid == rid {
 		t.Errorf("completion _txc.rid = %q, want a fresh rid distinct from the request's", crid)
 	}
 	evs := env.usage.snapshot()
@@ -229,8 +235,8 @@ func TestPassthroughTransparent(t *testing.T) {
 	if evs[0].Src != "llm" || evs[0].Stack != "_llm" || evs[0].Tenant != "acme" || evs[0].Status != "ok" {
 		t.Errorf("usage event = %+v", evs[0])
 	}
-	if evs[0].RID != "rid-test-1" {
-		t.Errorf("transfer usage RID = %q, want the request rid", evs[0].RID)
+	if evs[0].RID != rid {
+		t.Errorf("transfer usage RID = %q, want the request rid %q", evs[0].RID, rid)
 	}
 }
 

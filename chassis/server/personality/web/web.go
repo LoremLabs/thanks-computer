@@ -436,12 +436,15 @@ func (web *WebController) Start() {
 				defer cancel()
 
 				now := time.Now()
-				rid := r.Header.Get("x-request-id")
-				if rid == "" {
-					rid = hxid.NewTimeSort().String()
-				}
+				// The run's rid is always the chassis's own: it names the
+				// run's trace, its usage line and its registry entry, and a
+				// client can send any X-Request-ID, another run's included.
+				// The client's id stays a request header and rides on the
+				// run as a label, so `txco abort <its id>` still reaches it.
+				rid := hxid.NewTimeSort().String()
 				w.Header().Set("X-Request-ID", rid)
 				ctx = context.WithValue(ctx, config.CtxKeyRid, rid)
+				ctx = processor.WithClientRequestID(ctx, r.Header.Get("X-Request-ID"))
 				web.pu.Logger.Debug("web rid", zap.String("rid", rid))
 
 				// create the payload (single-serialize builder; the old

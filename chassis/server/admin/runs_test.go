@@ -204,3 +204,55 @@ func TestAbortPublishesFleetEvent(t *testing.T) {
 		t.Fatalf("stack abort on a fleet: %d %s", w.Code, w.Body.String())
 	}
 }
+
+// A run named by the X-Request-ID its client sent: listed with it, and
+// `POST …/runs/<that id>/abort` ends it — the tenant's runs only.
+func TestAbortRunByClientRequestID(t *testing.T) {
+	c := newTestController(t, config.Config{})
+	c.pu.Live = processor.NewLiveRuns()
+
+	named := processor.WithClientRequestID(context.Background(), "23724486-93ad-490b-80b7-9d689c337006")
+	ctxA, doneA := c.pu.Live.Register(named, "CiEsfFGZKfWKQ1Dun1t6V", "http")
+	defer doneA()
+	processor.WithTenant(ctxA, "default")
+	ctxB, doneB := c.pu.Live.Register(named, "CiEsqpQBfzCHLS2ZJYwy4", "http")
+	defer doneB()
+	processor.WithTenant(ctxB, "other")
+
+	vars := func(r *http.Request, kv ...string) *http.Request {
+		m := map[string]string{"tenant": "default"}
+		for i := 0; i+1 < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return mux.SetURLVars(r, m)
+	}
+
+	w := httptest.NewRecorder()
+	c.handleListRuns(w, withTenantCapsCtx(vars(httptest.NewRequest(http.MethodGet, "/v1/tenants/default/runs", nil)), "tnt_default", []string{"run:*:read"}))
+	var list listRunsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Runs) != 1 || list.Runs[0].ClientRequestID != "23724486-93ad-490b-80b7-9d689c337006" {
+		t.Fatalf("list = %+v, want the client's id on the run", list.Runs)
+	}
+
+	w = httptest.NewRecorder()
+	c.handleAbortRun(w, withTenantCapsCtx(vars(httptest.NewRequest(http.MethodPost, "/v1/tenants/default/runs/23724486-93ad-490b-80b7-9d689c337006/abort", nil), "rid", "23724486-93ad-490b-80b7-9d689c337006"), "tnt_default", []string{"run:*:abort"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("abort by client id: %d %s", w.Code, w.Body.String())
+	}
+	var ar abortResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &ar); err != nil {
+		t.Fatal(err)
+	}
+	if ar.Aborted != 1 {
+		t.Errorf("abort response = %+v, want 1", ar)
+	}
+	if _, ok := processor.AbortCause(ctxA); !ok {
+		t.Error("the tenant's run was not aborted")
+	}
+	if ctxB.Err() != nil {
+		t.Error("another tenant's run with the same client id was aborted")
+	}
+}

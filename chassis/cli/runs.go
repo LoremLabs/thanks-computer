@@ -33,8 +33,9 @@ func runRuns(args []string, stdout, stderr io.Writer) int {
 Usage: txco runs [flags]
 
 List the tenant's runs in flight on the chassis: the request id, the inlet it
-came in by, the stack it was routed into, the scope it is in now, and how long
-it has been running. End one with: txco abort <rid>
+came in by, the stack it was routed into, the scope it is in now, how long it
+has been running, and the X-Request-ID its client sent, when one did. End one
+with: txco abort <rid or client id>
 
 Flags:
 `)
@@ -78,15 +79,29 @@ Flags:
 		fmt.Fprintln(stdout, "no runs in flight")
 		return 0
 	}
+	// The client's own id for a run, when any run has one: `txco abort`
+	// takes it as well as the rid.
+	clientIDs := false
+	for _, r := range runs {
+		clientIDs = clientIDs || r.ClientRequestID != ""
+	}
 	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "RID\tSRC\tENTRY\tSTAGE\tAGE\tSTATUS")
+	header := "RID\tSRC\tENTRY\tSTAGE\tAGE\tSTATUS"
+	if clientIDs {
+		header += "\tCLIENT ID"
+	}
+	fmt.Fprintln(tw, header)
 	for _, r := range runs {
 		status := "running"
 		if r.AbortedBy != "" {
 			status = "aborting (" + r.AbortedBy + ")"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+		row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s",
 			r.RID, dashIfEmpty(r.Src), dashIfEmpty(r.Entry), dashIfEmpty(r.Stage), ageLabel(r.AgeMs), status)
+		if clientIDs {
+			row += "\t" + dashIfEmpty(r.ClientRequestID)
+		}
+		fmt.Fprintln(tw, row)
 	}
 	_ = tw.Flush()
 	return 0
@@ -106,7 +121,8 @@ Usage: txco abort <rid> [flags]
        txco abort --stack <name> [flags]
 
 End a run in flight on the chassis (see: txco runs), or every run of a stack,
-without ending the chassis. A hard stop: the ops in flight are cancelled, nothing
+without ending the chassis. A run is named by its rid, or by the X-Request-ID
+its client sent (runs whose clients sent the same id end together). A hard stop: the ops in flight are cancelled, nothing
 later in the run executes, and its trace says "aborted" and by whom. A stack
 that must tidy up does so before it asks (EXEC "txco://run/abort"). To keep a
 stack from starting new runs as well, deactivate it first.
@@ -178,6 +194,8 @@ Flags:
 		fmt.Fprintf(stdout, "aborted %d run(s) of %s%s\n", res.Aborted, *stack, fleet)
 	case res.Aborted == 0 && res.Published:
 		fmt.Fprintf(stdout, "%s is not in flight here; sent to every node of the fleet (the one that holds it ends it)\n", rest[0])
+	case res.Aborted > 1:
+		fmt.Fprintf(stdout, "aborted %d runs named %s%s\n", res.Aborted, rest[0], fleet)
 	default:
 		fmt.Fprintf(stdout, "aborted %s%s\n", rest[0], fleet)
 	}

@@ -220,6 +220,7 @@ func (pu *Unit) detachedOpContext(ctx context.Context, raw string, timeout time.
 	if rid != "" {
 		dctx = context.WithValue(dctx, config.CtxKeyRid, rid)
 	}
+	dctx = WithClientRequestID(dctx, ClientRequestID(ctx))
 	dctx = carryIssued(dctx, ctx)
 	// The detached frame (frame.go): the request's policies, with no client
 	// to stream to. A call made from detached work pushes its own frame on
