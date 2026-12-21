@@ -2,7 +2,6 @@ package processor
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -87,7 +86,7 @@ func (pu *Unit) BeginResumeTrace(ctx context.Context, sink trace.Sink, runID, st
 // for exactly that, and both halves of a run should answer the same.
 const (
 	maxTraceTags   = 8
-	maxTraceTagLen = 64
+	maxTraceTagLen = trace.MaxTagLen
 )
 
 // traceTags reads an op's `WITH trace_tags`: strings only, a few, short.
@@ -109,12 +108,7 @@ func traceTags(op operation.Operation) map[string]string {
 	return tags
 }
 
-func cutTag(s string) string {
-	if len(s) <= maxTraceTagLen {
-		return s
-	}
-	return strings.ToValidUTF8(s[:maxTraceTagLen], "")
-}
+func cutTag(s string) string { return trace.CutTag(s) }
 
 func emitTraceTags(t trace.RequestTracer, op operation.Operation) {
 	trace.EmitTags(t, traceTags(op))

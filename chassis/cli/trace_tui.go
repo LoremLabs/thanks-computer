@@ -364,11 +364,12 @@ func runTraceListTUI(c *client.Client, initial *client.TraceListResponse, q clie
 	return nil
 }
 
-// fillTracesTable populates the trace-list table: rid, src, started,
-// duration, status. Newest is row 1 (server returns newest-first).
+// fillTracesTable populates the trace-list table: rid, tenant, src, stack,
+// started, duration, status, about. Newest is row 1 (server returns
+// newest-first). about takes what width is left.
 func fillTracesTable(table *tview.Table, traces []client.TraceSummary) {
 	table.Clear()
-	headers := []string{"rid", "src", "stack", "started", "dur", "status"}
+	headers := []string{"rid", "tenant", "src", "stack", "started", "dur", "status", "about"}
 	for i, h := range headers {
 		table.SetCell(0, i,
 			tview.NewTableCell(h).
@@ -379,16 +380,21 @@ func fillTracesTable(table *tview.Table, traces []client.TraceSummary) {
 	for i, t := range traces {
 		row := i + 1
 		table.SetCell(row, 0, tview.NewTableCell(t.RID))
-		table.SetCell(row, 1, tview.NewTableCell(truncate(t.Src, 30)))
-		table.SetCell(row, 2, tview.NewTableCell(truncate(routeOrStack(t.Route, t.Stack), 30)))
-		table.SetCell(row, 3, tview.NewTableCell(t.StartedAt))
+		table.SetCell(row, 1, tview.NewTableCell(tview.Escape(truncate(t.Tenant, 20))))
+		table.SetCell(row, 2, tview.NewTableCell(truncate(t.Src, 30)))
+		table.SetCell(row, 3, tview.NewTableCell(truncate(routeOrStack(t.Route, t.Stack), 30)))
+		table.SetCell(row, 4, tview.NewTableCell(t.StartedAt))
 		dur := "--"
 		if t.DurationMs != nil {
 			dur = fmt.Sprintf("%dms", *t.DurationMs)
 		}
-		table.SetCell(row, 4, tview.NewTableCell(dur).SetAlign(tview.AlignRight))
-		table.SetCell(row, 5, tview.NewTableCell(t.Status).
+		table.SetCell(row, 5, tview.NewTableCell(dur).SetAlign(tview.AlignRight))
+		table.SetCell(row, 6, tview.NewTableCell(t.Status).
 			SetTextColor(statusColor(t.Status)))
+		// What the request was comes from the request itself (a path, an
+		// address): escaped, so a `[` in it is text, not a tview color.
+		table.SetCell(row, 7, tview.NewTableCell(tview.Escape(truncate(traceAbout(t.Tags), traceAboutMax))).
+			SetExpansion(1))
 	}
 	if len(traces) > 0 {
 		table.Select(1, 0)

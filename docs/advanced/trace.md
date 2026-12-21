@@ -49,7 +49,7 @@ In `summary` mode the per-step `op.json` / `in.json` / `out.json` are omitted; `
 ## Browsing traces — `txco trace`
 
 ```sh
-txco trace                  # list recent traces with rid, tenant, src, route, duration
+txco trace                  # list recent traces: rid, tenant, src, route, duration, status, about
 txco trace <rid>            # one-row-per-step table for that request
 txco trace last             # alias for the most recent rid
 txco trace <rid> --verbose  # include payloads (full mode only)
@@ -67,6 +67,29 @@ reads only the part of the archive inside it.
 Every TCP event (an IRC message, a line) is a run with a request id and a trace
 of its own. Each carries the tag `tcp.conn`: the connection's id, which is the
 rid of its connect run. `txco trace --grep <conn>` lists a connection's runs.
+
+The list's last column, `about`, says what each request was. It shows the
+trace's `about` tag first, then its other tags. The chassis tags every trace
+with `about` from the request itself:
+
+| src | about | example |
+|---|---|---|
+| `http` | method, host and path (never the query string) | `GET www.example.com/pricing` |
+| `websocket` | phase, host and path | `message chat.example.com/ws` |
+| `irc` | command and verb, channel or target, and who (never the text) | `ROOM CREATE #design by carol` |
+| `tcp` | listener and host | `irc irc.example.com` |
+| `lmtp` | sender → first recipient, and how many more | `a@example.com → b@example.org +2` |
+| `cron` | the job | `_cron` |
+| `scheduled` | the job's idempotency key | `push.bob.m1` |
+| `dns` | question type and name | `TXT _acme-challenge.example.com.` |
+
+A head not in the table gets no `about`. Like every tag, it is cut to 64
+characters, and a stack's own tag of the same name replaces it (see
+[Naming a trace](#naming-a-trace)). `--grep` finds a request by it:
+`txco trace --grep /pricing`.
+
+A super-admin's `txco trace` lists every tenant's traces; anyone else's lists
+their tenant's. The columns are the same for both.
 
 Other flags: `--step`, `--json`, `--plain`, `--grep`, `--limit`, `--watch`.
 
@@ -173,7 +196,7 @@ WHEN ._packet.run =~ /./
   EXEC "call://agent"
 ```
 
-Tags appear on both traces of a run, in the list and on the trace, as strings: at most 8 pairs, each key and value cut to 64 characters.
+Tags appear on both traces of a run, in the list and on the trace, as strings: at most 8 pairs, each key and value cut to 64 characters. A tag named `about` replaces the one the chassis put on the trace, so the list says what the request was in the stack's words.
 
 ### Which rule ran
 

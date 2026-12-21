@@ -35,6 +35,7 @@ package trace
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -229,6 +230,18 @@ func EmitTags(t RequestTracer, tags map[string]string) {
 		return
 	}
 	t.Event(TimelineEvent{Ts: time.Now(), Event: EventTags, Fields: map[string]any{"tags": tags}})
+}
+
+// MaxTagLen is the longest a tag's key or value is kept: a tag is for a list
+// of traces, not for the data.
+const MaxTagLen = 64
+
+// CutTag cuts s to MaxTagLen bytes, dropping a character the cut splits.
+func CutTag(s string) string {
+	if len(s) <= MaxTagLen {
+		return s
+	}
+	return strings.ToValidUTF8(s[:MaxTagLen], "")
 }
 
 // TagsFrom reads the tags out of an event's fields, as they are in process or

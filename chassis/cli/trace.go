@@ -557,23 +557,40 @@ func runTraceListMode(c *client.Client, stdout, stderr io.Writer, plain, asJSON 
 	} else {
 		fmt.Fprintf(stdout, "traces%s (%d of %d):\n", window, len(list.Traces), list.Total)
 	}
-	fmt.Fprintf(stdout, "  %-25s %-15s %-25s %-30s %6s   %s\n",
-		"rid", "src", "stack", "started", "dur", "status")
+	fmt.Fprintf(stdout, "  %-25s %-15s %-15s %-25s %-30s %6s   %-9s %s\n",
+		"rid", "tenant", "src", "stack", "started", "dur", "status", "about")
 	for _, t := range list.Traces {
 		dur := "--"
 		if t.DurationMs != nil {
 			dur = fmt.Sprintf("%dms", *t.DurationMs)
 		}
-		fmt.Fprintf(stdout, "  %-25s %-15s %-25s %-30s %5s    %s\n",
+		fmt.Fprintf(stdout, "  %-25s %-15s %-15s %-25s %-30s %5s    %-9s %s\n",
 			t.RID,
+			truncate(t.Tenant, 15),
 			truncate(t.Src, 15),
 			truncate(routeOrStack(t.Route, t.Stack), 25),
 			t.StartedAt,
 			dur,
 			t.Status,
+			truncate(traceAbout(t.Tags), traceAboutMax),
 		)
 	}
 	return 0
+}
+
+// traceAboutMax is how much of a row's about column the list shows.
+const traceAboutMax = 80
+
+// traceAbout is a list row's last column: what the request was (its `about`
+// tag, the chassis's or the stack's own words), then the trace's other tags.
+func traceAbout(tags map[string]string) string {
+	rest := make(map[string]string, len(tags))
+	for k, v := range tags {
+		if k != "about" {
+			rest[k] = v
+		}
+	}
+	return strings.TrimSpace(tags["about"] + " " + formatTags(rest))
 }
 
 // routeOrStack returns the more informative stack identifier for
