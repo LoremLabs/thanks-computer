@@ -254,6 +254,7 @@ func (tcp *TCPController) env(name string) Env {
 		NotebookShared: tcp.deps.NotebookShared,
 		KV:             tcp.deps.KV,
 		KVShared:       tcp.deps.KVShared,
+		Egress:         tcp.deps.Egress,
 	}
 }
 

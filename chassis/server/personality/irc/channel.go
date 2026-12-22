@@ -549,6 +549,9 @@ func (ch *channel) deliverLocked(e notebook.Entry) {
 	case typeRedact:
 		ch.redactLocked(e)
 		return
+	case typeUnfurl:
+		ch.unfurlLocked(e)
+		return
 	default:
 		return
 	}

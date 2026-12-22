@@ -788,3 +788,75 @@ func TestHTTPErrorCarriesHeaders(t *testing.T) {
 		t.Fatalf("status %d headers %v", fe.Status, fe.Header)
 	}
 }
+
+// With Prefix, a body past the cap is its first MaxBytes, marked
+// Truncated, whether its length was said or not, compressed or not; and
+// the length the server said comes back, on a success and on a failure.
+func TestPrefixReads(t *testing.T) {
+	big := strings.Repeat("<p>top</p>", 1<<14) // 160 KiB, past the 64 KiB cap
+	type reply struct {
+		chunked, gzip bool
+	}
+	var cur atomic.Pointer[reply]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rp := cur.Load()
+		w.Header().Set("Content-Type", "text/html")
+		body := []byte(big)
+		if rp.gzip {
+			body = gzipped(t, big)
+			w.Header().Set("Content-Encoding", "gzip")
+		}
+		if !rp.chunked {
+			w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		}
+		for i := 0; i < len(body); i += 4096 {
+			w.Write(body[i:min(i+4096, len(body))])
+			if rp.chunked {
+				w.(http.Flusher).Flush()
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	h := newHarness(t, srv, func(o *Options) { o.Prefix = true })
+	h.res.set("big.test", []string{pubA})
+	for _, rp := range []reply{{}, {chunked: true}, {gzip: true}} {
+		cur.Store(&rp)
+		res, err := get(h, "http://big.test/")
+		if err != nil {
+			t.Fatalf("%+v: %v", rp, err)
+		}
+		if !res.Truncated || len(res.Body) == 0 || len(res.Body) > 1<<16 || !strings.HasPrefix(big, string(res.Body)) {
+			t.Fatalf("%+v: truncated %v, %d bytes", rp, res.Truncated, len(res.Body))
+		}
+		switch {
+		case rp.chunked && res.Length != -1:
+			t.Fatalf("chunked: length %d, want -1", res.Length)
+		case !rp.chunked && !rp.gzip && res.Length != int64(len(big)):
+			t.Fatalf("length %d, want %d", res.Length, len(big))
+		}
+	}
+
+	// A body within the cap is whole, and not marked.
+	small := htmlServer(t, "<title>%s</title>")
+	hs := newHarness(t, small, func(o *Options) { o.Prefix = true })
+	hs.res.set("small.test", []string{pubA})
+	res, err := get(hs, "http://small.test/")
+	if err != nil || res.Truncated || string(res.Body) != "<title>small.test</title>" {
+		t.Fatalf("small: %+v, %v", res, err)
+	}
+
+	// A type it doesn't read says its length, with nothing read.
+	pdf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		w.Header().Set("Content-Length", "123456")
+		w.Write(make([]byte, 123456))
+	}))
+	t.Cleanup(pdf.Close)
+	hp := newHarness(t, pdf, func(o *Options) { o.Prefix = true })
+	hp.res.set("pdf.test", []string{pubA})
+	_, err = get(hp, "http://pdf.test/")
+	fe := wantCode(t, err, CodeUnsupportedType)
+	if fe.Length != 123456 || fe.ContentType != "application/pdf" || fe.Bytes != 0 {
+		t.Fatalf("pdf: %+v", fe)
+	}
+}

@@ -51,6 +51,10 @@ type Options struct {
 	MediaTypes []string
 	// Accept is sent as the Accept header.
 	Accept string
+	// Prefix keeps the first MaxBytes of a longer body, marked Truncated,
+	// instead of failing the fetch: for a reader that wants only the top
+	// of a document, such as a page's <head>.
+	Prefix bool
 
 	// Resolver, Dial and TLSConfig are seams for tests; nil means the
 	// system resolver, a guarded TCP dial and the system roots.
@@ -79,6 +83,11 @@ type Result struct {
 	Body        []byte
 	Redirects   int
 	Bytes       int64 // body bytes read off the wire (compressed, if it was)
+	// Length is the Content-Length the server sent, -1 if none.
+	Length int64
+	// Truncated: the body went on past MaxBytes, and only its first
+	// MaxBytes are here (Options.Prefix).
+	Truncated bool
 }
 
 // Fetcher is safe for concurrent use. Its connection pool is keyed by
@@ -199,9 +208,11 @@ func (f *Fetcher) Get(ctx context.Context, r Request) (*Result, error) {
 		Status:      resp.StatusCode,
 		ContentType: resp.Header.Get("Content-Type"),
 		Redirects:   redirects(resp),
+		Length:      resp.ContentLength,
 	}
 	fail := func(e *Error) (*Result, error) {
-		e.Status, e.ContentType, e.Header = res.Status, res.ContentType, resp.Header.Clone()
+		e.Status, e.ContentType, e.Header, e.Length = res.Status, res.ContentType, resp.Header.Clone(), res.Length
+		e.FinalURL = res.FinalURL
 		return nil, e
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -213,7 +224,7 @@ func (f *Fetcher) Get(ctx context.Context, r Request) (*Result, error) {
 		}
 		return fail(errf(CodeUnsupportedType, "the server sent a Content-Type this op does not read"))
 	}
-	if resp.ContentLength > f.opts.MaxBytes {
+	if resp.ContentLength > f.opts.MaxBytes && !f.opts.Prefix {
 		return fail(errf(CodeResponseTooLarge, "the body is larger than %d bytes", f.opts.MaxBytes))
 	}
 
@@ -235,15 +246,24 @@ func (f *Fetcher) Get(ctx context.Context, r Request) (*Result, error) {
 	}
 	buf, rerr := io.ReadAll(io.LimitReader(body, f.opts.MaxBytes+1))
 	res.Bytes = wire.n
+	if rerr != nil && f.opts.Prefix && wire.n > f.opts.MaxBytes && errors.Is(rerr, io.ErrUnexpectedEOF) {
+		// A compressed body cut at the cap ends mid-stream: what decoded
+		// before that is the top of it.
+		rerr = nil
+	}
 	if rerr != nil {
 		e := classifyBody(ctx, rerr, CodeConnectionFailed, "the body could not be read")
 		e.Bytes = wire.n
 		return fail(e)
 	}
 	if int64(len(buf)) > f.opts.MaxBytes || wire.n > f.opts.MaxBytes {
-		e := errf(CodeResponseTooLarge, "the body is larger than %d bytes", f.opts.MaxBytes)
-		e.Bytes = wire.n
-		return fail(e)
+		if !f.opts.Prefix {
+			e := errf(CodeResponseTooLarge, "the body is larger than %d bytes", f.opts.MaxBytes)
+			e.Bytes = wire.n
+			return fail(e)
+		}
+		// The top of it is what was wanted: stop there.
+		buf, res.Truncated = buf[:min(int64(len(buf)), f.opts.MaxBytes)], true
 	}
 	res.Body = buf
 	return res, nil

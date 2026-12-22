@@ -30,6 +30,11 @@ const (
 	// and the entry that says so to those who were sent it.
 	typeRedacted = "redacted" // a tombDoc
 	typeRedact   = "redact"   // a redactDoc
+	// A link's preview (unfurl.go): an unfurlDoc, naming its message.
+	typeUnfurl = "unfurl"
+	// What a deleted message's preview is rewritten as: a goneDoc, its
+	// link and page gone with the message's text.
+	typeUnfurlGone = "unfurl-gone"
 )
 
 // chanRef is the notebook of channel id in tenant.

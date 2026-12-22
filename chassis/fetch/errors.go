@@ -33,6 +33,12 @@ type Error struct {
 	// Header is the response's, when one arrived: a caller reading a
 	// provider's rate-limit headers off a 429 finds them here.
 	Header http.Header
+	// Length is the response's Content-Length, when one arrived and said
+	// one; else -1, or 0 if no response arrived.
+	Length int64
+	// FinalURL is where the response came from, after redirects, when one
+	// arrived.
+	FinalURL string
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("fetch: %s: %s", e.Code, e.Message) }

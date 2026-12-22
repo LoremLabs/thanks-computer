@@ -128,6 +128,7 @@ under `@irc.res.*`.
 | `KICK` (from a room, by a member) | `channel`, `target`, `reason`, `room` (true), `private`, `owner`, `invited` (the target is only invited: the invitation is withdrawn), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `MODE` (a change to a room, by a member) | `channel`, `mode` (`+i`, `-i`, `+b` or `-b`), `target` (for a ban), `room` (true), `private`, `owner`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `REDACT` ([deleting a message](#deleting-a-message)) | `channel`, `room`, `private`, `owner` (whether the account owns the room); or, of a direct message, `target` (the other account) and `direct` (true); and `author` (who wrote the message), `own` (whether that is the account asking), `age` (seconds since it was said), `account`, `nick`. Never the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL REDACT REDACT_FORBIDDEN`) | refused |
+| `UNFURL` ([link previews](#link-previews), after a `PRIVMSG` with links is sent) | `hosts` (the links' hosts, lowercase: never a path or a query), `target` (the channel, or the recipient's account), `account`, `nick`; of a channel `room`, `private` and `group`; of a direct message `direct` (true). Never the message's text | `action = "allow"`: the links are fetched | nothing is fetched |
 | `SURFACE` ([sharing a screen](#sharing-a-screen), by a member of a room) | `verb` (`share` or `watch`), `channel`, `room` (true), `private`, `owner`, `target` (whose screen: the account itself to share), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
 | `NOTIFY` (see "Telling people", below) | `kind` (`direct`, `mention` or `group`), `target` (whom it's for), `on` (whether `target` has a connection anywhere on the network), `account` and `nick` (who wrote), `text` (as a person reads it: no formatting codes, a `/me` unwrapped), `action`, `msgid`, `at_ms` (when it was stored, Unix ms), `conv` (the conversation or channel's id), `read_key` (`target`'s read marker, in `irc.read`); for a direct message `first`, for a mention `channel`, `room` and `private`, for a group's line `channel`, `room`, `private` and `title` (what the group is called for `target`: its name, or the others in it) | none: it runs after the fact | — |
@@ -188,7 +189,8 @@ sender's next event.
   bytes (`TOPICLEN`).
 - Capabilities: `sasl` (PLAIN), `server-time`, `message-tags`, `echo-message`,
   `batch`, `draft/chathistory`, `draft/read-marker`,
-  `draft/message-redaction`, `account-tag`, `multi-prefix`.
+  `draft/message-redaction`, `account-tag`, `multi-prefix`, and
+  `thanks.computer/unfurl` ([link previews](#link-previews)).
 - Every message carries a `msgid`, and `account` and `time` tags for clients
   that asked for them.
 - **Presence follows the account, not the connection.** One account may be
@@ -328,6 +330,71 @@ WHEN @irc.cmd == "REDACT" && @irc.room == true && @irc.owner == true
 - **Asking again is safe.** A `REDACT` of a message already deleted runs the
   stack again and is answered to the asker alone. A reason given with a
   `REDACT` is not kept or sent on.
+
+## Link previews
+
+When a `PRIVMSG` with links in it has been sent, the node that took it looks
+at them, so people can see what a link is before they open it. Nothing waits
+for this: the message is delivered first.
+
+```txcl
+# Previews everywhere.
+WHEN @irc.cmd == "UNFURL"
+  EMIT @irc.res.action = "allow"
+```
+
+- **One run a message, and only `allow` fetches.** The run is told the links'
+  hosts and where the message was, never its text or a link's path or query,
+  so a trace holds no more than that. A stack that says nothing about
+  `UNFURL` has no previews.
+- **Which links.** `http` and `https` ones, found as a client finds them: a
+  link runs to the next space, and punctuation that more likely ends the
+  sentence (`.,;:!?'*`), or a closing bracket the link didn't open, is left
+  off. At most three different links a message, each up to 1,000 bytes; the
+  `#fragment` is left off before anything is fetched.
+- **The fetch** goes through the node's egress guard, as every op's does
+  (no private, loopback or metadata addresses, checked again at each
+  redirect and at connect time), with up to three redirects, ports 80 and 443,
+  no cookies, five seconds, and the agent `txco-unfurl/<version>
+  (+https://www.thanks.computer)`. A web page (`text/html`,
+  `application/xhtml+xml`) is read up to 1 MiB and parsed up to the end of
+  its `<head>`; anything else is its headers alone, and its body is not
+  read. The fetch is outside any run, so neither the link nor its page is in
+  a trace.
+- **Once for the network.** A link's card is kept in the chassis's own KV
+  for a day (a link that couldn't be read, ten minutes), so it is fetched
+  once however often, and by whomever, it is posted; while one node fetches
+  a link, the others wait for its card. A node fetches four links at a time,
+  and thirty a minute for a network; past that a message gets no card.
+- **A card is part of the message's history.** It is an entry in the
+  message's own log, naming the message, delivered to everyone who was sent
+  the message, on every node, after it. `CHATHISTORY LATEST` sends a card
+  after its message when the message is in the batch, and doesn't count it
+  toward the limit.
+- **On the wire**, only to clients that asked for `thanks.computer/unfurl`:
+
+  ```
+  @time=…;thanks.computer/unfurl={"n":0,"url":"https://bit.ly/x1","final":"https://github.com/loremlabs/pause","status":200,"type":"text/html; charset=utf-8","size":412000,"title":"loremlabs/pause","desc":"…","site":"GitHub"} :irc.example UNFURL #lobby <msgid>
+  ```
+
+  The card is JSON in the tag: `n` (which of the message's links, from 0),
+  `url` (as it was found, without its fragment), and when known `final`
+  (where it ended up, if elsewhere), `status`, `type` (the `Content-Type`),
+  `size` (the `Content-Length`, else the bytes read, `-1` unknown; with
+  `more`, the page went on past 1 MiB), `title`, `desc`, `site`, `image`
+  (`og:image`, resolved), and `err` when nothing more could be had
+  (`http 404`, `timeout`, `refused`, `no such host`, `unreachable`, `too many
+  redirects`, `unreadable`, `invalid`, `no type`). A page's words have
+  control, format and bidirectional characters removed, whitespace
+  collapsed, and are cut to 200 bytes (`title`), 300 (`desc`) and 80
+  (`site`); `final` and `image` are `http` or `https` and up to 500 bytes.
+  A card too long for a line's tags loses its `image`, then its `desc`, then
+  its `title`. For a direct message the target is whoever the message was
+  sent to, as for a `REDACT`. A client treats all of it as the page's say,
+  not the network's.
+- **A deleted message takes its cards with it.** `REDACT` rewrites them as
+  tombstones that say nothing of the link, and a card for a message deleted
+  while its link was fetched is never sent.
 
 ## Direct messages
 

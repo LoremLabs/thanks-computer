@@ -95,6 +95,9 @@ func (cv *convo) deliverLocked(e notebook.Entry) {
 	case typeRedact:
 		cv.redactLocked(e)
 		return
+	case typeUnfurl:
+		cv.unfurlLocked(e)
+		return
 	default:
 		return
 	}

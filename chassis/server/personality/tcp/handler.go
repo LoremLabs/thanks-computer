@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/loremlabs/thanks-computer/chassis/edgeproxy"
+	"github.com/loremlabs/thanks-computer/chassis/egress"
 	"github.com/loremlabs/thanks-computer/chassis/event"
 	"github.com/loremlabs/thanks-computer/chassis/kv"
 	"github.com/loremlabs/thanks-computer/chassis/notebook"
@@ -102,6 +103,11 @@ type Env struct {
 	// (boltdb) only ever sees this node's writes.
 	KV       *kv.KV
 	KVShared bool
+	// Egress is the node's outbound dial policy (--egress-policy), for a
+	// handler that fetches on its own account, as irc does a link's
+	// preview: every address it dials is checked by it. Nil: it fetches
+	// nothing.
+	Egress egress.Guard
 }
 
 // Deps are the node's stores, handed to the controller before Start.
@@ -111,6 +117,7 @@ type Deps struct {
 	NotebookShared bool
 	KV             *kv.KV
 	KVShared       bool
+	Egress         egress.Guard
 }
 
 // LineHandler is the default handler: the newline-delimited protocol the

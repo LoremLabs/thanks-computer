@@ -147,6 +147,7 @@ type server struct {
 	start  time.Time
 	cl     *cluster // nil: this node is the whole network
 	met    *meters
+	unf    unfurls // link previews (unfurl.go)
 
 	// Sharing a screen with a room (surface.go): the hub the frames move
 	// through, nil where there is none, and the grants being watched.
@@ -211,6 +212,15 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 	}
 	// The verifier's background key refreshes live as long as the node.
 	s := newServer(log, cfg, env, oidc.NewVerifier(context.Background(), trusts, nil))
+	if env.Egress != nil {
+		// Links' previews are fetched through the node's egress guard, as
+		// every op's dial is; a node without one previews nothing.
+		p, err := newFetchPreviewer(env.Egress)
+		if err != nil {
+			return nil, err
+		}
+		s.unf.prev = p
+	}
 	if pu.Mc != nil && pu.Mc.Meter != nil {
 		s.met = newMeters(pu.Mc.Meter, s)
 	}
@@ -252,7 +262,7 @@ func newServer(log *zap.Logger, cfg settings, env tcp.Env, v verifier) *server {
 		accts: accounts{kv: env.KV, now: now}, topics: topics{kv: env.KV}, kv: env.KV,
 		logs: env.Notebook, now: now, start: now(),
 		nets: map[string]*network{}, clients: map[*client]struct{}{},
-		sent: map[string]time.Time{},
+		sent: map[string]time.Time{}, unf: newUnfurls(nil),
 	}
 	s.met = newMeters(nil, s)
 	return s

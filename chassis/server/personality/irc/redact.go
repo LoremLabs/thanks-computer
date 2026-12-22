@@ -1,6 +1,7 @@
 package irc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -21,7 +22,9 @@ import (
 //  1. The message's entry is rewritten where it stands (notebook.Rewrite)
 //     as a tombstone, typeRedacted: who wrote it and who deleted it, and
 //     no text. History reads only messages, so from then on nobody is
-//     sent it, on any node, whatever this one does next.
+//     sent it, on any node, whatever this one does next. Its links'
+//     previews, which say what it linked to, are rewritten likewise
+//     (unfurl.go).
 //  2. A typeRedact entry is appended, naming the message's seq. It is
 //     delivered in log order like anything else in the log, on every
 //     node, and a node that lost its frame reads it back: so everyone who
@@ -152,6 +155,11 @@ func (c *client) redactCmd(m ircmsg.Message) error {
 			return unavailable()
 		}
 	}
+	// Asked again too: a preview written meanwhile goes the same way.
+	if err := c.srv.eraseCards(c.ctx, c.rc.Tenant, log, gen, seq, e.At); err != nil {
+		c.log.Warn("irc: deleting a message's link previews", zap.String("err", err.Error()))
+		return unavailable()
+	}
 	data, _ := jsonMarshal(redactDoc{Seq: seq, By: c.account, Account: wrote.Account})
 	res, err := c.srv.appendLog(c.ctx, notebook.AppendReq{
 		Ref: log, Type: typeRedact, Data: data, ObjectKey: "redact." + strconv.FormatInt(seq, 36),
@@ -198,7 +206,12 @@ func (c *client) redactCmd(m ircmsg.Message) error {
 // found is false if the log is no longer at that generation, or the entry
 // has gone.
 func (c *client) entryAt(log notebook.Ref, gen, seq int64) (e notebook.Entry, found bool, err error) {
-	head, ok, err := c.srv.logs.Stat(c.ctx, log)
+	return c.srv.entryAt(c.ctx, log, gen, seq)
+}
+
+// entryAt is client.entryAt, for work that outlives a connection.
+func (s *server) entryAt(ctx context.Context, log notebook.Ref, gen, seq int64) (e notebook.Entry, found bool, err error) {
+	head, ok, err := s.logs.Stat(ctx, log)
 	if err != nil || !ok || head.Generation != gen || seq > head.HighSeq {
 		return notebook.Entry{}, false, err
 	}
@@ -206,7 +219,7 @@ func (c *client) entryAt(log notebook.Ref, gen, seq int64) (e notebook.Entry, fo
 	if seq > 1 {
 		req.After = notebook.Cursor{Generation: gen, Seq: seq - 1}
 	}
-	res, err := c.srv.logs.Read(c.ctx, req)
+	res, err := s.logs.Read(ctx, req)
 	var stale *notebook.StaleCursorError
 	if errors.As(err, &stale) {
 		return notebook.Entry{}, false, nil // deleted since the Stat
@@ -269,8 +282,12 @@ func (cv *convo) redactLocked(e notebook.Entry) {
 // sentTo is who a deleted direct message was sent to, of its
 // conversation's two accounts: the REDACT's target, as it was the
 // message's, for both of them.
-func (d redactDoc) sentTo(a, b string) string {
-	if d.Account == a {
+func (d redactDoc) sentTo(a, b string) string { return sentTo(d.Account, a, b) }
+
+// sentTo is who a direct message by author was sent to, of its
+// conversation's two accounts a and b.
+func sentTo(author, a, b string) string {
+	if author == a {
 		return b
 	}
 	return a

@@ -3227,6 +3227,9 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		// Every backend but the bundled SQLite one is a database the nodes share.
 		NotebookShared: notebookStore != nil && conf.NotebookStore != "sqlite",
 		KVShared:       conf.KVStore == redisstore.StoreName,
+		// A handler's own fetches (irc's link previews) dial through the
+		// same guard as every op's.
+		Egress: guard,
 	}
 	if kv != nil {
 		tcpDeps.KV = kvstore.New(kv, 0, 0)

@@ -53,16 +53,17 @@ const (
 	capMultiPrefix
 	capReadMarker
 	capRedact
+	capUnfurl
 )
 
 var capNames = map[string]capBit{
 	"sasl": capSASL, "server-time": capServerTime, "message-tags": capMessageTags,
 	"echo-message": capEchoMessage, "batch": capBatch, "draft/chathistory": capChathistory,
 	"account-tag": capAccountTag, "multi-prefix": capMultiPrefix, "draft/read-marker": capReadMarker,
-	"draft/message-redaction": capRedact,
+	"draft/message-redaction": capRedact, unfurlTag: capUnfurl,
 }
 
-const capList = "account-tag batch draft/chathistory draft/message-redaction draft/read-marker echo-message message-tags multi-prefix sasl server-time"
+const capList = "account-tag batch draft/chathistory draft/message-redaction draft/read-marker echo-message message-tags multi-prefix sasl server-time " + unfurlTag
 
 // errQuit ends the connection in good order.
 var errQuit = errors.New("quit")
@@ -1049,6 +1050,10 @@ func (c *client) sayCmd(cmd string, m ircmsg.Message) error {
 	default:
 		c.notifyLine(ch, res.Generation, private, msgid(ch.chanID, res.Generation, res.Seq), res.At, text, action)
 	}
+	if !notice {
+		c.unfurlLine(unfurlAt{ch: ch, log: ch.ref, gen: res.Generation, seq: res.Seq}, text,
+			map[string]any{"target": ch.name, "room": ch.room, "private": private, "group": ch.isGroup()})
+	}
 	// Fan-out is work outside the run: about a fuel per 20 deliveries.
 	c.rc.AddFuel(ch.fanOutFuel())
 	return nil
@@ -1157,6 +1162,8 @@ func (c *client) sayTo(cmd, target, text string) error {
 	c.net.publishDM(cv, res, typ, data)
 	if !notice {
 		c.notifyDirect(peer, cv.id, msgid(cv.id, res.Generation, res.Seq), res.At, text, action, first)
+		c.unfurlLine(unfurlAt{peer: peer, log: cv.ref, gen: res.Generation, seq: res.Seq}, text,
+			map[string]any{"target": peer, "direct": true})
 	}
 	c.rc.AddFuel(1)
 	return nil
@@ -1248,7 +1255,22 @@ func (c *client) historyCmd(m ircmsg.Message) {
 		batch = objectKey()[:10]
 		c.send(nil, c.host, "BATCH", "+"+batch, "chathistory", name)
 	}
+	sent := map[int64]bool{} // the messages in the batch, by seq
 	for _, e := range entries {
+		if e.Type == typeUnfurl {
+			// A link's card: after its message, and only if that is in
+			// the batch (so never a deleted one's).
+			var d unfurlDoc
+			if jsonUnmarshal(e.Data, &d) != nil || !sent[d.Seq] {
+				continue
+			}
+			to := name
+			if direct {
+				to = sentTo(d.Account, c.account, name)
+			}
+			c.sendCard(to, msgid(id, head.Generation, d.Seq), d.Account, e.At, d.Card, batch)
+			continue
+		}
 		if e.Type == typeRedact {
 			// A message deleted: said after it, for a client that still
 			// has it, and only of one this caller was sent.
@@ -1272,6 +1294,7 @@ func (c *client) historyCmd(m ircmsg.Message) {
 			to = s.To // a direct message's recipient: one of the two
 		}
 		c.sendSaid(to, e, s, msgid(id, head.Generation, e.Seq), batch)
+		sent[e.Seq] = true
 	}
 	if batch != "" {
 		c.send(nil, c.host, "BATCH", "-"+batch)
@@ -1282,8 +1305,8 @@ func (c *client) historyCmd(m ircmsg.Message) {
 // from seq floor on, and after afterTime if set. Other entries (topic
 // changes, kicks, what is left of a deleted message) are passed over, and
 // the log read further back to make up the number, a few pages at most.
-// The deletions met on the way (typeRedact) come back too, in their
-// places, and don't count toward limit.
+// The deletions and links' cards met on the way (typeRedact, typeUnfurl)
+// come back too, in their places, and don't count toward limit.
 func (c *client) latest(log notebook.Ref, gen int64, limit int, floor int64, afterTime time.Time) ([]notebook.Entry, error) {
 	var got []notebook.Entry // newest first
 	var upTo int64
@@ -1305,7 +1328,7 @@ func (c *client) latest(log notebook.Ref, gen int64, limit int, floor int64, aft
 			case typePrivmsg, typeNotice:
 				got = append(got, e)
 				n++
-			case typeRedact:
+			case typeRedact, typeUnfurl:
 				got = append(got, e)
 			}
 		}
