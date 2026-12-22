@@ -291,7 +291,7 @@ func (n *network) joinAt(ctx context.Context, c *client, name, mark string, rj *
 	var since int64
 	var members []string // a group's, for ROOM MEMBERS
 	if ch.room {
-		doc, found, err := n.room(ctx, f)
+		doc, found, err := n.room(ctx, f, c.account)
 		if err != nil {
 			return fail(err)
 		}
@@ -314,7 +314,9 @@ func (n *network) joinAt(ctx context.Context, c *client, name, mark string, rj *
 		}
 		since = doc.Members[c.account].Since
 		if doc.group() {
-			members = doc.memberNames()
+			if members, err = n.memberList(ctx, doc); err != nil {
+				return fail(err)
+			}
 		}
 	}
 	if at != nil {

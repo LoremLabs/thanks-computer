@@ -440,7 +440,7 @@ func (c *client) resumeChannel(ctx context.Context, at *resumeLog) error {
 		return fmt.Errorf("%w: no place in it to carry on from", errResume)
 	}
 	f := fold(at.Name)
-	doc, found, err := c.net.room(ctx, f)
+	doc, found, err := c.net.room(ctx, f, c.account)
 	if err != nil {
 		return err
 	}

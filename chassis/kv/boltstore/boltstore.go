@@ -14,6 +14,8 @@
 //     all-or-nothing batch writes, each in one bbolt transaction, which
 //     chassis/kv discovers by interface to serve txco://kv/mget, kv/mset and
 //     kv/mdelete.
+//   - Added hashes (hash.go): a bucket each, in a top-level bucket of their
+//     own, that chassis/kv discovers by interface.
 //   - Package renamed boltdb → boltstore. StoreName, Config, New and Store
 //     keep their names, so importers alias the package as boltdb.
 package boltstore

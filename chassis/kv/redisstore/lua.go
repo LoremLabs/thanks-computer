@@ -91,3 +91,29 @@ for i = 1, #KEYS do
 end
 return #KEYS
 `
+
+// hashAddScript sets ARGV[1] to ARGV[2] in the hash KEYS[1] if the field is
+// absent, while KEYS[1] and the hashes after it hold fewer than ARGV[3]
+// fields in all ("0" or less: no limit). It returns 1 when it set it, 0 when
+// the field was there, -1 when full. The check and the write are one step:
+// redis runs a script without interleaving. KEYS/ARGV are only read.
+const hashAddScript = `
+if redis.call('hexists', KEYS[1], ARGV[1]) == 1 then return 0 end
+local max = tonumber(ARGV[3])
+if max > 0 then
+    local n = 0
+    for i = 1, #KEYS do n = n + redis.call('hlen', KEYS[i]) end
+    if n >= max then return -1 end
+end
+redis.call('hset', KEYS[1], ARGV[1], ARGV[2])
+return 1
+`
+
+// hashMoveScript removes ARGV[1] from the hash KEYS[1] and sets ARGV[2] to
+// ARGV[3] in the hash KEYS[2]: both, or neither when ARGV[1] is absent. It
+// returns 1 when it moved, else 0.
+const hashMoveScript = `
+if redis.call('hdel', KEYS[1], ARGV[1]) == 0 then return 0 end
+redis.call('hset', KEYS[2], ARGV[2], ARGV[3])
+return 1
+`

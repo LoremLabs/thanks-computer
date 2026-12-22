@@ -197,7 +197,7 @@ func (c *client) groupCreate(nicks []string) error {
 	case len(people) == 0:
 		c.fail("ROOM", "NEED_MORE_PARAMS", "CREATE", "Say who with: ROOM CREATE group <nick> [<nick>…]")
 		return nil
-	case len(people)+1 > c.srv.cfg.limits.people:
+	case len(people)+1 > c.srv.newPeopleCap():
 		c.fail("ROOM", "ROOM_FULL", "CREATE", "That's more people than a group can have")
 		return nil
 	}
@@ -295,7 +295,7 @@ func (c *client) roomChange(verb, name string) error {
 		return nil
 	}
 	f := fold(name)
-	doc, found, err := c.net.room(c.ctx, f)
+	doc, found, err := c.net.room(c.ctx, f, c.account)
 	if err != nil {
 		c.log.Warn("irc: reading a room", zap.String("err", err.Error()))
 		busy()
@@ -378,8 +378,8 @@ func (c *client) roomOf(verb, name string) (roomDoc, bool) {
 }
 
 // roomFor is roomOf for a verb of the command cmd, which is what a
-// refusal is a FAIL of.
-func (c *client) roomFor(cmd, verb, name string) (roomDoc, bool) {
+// refusal is a FAIL of. What the room's sets say of others is read too.
+func (c *client) roomFor(cmd, verb, name string, others ...string) (roomDoc, bool) {
 	echo := name
 	if !validChannel(echo) {
 		echo = "*"
@@ -388,7 +388,7 @@ func (c *client) roomFor(cmd, verb, name string) (roomDoc, bool) {
 		c.fail(cmd, "NO_SUCH_ROOM", verb, echo, "No such room")
 		return roomDoc{}, false
 	}
-	doc, found, err := c.net.room(c.ctx, fold(name))
+	doc, found, err := c.net.room(c.ctx, fold(name), append([]string{c.account}, others...)...)
 	switch {
 	case err != nil:
 		c.log.Warn("irc: reading a room", zap.String("err", err.Error()))
@@ -412,12 +412,16 @@ func (c *client) roomLink(name string) error {
 		return nil
 	}
 	busy := func() { c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "LINK", doc.Name, "No link made; try again") }
-	open := doc.openLinks(c.srv.now())
+	open, err := c.net.openLinksOf(c.ctx, &doc)
 	switch {
+	case err != nil:
+		c.log.Warn("irc: reading a room's links", zap.String("err", err.Error()))
+		busy()
+		return nil
 	case open >= c.srv.cfg.limits.links:
 		c.fail("ROOM", "TOO_MANY_LINKS", "LINK", doc.Name, "This room has as many open links as it can; ROOM REVOKE closes yours")
 		return nil
-	case doc.people() >= c.srv.cfg.limits.people:
+	case doc.people() >= c.srv.peopleCap(doc):
 		c.fail("ROOM", "ROOM_FULL", "LINK", doc.Name, "This room is full")
 		return nil
 	}
@@ -577,7 +581,7 @@ func (c *client) joinRoom(doc roomDoc) error {
 	case doc.private() && !invited:
 		refused(errNotInvited)
 		return nil
-	case !invited && doc.people() >= c.srv.cfg.limits.people:
+	case !invited && c.net.full(c.ctx, &doc):
 		refused(errRoomFull)
 		return nil
 	}
@@ -643,12 +647,12 @@ func (c *client) joinRoom(doc roomDoc) error {
 	return nil
 }
 
-// roomRecord reads the record of the room ch, which c is in, for cmd.
-// false means it was answered: the record couldn't be read, the room is
-// gone (and ended here), or c is no longer a member (its kick is on its
-// way).
-func (c *client) roomRecord(cmd string, ch *channel) (roomDoc, bool) {
-	doc, found, err := c.net.room(c.ctx, ch.folded)
+// roomRecord reads the record of the room ch, which c is in, for cmd, and
+// what its sets say of others. false means it was answered: the record
+// couldn't be read, the room is gone (and ended here), or c is no longer
+// a member (its kick is on its way).
+func (c *client) roomRecord(cmd string, ch *channel, others ...string) (roomDoc, bool) {
+	doc, found, err := c.net.room(c.ctx, ch.folded, append([]string{c.account}, others...)...)
 	if err != nil {
 		c.log.Warn("irc: reading a room", zap.String("err", err.Error()))
 		c.fail(cmd, "TEMPORARILY_UNAVAILABLE", ch.name, "Nothing changed; try again")
@@ -691,7 +695,7 @@ func (c *client) inviteCmd(m ircmsg.Message) error {
 		return nil
 	}
 	target := fold(nick)
-	doc, ok := c.roomRecord("INVITE", ch)
+	doc, ok := c.roomRecord("INVITE", ch, target)
 	if !ok {
 		return nil
 	}
@@ -713,7 +717,7 @@ func (c *client) inviteCmd(m ircmsg.Message) error {
 		c.numeric("401", nick, "No such nick")
 		return nil
 	}
-	if doc.people() >= c.srv.cfg.limits.people && !doc.invited(target) {
+	if !doc.invited(target) && c.net.full(c.ctx, &doc) {
 		c.fail("INVITE", "ROOM_FULL", doc.Name, "This room is full")
 		return nil
 	}
@@ -797,7 +801,7 @@ func (c *client) kickCmd(m ircmsg.Message) error {
 		return nil
 	}
 	target := fold(nick)
-	doc, ok := c.roomRecord("KICK", ch)
+	doc, ok := c.roomRecord("KICK", ch, target)
 	if !ok {
 		return nil
 	}
@@ -865,6 +869,13 @@ func (c *client) roomMode(ch *channel, m ircmsg.Message) error {
 		doc, ok := c.roomRecord("MODE", ch)
 		if !ok {
 			return nil
+		}
+		if doc.hashed() {
+			if err := c.net.loadAll(c.ctx, &doc); err != nil {
+				c.log.Warn("irc: reading a room's bans", zap.String("err", err.Error()))
+				busy()
+				return nil
+			}
 		}
 		names := make([]string, 0, len(doc.Banned))
 		for a := range doc.Banned {
@@ -971,7 +982,7 @@ func (c *client) listCmd() {
 		c.log.Warn("irc: reading the directory of rooms", zap.String("err", err.Error()))
 	}
 	for _, d := range rooms {
-		c.numeric("322", d.Name, strconv.Itoa(len(d.Members)), d.topic().Text)
+		c.numeric("322", d.Name, strconv.Itoa(d.memberCount()), d.topic().Text)
 	}
 	c.numeric("323", "End of /LIST")
 	c.rc.AddFuel(1 + int64(len(rooms))/50)

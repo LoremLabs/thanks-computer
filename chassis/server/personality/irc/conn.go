@@ -718,7 +718,7 @@ func (c *client) joinCmd(m ircmsg.Message) error {
 			c.numeric("405", name, "You have joined too many channels")
 			continue
 		}
-		doc, found, err := c.net.room(c.ctx, fold(name))
+		doc, found, err := c.net.room(c.ctx, fold(name), c.account)
 		if err != nil {
 			c.log.Warn("irc: reading a room", zap.String("err", err.Error()))
 			c.fail("JOIN", "TEMPORARILY_UNAVAILABLE", name, "Couldn't join just now; try again")

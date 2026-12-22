@@ -31,6 +31,8 @@
 //     and DeleteMulti (one multi-key DEL): batch operations outside
 //     store.Store that chassis/kv discovers by interface to serve
 //     txco://kv/mget, kv/mset and kv/mdelete.
+//   - Added hashes (hash.go): native redis hashes that chassis/kv discovers
+//     by interface, for the chassis's own records.
 package redisstore
 
 import (
@@ -99,6 +101,8 @@ type Store struct {
 	client *redis.Client
 	script *redis.Script
 	mset   *redis.Script // msetScript: PutMulti's atomic batch write
+	hadd   *redis.Script // hashAddScript: HashAdd
+	hmove  *redis.Script // hashMoveScript: HashMove
 }
 
 // New creates the redis-backed store. ctx is unused (the client dials
@@ -125,6 +129,8 @@ func New(_ context.Context, endpoints []string, options *Config) (*Store, error)
 		client: redis.NewClient(opt),
 		script: redis.NewScript(casScript),
 		mset:   redis.NewScript(msetScript),
+		hadd:   redis.NewScript(hashAddScript),
+		hmove:  redis.NewScript(hashMoveScript),
 	}, nil
 }
 

@@ -537,3 +537,77 @@ func TestNodeCutOffFromKVComesBack(t *testing.T) {
 	alice.send("PRIVMSG #lobby :still here")
 	bob.expect("PRIVMSG #lobby :still here")
 }
+
+// hashStore is the hashes a store offers chassis/kv (kv.hasher).
+type hashStore interface {
+	HashRead(ctx context.Context, keys, fields, lens []string) ([][]byte, []int, error)
+	HashAdd(ctx context.Context, key, field string, value []byte, max int, counted []string) (int, error)
+	HashMove(ctx context.Context, from, fromField, to, toField string, value []byte) (bool, error)
+	HashSet(ctx context.Context, key string, fields []string, values [][]byte) error
+	HashDel(ctx context.Context, key string, fields []string) (int, error)
+	HashScan(ctx context.Context, key, cursor string, limit int) ([]string, [][]byte, string, error)
+	HashDrop(ctx context.Context, keys []string) error
+}
+
+func (c *cuttable) hashes() (hashStore, error) {
+	if c.cut.Load() {
+		return nil, errKVCut
+	}
+	return c.Store.(hashStore), nil
+}
+
+func (c *cuttable) HashRead(ctx context.Context, keys, fields, lens []string) ([][]byte, []int, error) {
+	h, err := c.hashes()
+	if err != nil {
+		return nil, nil, err
+	}
+	return h.HashRead(ctx, keys, fields, lens)
+}
+
+func (c *cuttable) HashAdd(ctx context.Context, key, field string, value []byte, max int, counted []string) (int, error) {
+	h, err := c.hashes()
+	if err != nil {
+		return 0, err
+	}
+	return h.HashAdd(ctx, key, field, value, max, counted)
+}
+
+func (c *cuttable) HashMove(ctx context.Context, from, fromField, to, toField string, value []byte) (bool, error) {
+	h, err := c.hashes()
+	if err != nil {
+		return false, err
+	}
+	return h.HashMove(ctx, from, fromField, to, toField, value)
+}
+
+func (c *cuttable) HashSet(ctx context.Context, key string, fields []string, values [][]byte) error {
+	h, err := c.hashes()
+	if err != nil {
+		return err
+	}
+	return h.HashSet(ctx, key, fields, values)
+}
+
+func (c *cuttable) HashDel(ctx context.Context, key string, fields []string) (int, error) {
+	h, err := c.hashes()
+	if err != nil {
+		return 0, err
+	}
+	return h.HashDel(ctx, key, fields)
+}
+
+func (c *cuttable) HashScan(ctx context.Context, key, cursor string, limit int) ([]string, [][]byte, string, error) {
+	h, err := c.hashes()
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return h.HashScan(ctx, key, cursor, limit)
+}
+
+func (c *cuttable) HashDrop(ctx context.Context, keys []string) error {
+	h, err := c.hashes()
+	if err != nil {
+		return err
+	}
+	return h.HashDrop(ctx, keys)
+}

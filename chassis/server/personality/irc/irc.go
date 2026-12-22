@@ -62,6 +62,7 @@ type settings struct {
 	fillWait        time.Duration // how long an early message waits for the one before it
 	maxLogins       int           // failed sign-ins before the connection is closed
 	limits          limits        // the caps on rooms: failsafes (rooms.go)
+	roomSets        bool          // make rooms version 3, and convert version 2 as read (roomsets.go)
 
 	// With a relay (cluster.go).
 	leaseTTL    time.Duration // how long this node's lease outlives its last renewal
@@ -98,6 +99,7 @@ func parseSettings(conf config.Config) (settings, error) {
 		fillWait:        200 * time.Millisecond,
 		maxLogins:       3,
 		limits:          defaultLimits,
+		roomSets:        convertRooms,
 	}
 	var err error
 	for _, d := range []struct {

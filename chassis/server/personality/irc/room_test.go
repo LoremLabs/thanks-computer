@@ -86,9 +86,14 @@ func (c *testClient) probe(lines []string, names ...string) []string {
 	return out
 }
 
+// roomOf is a room's record as a version-2 one has it: everyone in it.
 func roomOf(h *harness, s *server, name string) roomDoc {
 	h.t.Helper()
-	d, _, err := s.network("t1").room(context.Background(), fold(name))
+	n := s.network("t1")
+	d, _, err := n.room(context.Background(), fold(name))
+	if err == nil && d.hashed() && d.live() {
+		err = n.loadAll(context.Background(), &d)
+	}
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -652,7 +657,7 @@ func (c *testClient) linkOf(room string, now func() time.Time) string {
 // TestALinkToAFullRoom — a link lets in nobody past the room's people
 // (its failsafe, lowered here to 3: alice, the link, and bob).
 func TestALinkToAFullRoom(t *testing.T) {
-	h := newHarness(t, func(s *settings) { s.limits.people = 3 })
+	h := newHarness(t, func(s *settings) { s.limits.people, s.limits.recordPeople = 3, 3 })
 	h.setRules(roomRules)
 	alice, bob, carol := h.dial("alice"), h.dial("bob"), h.dial("carol")
 	alice.signIn("alice", h.token("a", "chat-app"))

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -33,7 +34,9 @@ import (
 //
 //	room.<chanID>  the room: its owner and mode, its topic, its members
 //	               (each with the first seq of the log they may read),
-//	               its invitations and bans, and its log's generation
+//	               its invitations and bans, and its log's generation;
+//	               or, at version 3, the room alone, and its sets in
+//	               hashes of their own (roomsets.go)
 //	rooms.<acct>   an account's rooms and invitations, for ROOM LIST
 //	directory      the public rooms, for LIST
 //	link.<hash>    an invitation link: the room it is to, by the SHA-256
@@ -159,11 +162,19 @@ type roomDoc struct {
 	Mode    string                `json:"mode"`           // public or private
 	Kind    string                `json:"kind,omitempty"` // "group", or a room
 	Topic   *topicDoc             `json:"topic,omitempty"`
-	Members map[string]roomMember `json:"members"`
+	Sets    string                `json:"sets,omitempty"` // version 3: the id of its sets' hashes
+	Members map[string]roomMember `json:"members,omitempty"`
 	Invited map[string]roomInvite `json:"invited,omitempty"`
 	Banned  map[string]roomBan    `json:"banned,omitempty"`
 	Links   map[string]roomLink   `json:"links,omitempty"`   // open links, by their tokens' hashes
 	Deleted *time.Time            `json:"deleted,omitempty"` // a tombstone, while it is purged
+
+	// Read from a version-3 record's sets: partial, the maps above hold
+	// only what was read, of the accounts in read; and how many entries
+	// each set has.
+	partial                    bool
+	read                       map[string]bool
+	nMembers, nInvited, nLinks int
 }
 
 func (d *roomDoc) live() bool { return d.Name != "" && d.Deleted == nil }
@@ -203,8 +214,12 @@ func (d *roomDoc) byFor(account string) string {
 	return account
 }
 
-// memberNames are the room's members' accounts, in order.
+// memberNames are the room's members' accounts, in order: of a version-3
+// room, only once read whole (memberList).
 func (d *roomDoc) memberNames() []string {
+	if strictReads && d.hashed() && d.partial {
+		panic("irc: a room's members listed from a partial read")
+	}
 	out := make([]string, 0, len(d.Members))
 	for a := range d.Members {
 		out = append(out, a)
@@ -214,16 +229,19 @@ func (d *roomDoc) memberNames() []string {
 }
 
 func (d *roomDoc) member(account string) bool {
+	d.checkRead(account)
 	_, ok := d.Members[account]
 	return d.live() && ok
 }
 
 func (d *roomDoc) invited(account string) bool {
+	d.checkRead(account)
 	_, ok := d.Invited[account]
 	return d.live() && ok
 }
 
 func (d *roomDoc) banned(account string) bool {
+	d.checkRead(account)
 	_, ok := d.Banned[account]
 	return ok
 }
@@ -236,8 +254,22 @@ func (d *roomDoc) topic() topicDoc {
 }
 
 // people is how many the room has room for less: its members, its
-// invitations and its open links.
-func (d *roomDoc) people() int { return len(d.Members) + len(d.Invited) + len(d.Links) }
+// invitations and its open links (of a version-3 room, links not yet
+// found expired too).
+func (d *roomDoc) people() int {
+	if d.hashed() {
+		return d.nMembers + d.nInvited + d.nLinks
+	}
+	return len(d.Members) + len(d.Invited) + len(d.Links)
+}
+
+// memberCount is how many members the room has.
+func (d *roomDoc) memberCount() int {
+	if d.hashed() {
+		return d.nMembers
+	}
+	return len(d.Members)
+}
 
 // openLinks is how many of the room's links are open at now.
 func (d *roomDoc) openLinks(now time.Time) int {
@@ -255,15 +287,16 @@ func (d *roomDoc) openLinks(now time.Time) int {
 // allow, and bounds what one record holds (a member is about 100 bytes, a
 // link about 180), or what one command reads.
 type limits struct {
-	rooms     int // rooms an account owns or is in; CHANLIMIT is one more, for #lobby
-	people    int // a room's members, invitations and open links
-	links     int // a room's open invitation links
-	bans      int // a room's bans
-	invited   int // pending invitations an account's index keeps; past it, the oldest go
-	directory int // public rooms, which LIST reads every record of
+	rooms        int // rooms an account owns or is in; CHANLIMIT is one more, for #lobby
+	people       int // a room's members, invitations and open links, in hashes (roomsets.go)
+	recordPeople int // the same, of a version-2 room, whose record holds them all
+	links        int // a room's open invitation links
+	bans         int // a room's bans
+	invited      int // pending invitations an account's index keeps; past it, the oldest go
+	directory    int // public rooms, which LIST reads every record of
 }
 
-var defaultLimits = limits{rooms: 1000, people: 2000, links: 1000, bans: 2000, invited: 1000, directory: 1000}
+var defaultLimits = limits{rooms: 1000, people: 10000, recordPeople: 2000, links: 1000, bans: 2000, invited: 1000, directory: 1000}
 
 // channels is how many channels a connection may be in (CHANLIMIT): its
 // rooms, and #lobby.
@@ -377,19 +410,6 @@ func editJSON[T any](ctx context.Context, n *network, key string, ttl time.Durat
 	return zero, errContention
 }
 
-// room reads a room's record.
-func (n *network) room(ctx context.Context, folded string) (roomDoc, bool, error) {
-	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, roomKey(folded))
-	if err != nil || !found {
-		return roomDoc{}, false, err
-	}
-	var d roomDoc
-	if err := json.Unmarshal(raw, &d); err != nil {
-		return roomDoc{}, false, errors.New("irc: a room's record is unreadable")
-	}
-	return d, true, nil
-}
-
 // editRoom changes a live room's record with fn and returns it as
 // written, its expired links dropped. A room deleted, never made, or
 // (gen, when not 0) at another generation is errRoomGone.
@@ -415,6 +435,17 @@ func (n *network) editRoom(ctx context.Context, folded string, gen int64, ttl ti
 		}
 		if d.Banned == nil {
 			d.Banned = map[string]roomBan{}
+		}
+		return fn(d)
+	})
+}
+
+// editSets is editRoom for a change to a version-2 record's sets:
+// errSetsMoved if it is version 3, whose sets are hashes.
+func (n *network) editSets(ctx context.Context, folded string, gen int64, fn func(d *roomDoc) error) (roomDoc, error) {
+	return n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
+		if d.hashed() {
+			return errSetsMoved
 		}
 		return fn(d)
 	})
@@ -507,7 +538,7 @@ func (n *network) publicRooms(ctx context.Context) ([]roomDoc, error) {
 	if json.Unmarshal(raw, &dir) != nil {
 		return nil, errors.New("irc: the directory of rooms is unreadable")
 	}
-	docs, err := n.rooms(ctx, dir.Rooms)
+	docs, err := n.rooms(ctx, dir.Rooms, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -522,8 +553,9 @@ func (n *network) publicRooms(ctx context.Context) ([]roomDoc, error) {
 
 // rooms reads the records of the rooms named (by folded name), in name
 // order, as many at a time as the KV reads at once; a record missing or
-// unreadable is a zero roomDoc.
-func (n *network) rooms(ctx context.Context, names map[string]time.Time) ([]roomDoc, error) {
+// unreadable is a zero roomDoc. Of a version-3 room it reads what its sets
+// say of account (none: nothing), and with counts how many members it has.
+func (n *network) rooms(ctx context.Context, names map[string]time.Time, account string, counts bool) ([]roomDoc, error) {
 	sorted := make([]string, 0, len(names))
 	for f := range names {
 		sorted = append(sorted, f)
@@ -542,12 +574,79 @@ func (n *network) rooms(ctx context.Context, names map[string]time.Time) ([]room
 		}
 		for i, f := range chunk {
 			var d roomDoc
+			// A version-2 record is read as it is: a list converts
+			// nothing, as it changes nothing.
 			if hits[i].Found && json.Unmarshal(hits[i].Value, &d) == nil && d.Name == f {
 				out[start+i] = d
 			}
 		}
 	}
-	return out, nil
+	return out, n.loadMany(ctx, out, account, counts)
+}
+
+// loadMany reads, into each live version-3 room of docs, what its sets say
+// of account, and with counts how many members it has, as few reads as the
+// KV allows.
+func (n *network) loadMany(ctx context.Context, docs []roomDoc, account string, counts bool) error {
+	per := 0
+	if account != "" {
+		per += 2
+	}
+	if counts {
+		per++
+	}
+	if per == 0 {
+		return nil
+	}
+	var todo []int
+	for i := range docs {
+		if docs[i].hashed() && docs[i].live() {
+			todo = append(todo, i)
+		}
+	}
+	for len(todo) > 0 {
+		chunk := todo[:min(len(todo), kvstore.MaxBatchItems/per)]
+		todo = todo[len(chunk):]
+		var fields []kvstore.HField
+		var lens []string
+		for _, i := range chunk {
+			d := docs[i]
+			if account != "" {
+				fields = append(fields,
+					kvstore.HField{Key: setKey(d, setMembers), Field: account},
+					kvstore.HField{Key: setKey(d, setInvited), Field: account})
+			}
+			if counts {
+				lens = append(lens, setKey(d, setMembers))
+			}
+		}
+		vals, ns, err := n.srv.kv.HRead(ctx, n.tenant, setsNS, fields, lens)
+		if err != nil {
+			return err
+		}
+		for j, i := range chunk {
+			d := &docs[i]
+			d.partial, d.read = true, map[string]bool{}
+			d.Members, d.Invited = map[string]roomMember{}, map[string]roomInvite{}
+			if account != "" {
+				d.read[account] = true
+				if v := vals[2*j]; v != nil {
+					var m roomMember
+					_ = json.Unmarshal(v, &m)
+					d.Members[account] = m
+				}
+				if v := vals[2*j+1]; v != nil {
+					var iv roomInvite
+					_ = json.Unmarshal(v, &iv)
+					d.Invited[account] = iv
+				}
+			}
+			if counts {
+				d.nMembers = ns[j]
+			}
+		}
+	}
+	return nil
 }
 
 // roomView is one of an account's rooms as its record has it.
@@ -573,7 +672,7 @@ func (n *network) myRooms(ctx context.Context, account string) ([]roomView, erro
 	for f, e := range idx.Rooms {
 		at[f] = e.At
 	}
-	docs, err := n.rooms(ctx, at)
+	docs, err := n.rooms(ctx, at, account, false)
 	if err != nil {
 		return nil, err
 	}
@@ -677,7 +776,12 @@ func (n *network) createRoom(ctx context.Context, owner, folded, mode string) (r
 		V: 2, Name: folded, Owner: owner, Created: now, Gen: gen, Mode: mode,
 		Members: map[string]roomMember{owner: {Since: 1, At: now}},
 	}
-	if err := n.claimRoom(ctx, doc); err != nil {
+	if n.srv.cfg.roomSets {
+		doc, err = n.claimSets(ctx, doc)
+	} else {
+		err = n.claimRoom(ctx, doc)
+	}
+	if err != nil {
 		return roomDoc{}, err // the owner's entry, if not theirs, is mended away
 	}
 	if mode == modePublic {
@@ -762,6 +866,9 @@ func (n *network) createGroup(ctx context.Context, folded, by string, people []s
 		return roomDoc{}, err
 	}
 	doc.Gen = gen
+	if n.srv.cfg.roomSets {
+		return n.claimSets(ctx, doc)
+	}
 	if err := n.claimRoom(ctx, doc); err != nil {
 		return roomDoc{}, err
 	}
@@ -783,26 +890,66 @@ func (n *network) addToGroup(ctx context.Context, folded, account, by string, ge
 		return false, err
 	}
 	now := n.srv.now().UTC()
-	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
-		added = false // a retry starts again
-		_, invited := d.Invited[account]
-		switch {
-		case !d.group():
-			return errRoomGone
-		case d.member(account):
-			return errUnchanged
-		case !invited && d.people() >= n.srv.cfg.limits.people:
-			return errRoomFull
+	m := roomMember{Since: head.HighSeq + 1, At: now, By: by}
+	for range 2 {
+		d, found, err := n.head(ctx, folded)
+		if err != nil {
+			return false, err
 		}
-		delete(d.Invited, account)
-		d.Members[account] = roomMember{Since: head.HighSeq + 1, At: now, By: by}
-		added = true
-		return nil
-	})
-	if err != nil || !added {
+		if !found || !d.live() || d.Gen != gen || !d.group() {
+			return false, errRoomGone
+		}
+		if d.hashed() {
+			if added, err = n.addToGroupSets(ctx, d, account, m); err != nil || !added {
+				return false, err
+			}
+			return true, n.appendRoom(ctx, d, typeAdd, addDoc{Account: account, By: by})
+		}
+		doc, err := n.editSets(ctx, folded, gen, func(d *roomDoc) error {
+			added = false // a retry starts again
+			_, invited := d.Invited[account]
+			switch {
+			case !d.group():
+				return errRoomGone
+			case d.member(account):
+				return errUnchanged
+			case !invited && d.people() >= n.srv.cfg.limits.recordPeople:
+				return errRoomFull
+			}
+			delete(d.Invited, account)
+			d.Members[account] = m
+			added = true
+			return nil
+		})
+		if errors.Is(err, errSetsMoved) {
+			continue
+		}
+		if err != nil || !added {
+			return false, err
+		}
+		return true, n.appendRoom(ctx, doc, typeAdd, addDoc{Account: account, By: by})
+	}
+	return false, errContention
+}
+
+// addToGroupSets is addToGroup on a version-3 group d: an invitation (from
+// someone they had muted) becomes a membership, or a membership is added.
+func (n *network) addToGroupSets(ctx context.Context, d roomDoc, account string, m roomMember) (bool, error) {
+	vals, err := n.fields(ctx, d, account, setMembers, setInvited)
+	if err != nil || vals[0] != nil {
 		return false, err
 	}
-	return true, n.appendRoom(ctx, doc, typeAdd, addDoc{Account: account, By: by})
+	if vals[1] != nil {
+		b, _ := json.Marshal(m)
+		moved, err := n.srv.kv.HMove(ctx, n.tenant, setsNS, setKey(d, setInvited), account, setKey(d, setMembers), account, b)
+		if err != nil {
+			return false, err
+		}
+		if moved {
+			return true, n.recheck(ctx, d, setMembers, account)
+		}
+	}
+	return n.addPerson(ctx, d, setMembers, account, m)
 }
 
 // endIfEmpty deletes the group folded once nobody is in it: its last
@@ -813,7 +960,7 @@ func (n *network) endIfEmpty(ctx context.Context, folded, by string) {
 		n.srv.log.Warn("irc: reading a group", zap.String("err", err.Error()))
 		return
 	}
-	if !found || !doc.live() || !doc.group() || len(doc.Members) > 0 {
+	if !found || !doc.live() || !doc.group() || doc.memberCount() > 0 {
 		return
 	}
 	if _, err := n.deleteRoom(ctx, folded, by); err != nil && !errors.Is(err, errRoomGone) {
@@ -836,24 +983,39 @@ func (n *network) enter(ctx context.Context, folded, account string, gen int64) 
 		return err
 	}
 	now := n.srv.now().UTC()
-	_, err = n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
-		if _, ok := d.Members[account]; ok {
-			return errUnchanged
+	for range 2 {
+		d, found, err := n.head(ctx, folded)
+		if err != nil {
+			return err
 		}
-		inv, invited := d.Invited[account]
-		switch {
-		case d.banned(account):
-			return errBanned
-		case d.private() && !invited:
-			return errNotInvited
-		case !invited && d.people() >= n.srv.cfg.limits.people:
-			return errRoomFull
+		if !found || !d.live() || d.Gen != gen {
+			return errRoomGone
 		}
-		delete(d.Invited, account)
-		d.Members[account] = roomMember{Since: head.HighSeq + 1, At: now, By: inv.By}
-		return nil
-	})
-	return err
+		if d.hashed() {
+			return n.enterSets(ctx, d, account, head.HighSeq+1, now)
+		}
+		_, err = n.editSets(ctx, folded, gen, func(d *roomDoc) error {
+			if _, ok := d.Members[account]; ok {
+				return errUnchanged
+			}
+			inv, invited := d.Invited[account]
+			switch {
+			case d.banned(account):
+				return errBanned
+			case d.private() && !invited:
+				return errNotInvited
+			case !invited && d.people() >= n.srv.cfg.limits.recordPeople:
+				return errRoomFull
+			}
+			delete(d.Invited, account)
+			d.Members[account] = roomMember{Since: head.HighSeq + 1, At: now, By: inv.By}
+			return nil
+		})
+		if !errors.Is(err, errSetsMoved) {
+			return err
+		}
+	}
+	return errContention
 }
 
 // invite records an invitation: the invitee's index, then the record.
@@ -862,35 +1024,92 @@ func (n *network) invite(ctx context.Context, folded, account, by string, gen in
 		return err
 	}
 	now := n.srv.now().UTC()
-	_, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
-		switch {
-		case d.member(account), d.invited(account):
-			return errUnchanged
-		case d.banned(account):
-			return errBanned
-		case d.people() >= n.srv.cfg.limits.people:
-			return errRoomFull
+	for range 2 {
+		d, found, err := n.head(ctx, folded)
+		if err != nil {
+			return err
 		}
-		d.Invited[account] = roomInvite{By: by, At: now}
-		return nil
-	})
-	return err
+		if !found || !d.live() || (gen != 0 && d.Gen != gen) {
+			return errRoomGone
+		}
+		if d.hashed() {
+			vals, err := n.fields(ctx, d, account, setMembers, setInvited, setBans)
+			switch {
+			case err != nil:
+				return err
+			case vals[0] != nil, vals[1] != nil:
+				return nil
+			case vals[2] != nil:
+				return errBanned
+			}
+			_, err = n.addPerson(ctx, d, setInvited, account, roomInvite{By: by, At: now})
+			return err
+		}
+		_, err = n.editSets(ctx, folded, gen, func(d *roomDoc) error {
+			switch {
+			case d.member(account), d.invited(account):
+				return errUnchanged
+			case d.banned(account):
+				return errBanned
+			case d.people() >= n.srv.cfg.limits.recordPeople:
+				return errRoomFull
+			}
+			d.Invited[account] = roomInvite{By: by, At: now}
+			return nil
+		})
+		if !errors.Is(err, errSetsMoved) {
+			return err
+		}
+	}
+	return errContention
 }
 
 // withdraw drops an invitation: the record, then the index.
 func (n *network) withdraw(ctx context.Context, folded, account string) error {
-	_, err := n.editRoom(ctx, folded, 0, 0, func(d *roomDoc) error {
+	err := n.dropEntry(ctx, folded, setInvited, account, errNotInvited, func(d *roomDoc) bool {
 		if _, ok := d.Invited[account]; !ok {
-			return errNotInvited
+			return false
 		}
 		delete(d.Invited, account)
-		return nil
+		return true
 	})
 	if err != nil {
 		return err
 	}
 	n.forget(ctx, account, folded, false)
 	return nil
+}
+
+// dropEntry takes field out of one of a live room's sets, at whatever
+// generation: of a version-2 record by fn, which reports whether it was
+// there. Not there is absent.
+func (n *network) dropEntry(ctx context.Context, folded, set, field string, absent error, fn func(d *roomDoc) bool) error {
+	for range 2 {
+		d, found, err := n.head(ctx, folded)
+		if err != nil {
+			return err
+		}
+		if !found || !d.live() {
+			return errRoomGone
+		}
+		if d.hashed() {
+			gone, err := n.srv.kv.HDel(ctx, n.tenant, setsNS, setKey(d, set), field)
+			if err == nil && gone == 0 {
+				err = absent
+			}
+			return err
+		}
+		_, err = n.editSets(ctx, folded, 0, func(d *roomDoc) error {
+			if !fn(d) {
+				return absent
+			}
+			return nil
+		})
+		if !errors.Is(err, errSetsMoved) {
+			return err
+		}
+	}
+	return errContention
 }
 
 // forget takes a room out of an account's index, and for a member its
@@ -911,12 +1130,12 @@ func (n *network) forget(ctx context.Context, account, folded string, member boo
 // out of its index. Then a kick in the room's log tells every node, in
 // order, to take its connections out.
 func (n *network) removeMember(ctx context.Context, folded, account, by, reason string) error {
-	doc, err := n.editRoom(ctx, folded, 0, 0, func(d *roomDoc) error {
+	err := n.dropEntry(ctx, folded, setMembers, account, errNotMember, func(d *roomDoc) bool {
 		if _, ok := d.Members[account]; !ok {
-			return errNotMember
+			return false
 		}
 		delete(d.Members, account)
-		return nil
+		return true
 	})
 	if err != nil {
 		return err
@@ -925,6 +1144,13 @@ func (n *network) removeMember(ctx context.Context, folded, account, by, reason 
 	// isn't, whether or not the kick below reaches the log.
 	n.srv.surfaceLeft(n.tenant, folded, account)
 	n.forget(ctx, account, folded, true)
+	doc, found, err := n.head(ctx, folded)
+	if err != nil {
+		return err
+	}
+	if !found || !doc.live() {
+		return errRoomGone
+	}
 	return n.appendRoom(ctx, doc, typeKick, kickDoc{Account: account, By: by, Reason: reason})
 }
 
@@ -961,24 +1187,63 @@ func (n *network) setMode(ctx context.Context, folded, by, mode string, gen int6
 func (n *network) ban(ctx context.Context, folded, target, by string, gen int64) error {
 	var changed, member, invited bool
 	now := n.srv.now().UTC()
-	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
-		changed, member, invited = false, false, false // a retry starts again
-		switch {
-		case d.banned(target):
-			return errUnchanged
-		case len(d.Banned) >= n.srv.cfg.limits.bans:
-			return errManyBans
+	var doc roomDoc
+	for range 2 {
+		d, found, err := n.head(ctx, folded)
+		if err != nil {
+			return err
 		}
-		_, member = d.Members[target]
-		_, invited = d.Invited[target]
-		delete(d.Members, target)
-		delete(d.Invited, target)
-		d.Banned[target] = roomBan{By: by, At: now}
-		changed = true
+		if !found || !d.live() || d.Gen != gen {
+			return errRoomGone
+		}
+		if d.hashed() {
+			// The ban first: a join that raced it reads it after. Banned
+			// already, the rest is done again, in case it wasn't.
+			b, _ := json.Marshal(roomBan{By: by, At: now})
+			added, err := n.srv.kv.HAdd(ctx, n.tenant, setsNS, setKey(d, setBans), target, b, n.srv.cfg.limits.bans)
+			switch {
+			case errors.Is(err, kvstore.ErrHashFull):
+				return errManyBans
+			case err != nil:
+				return err
+			}
+			gone, err := n.srv.kv.HDel(ctx, n.tenant, setsNS, setKey(d, setMembers), target)
+			if err != nil {
+				return err
+			}
+			was, err := n.srv.kv.HDel(ctx, n.tenant, setsNS, setKey(d, setInvited), target)
+			if err != nil {
+				return err
+			}
+			changed, member, invited, doc = added || gone > 0 || was > 0, gone > 0, was > 0, d
+			break
+		}
+		doc, err = n.editSets(ctx, folded, gen, func(d *roomDoc) error {
+			changed, member, invited = false, false, false // a retry starts again
+			switch {
+			case d.banned(target):
+				return errUnchanged
+			case len(d.Banned) >= n.srv.cfg.limits.bans:
+				return errManyBans
+			}
+			_, member = d.Members[target]
+			_, invited = d.Invited[target]
+			delete(d.Members, target)
+			delete(d.Invited, target)
+			d.Banned[target] = roomBan{By: by, At: now}
+			changed = true
+			return nil
+		})
+		if errors.Is(err, errSetsMoved) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
+	}
+	if !changed {
 		return nil
-	})
-	if err != nil || !changed {
-		return err
 	}
 	if member {
 		n.srv.surfaceLeft(n.tenant, folded, target)
@@ -995,17 +1260,42 @@ func (n *network) ban(ctx context.Context, folded, target, by string, gen int64)
 // unban lets target join the room again; not banned, nothing happens.
 func (n *network) unban(ctx context.Context, folded, target, by string, gen int64) error {
 	var changed bool
-	doc, err := n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
-		changed = false // a retry starts again
-		if !d.banned(target) {
-			return errUnchanged
+	var doc roomDoc
+	for range 2 {
+		d, found, err := n.head(ctx, folded)
+		if err != nil {
+			return err
 		}
-		delete(d.Banned, target)
-		changed = true
+		if !found || !d.live() || d.Gen != gen {
+			return errRoomGone
+		}
+		if d.hashed() {
+			gone, err := n.srv.kv.HDel(ctx, n.tenant, setsNS, setKey(d, setBans), target)
+			if err != nil {
+				return err
+			}
+			changed, doc = gone > 0, d
+			break
+		}
+		doc, err = n.editSets(ctx, folded, gen, func(d *roomDoc) error {
+			changed = false // a retry starts again
+			if !d.banned(target) {
+				return errUnchanged
+			}
+			delete(d.Banned, target)
+			changed = true
+			return nil
+		})
+		if errors.Is(err, errSetsMoved) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
+	}
+	if !changed {
 		return nil
-	})
-	if err != nil || !changed {
-		return err
 	}
 	return n.appendRoom(ctx, doc, typeMode, modeDoc{By: by, Mode: "-b", Target: target})
 }
@@ -1061,10 +1351,13 @@ func (n *network) purgeRoom(ctx context.Context, doc roomDoc) {
 			n.srv.log.Warn("irc: purging a room: "+what, zap.String("err", err.Error()))
 		}
 	}
+	if doc.hashed() {
+		warn("its sets", n.loadAll(ctx, &doc))
+	}
 	ref := chanRef(n.tenant, id)
 	_, err := n.srv.logs.Delete(ctx, ref.Tenant, ref.Namespace, ref.Name)
 	warn("its log", err)
-	people := make([]string, 0, doc.people())
+	people := make([]string, 0, len(doc.Members)+len(doc.Invited))
 	for a := range doc.Members {
 		people = append(people, a)
 	}
@@ -1079,6 +1372,9 @@ func (n *network) purgeRoom(ctx context.Context, doc roomDoc) {
 		warn("a link", n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(h)))
 	}
 	n.list(ctx, f, false)
+	if doc.hashed() {
+		n.dropSets(ctx, doc)
+	}
 	if err == nil {
 		warn("its record", n.srv.kv.Delete(ctx, n.tenant, clusterNS, roomKey(f)))
 	}
@@ -1096,18 +1392,7 @@ func (n *network) makeLink(ctx context.Context, folded, by string, gen int64) (s
 	}
 	now := n.srv.now().UTC()
 	expires := now.Add(linkTTL)
-	_, err = n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
-		switch {
-		case !d.member(by):
-			return errNotMember
-		case len(d.Links) >= n.srv.cfg.limits.links:
-			return errManyLinks
-		case d.people() >= n.srv.cfg.limits.people:
-			return errRoomFull
-		}
-		d.Links[hash] = roomLink{By: by, At: now, Expires: expires}
-		return nil
-	})
+	err = n.addLink(ctx, folded, by, gen, hash, roomLink{By: by, At: now, Expires: expires})
 	if err != nil {
 		if derr := n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(hash)); derr != nil {
 			n.srv.log.Warn("irc: deleting a link not made", zap.String("err", derr.Error()))
@@ -1115,6 +1400,62 @@ func (n *network) makeLink(ctx context.Context, folded, by string, gen int64) (s
 		return "", time.Time{}, err
 	}
 	return token, expires, nil
+}
+
+// addLink puts an open link in the room's record, by one of its members.
+func (n *network) addLink(ctx context.Context, folded, by string, gen int64, hash string, l roomLink) error {
+	for range 2 {
+		d, found, err := n.room(ctx, folded, by)
+		if err != nil {
+			return err
+		}
+		if !found || !d.live() || d.Gen != gen {
+			return errRoomGone
+		}
+		if d.hashed() {
+			switch {
+			case !d.member(by):
+				return errNotMember
+			case n.full(ctx, &d):
+				return errRoomFull
+			}
+			b, _ := json.Marshal(l)
+			for try := range 2 {
+				added, err := n.srv.kv.HAdd(ctx, n.tenant, setsNS, setKey(d, setLinks), hash, b, n.srv.cfg.limits.links)
+				if !errors.Is(err, kvstore.ErrHashFull) {
+					if err == nil && !added {
+						err = errors.New("irc: a link's hash is taken")
+					}
+					if err != nil {
+						return err
+					}
+					return n.recheck(ctx, d, setLinks, hash)
+				}
+				if try == 0 {
+					if _, err := n.openLinksOf(ctx, &d); err != nil { // makes room, if any expired
+						return err
+					}
+				}
+			}
+			return errManyLinks
+		}
+		_, err = n.editSets(ctx, folded, gen, func(d *roomDoc) error {
+			switch {
+			case !d.member(by):
+				return errNotMember
+			case len(d.Links) >= n.srv.cfg.limits.links:
+				return errManyLinks
+			case d.people() >= n.srv.cfg.limits.recordPeople:
+				return errRoomFull
+			}
+			d.Links[hash] = l
+			return nil
+		})
+		if !errors.Is(err, errSetsMoved) {
+			return err
+		}
+	}
+	return errContention
 }
 
 // invitation is what an invitation link a first sign-in brings is: who
@@ -1140,7 +1481,7 @@ func (n *network) invitationFor(ctx context.Context, token string) (invitation, 
 	if ld.Room == "" {
 		return n.ownInvitation(ctx, ld.By, hash)
 	}
-	doc, found, err := n.room(ctx, ld.Room)
+	doc, found, err := n.roomRead(ctx, ld.Room, nil, []string{hash})
 	if err != nil {
 		return invitation{}, err
 	}
@@ -1169,81 +1510,142 @@ func (n *network) redeemLink(ctx context.Context, token, account string) (doc ro
 	if !found || json.Unmarshal(raw, &ld) != nil {
 		return roomDoc{}, "", false, errBadLink
 	}
-	doc, found, err = n.room(ctx, ld.Room)
-	if err != nil {
-		return roomDoc{}, "", false, err
-	}
-	l, open := doc.Links[hash]
-	switch {
-	case !found || !doc.live() || doc.Gen != ld.Gen:
-		return roomDoc{}, "", false, errBadLink
-	case doc.member(account):
-		return doc, doc.Owner, false, nil
-	case doc.invited(account):
-		return doc, doc.Invited[account].By, false, nil
-	case !open || !n.srv.now().Before(l.Expires):
-		return roomDoc{}, "", false, errBadLink
-	case doc.banned(account):
-		return doc, "", false, errBanned
-	case doc.people() >= n.srv.cfg.limits.people:
-		return doc, "", false, errRoomFull
-	}
-	if err := n.setRoomEntry(ctx, account, ld.Room, roleInvited); err != nil {
-		return roomDoc{}, "", false, err
-	}
-	now := n.srv.now().UTC()
-	doc, err = n.editRoom(ctx, ld.Room, ld.Gen, 0, func(d *roomDoc) error {
-		used, by = false, ""
-		switch l, open := d.Links[hash]; {
-		case d.member(account):
-			by = d.Owner
-			return errUnchanged
-		case d.invited(account):
-			by = d.Invited[account].By
-			return errUnchanged
-		case !open:
-			return errBadLink
-		case d.banned(account):
-			return errBanned
-		case d.people() >= n.srv.cfg.limits.people:
-			return errRoomFull
-		default:
-			d.Invited[account] = roomInvite{By: l.By, At: now}
-			used, by = true, l.By
-			return nil
+	for range 2 {
+		doc, found, err = n.roomRead(ctx, ld.Room, []string{account}, []string{hash})
+		if err != nil {
+			return roomDoc{}, "", false, err
 		}
-	})
-	if errors.Is(err, errRoomGone) {
-		err = errBadLink
+		l, open := doc.Links[hash]
+		switch {
+		case !found || !doc.live() || doc.Gen != ld.Gen:
+			return roomDoc{}, "", false, errBadLink
+		case doc.member(account):
+			return doc, doc.Owner, false, nil
+		case doc.invited(account):
+			return doc, doc.Invited[account].By, false, nil
+		case !open || !n.srv.now().Before(l.Expires):
+			return roomDoc{}, "", false, errBadLink
+		case doc.banned(account):
+			return doc, "", false, errBanned
+		case n.full(ctx, &doc):
+			return doc, "", false, errRoomFull
+		}
+		if err := n.setRoomEntry(ctx, account, ld.Room, roleInvited); err != nil {
+			return roomDoc{}, "", false, err
+		}
+		now := n.srv.now().UTC()
+		if doc.hashed() {
+			added, err := n.addPerson(ctx, doc, setInvited, account, roomInvite{By: l.By, At: now})
+			switch {
+			case errors.Is(err, errRoomGone):
+				return roomDoc{}, "", false, errBadLink
+			case err != nil:
+				return doc, "", false, err
+			case added:
+				return doc, l.By, true, nil
+			}
+			// Invited meanwhile: by whom.
+			vals, err := n.fields(ctx, doc, account, setInvited)
+			if err != nil {
+				return roomDoc{}, "", false, err
+			}
+			var inv roomInvite
+			_ = json.Unmarshal(vals[0], &inv)
+			return doc, inv.By, false, nil
+		}
+		doc, err = n.editSets(ctx, ld.Room, ld.Gen, func(d *roomDoc) error {
+			used, by = false, ""
+			switch l, open := d.Links[hash]; {
+			case d.member(account):
+				by = d.Owner
+				return errUnchanged
+			case d.invited(account):
+				by = d.Invited[account].By
+				return errUnchanged
+			case !open:
+				return errBadLink
+			case d.banned(account):
+				return errBanned
+			case d.people() >= n.srv.cfg.limits.recordPeople:
+				return errRoomFull
+			default:
+				d.Invited[account] = roomInvite{By: l.By, At: now}
+				used, by = true, l.By
+				return nil
+			}
+		})
+		if errors.Is(err, errSetsMoved) {
+			continue
+		}
+		if errors.Is(err, errRoomGone) {
+			err = errBadLink
+		}
+		if err != nil {
+			return roomDoc{}, "", false, err
+		}
+		return doc, by, used, nil
 	}
-	if err != nil {
-		return roomDoc{}, "", false, err
-	}
-	return doc, by, used, nil
+	return roomDoc{}, "", false, errContention
 }
 
 // revokeLinks closes the open links to a room that by made, or, for its
 // owner, all of them, and says how many it closed.
 func (n *network) revokeLinks(ctx context.Context, folded, by string) (int, error) {
 	var gone []string
-	_, err := n.editRoom(ctx, folded, 0, 0, func(d *roomDoc) error {
-		gone = gone[:0]
-		if !d.member(by) {
-			return errNotMember
+	for range 2 {
+		d, found, err := n.room(ctx, folded, by)
+		if err != nil {
+			return 0, err
 		}
-		for h, l := range d.Links {
-			if l.By == by || d.Owner == by {
-				gone = append(gone, h)
-				delete(d.Links, h)
+		if !found || !d.live() {
+			return 0, errRoomGone
+		}
+		if d.hashed() {
+			if !d.member(by) {
+				return 0, errNotMember
 			}
+			err := n.scanSet(ctx, d, setLinks, func(h string, v json.RawMessage) {
+				var l roomLink
+				if json.Unmarshal(v, &l) == nil && (l.By == by || d.Owner == by) && !slices.Contains(gone, h) {
+					gone = append(gone, h)
+				}
+			})
+			if err != nil {
+				return 0, err
+			}
+			for rest := gone; len(rest) > 0; {
+				chunk := rest[:min(len(rest), kvstore.MaxBatchItems)]
+				rest = rest[len(chunk):]
+				if _, err := n.srv.kv.HDel(ctx, n.tenant, setsNS, setKey(d, setLinks), chunk...); err != nil {
+					return 0, err
+				}
+			}
+			break
 		}
-		if len(gone) == 0 {
-			return errUnchanged
+		_, err = n.editSets(ctx, folded, 0, func(d *roomDoc) error {
+			gone = gone[:0]
+			if !d.member(by) {
+				return errNotMember
+			}
+			for h, l := range d.Links {
+				if l.By == by || d.Owner == by {
+					gone = append(gone, h)
+					delete(d.Links, h)
+				}
+			}
+			if len(gone) == 0 {
+				return errUnchanged
+			}
+			return nil
+		})
+		if errors.Is(err, errSetsMoved) {
+			gone = gone[:0]
+			continue
 		}
-		return nil
-	})
-	if err != nil {
-		return 0, err
+		if err != nil {
+			return 0, err
+		}
+		break
 	}
 	for _, h := range gone {
 		if err := n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(h)); err != nil {

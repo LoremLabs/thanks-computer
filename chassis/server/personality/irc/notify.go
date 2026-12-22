@@ -110,9 +110,15 @@ func (c *client) notifyGroup(ch *channel, gen int64, msgID string, at time.Time,
 		if !found || !doc.live() || doc.Gen != gen || !doc.group() {
 			return
 		}
-		if len(doc.Members) > maxGroupNotify {
+		if doc.memberCount() > maxGroupNotify {
 			c.notifyLine(ch, gen, true, msgID, at, text, action)
 			return
+		}
+		if doc.hashed() {
+			if err := c.net.loadAll(ctx, &doc); err != nil {
+				c.log.Warn("irc: reading a group", zap.String("err", err.Error()))
+				return
+			}
 		}
 		for _, a := range doc.memberNames() {
 			if a == c.account {
@@ -178,7 +184,7 @@ func (c *client) runNotify(ctx context.Context, target string, base map[string]a
 func (n *network) mayRead(ctx context.Context, ch *channel, gen int64, accounts []string) ([]string, error) {
 	var out []string
 	if ch.room {
-		doc, found, err := n.room(ctx, ch.folded)
+		doc, found, err := n.room(ctx, ch.folded, accounts...)
 		if err != nil || !found || !doc.live() || doc.Gen != gen {
 			return nil, err
 		}

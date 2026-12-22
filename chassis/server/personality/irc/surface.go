@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -108,7 +107,11 @@ func (c *client) surfaceCmd(m ircmsg.Message) error {
 		// not a room, and asked of the rules as that (surface_chan.go).
 		return c.surfaceChan(verb, ch, param(m, 2))
 	}
-	doc, ok := c.roomFor("SURFACE", verb, param(m, 1))
+	var whose []string // WATCH: whose screen, as far as the room's sets go
+	if of := fold(strings.TrimPrefix(param(m, 2), "@")); verb == "WATCH" && validNick(of) {
+		whose = []string{of}
+	}
+	doc, ok := c.roomFor("SURFACE", verb, param(m, 1), whose...)
 	if !ok {
 		return nil
 	}
@@ -205,11 +208,12 @@ func (c *client) surfaceList(name string) error {
 		return nil
 	}
 	f := fold(doc.Name)
-	accounts := make([]string, 0, len(doc.Members))
-	for a := range doc.Members {
-		accounts = append(accounts, a)
+	accounts, err := c.net.memberList(c.ctx, doc)
+	if err != nil {
+		c.log.Warn("irc: reading a room's members", zap.String("err", err.Error()))
+		c.fail("SURFACE", "TEMPORARILY_UNAVAILABLE", "LIST", doc.Name, "Try again")
+		return nil
 	}
-	sort.Strings(accounts)
 	for _, a := range accounts {
 		on, err := hub.Sharing(c.ctx, c.net.tenant, f, doc.Gen, a)
 		if err != nil {
@@ -359,7 +363,7 @@ func (g surfaceGrants) memberIn(ctx context.Context, grant surface.Grant) (ok bo
 		// its time (Limits.MaxAge) and is asked for again then.
 		return true, "", nil
 	}
-	doc, found, err := g.s.network(grant.Tenant).room(ctx, grant.Room)
+	doc, found, err := g.s.network(grant.Tenant).room(ctx, grant.Room, grant.Account, grant.Of)
 	if err != nil {
 		return false, "", err
 	}
@@ -536,14 +540,19 @@ func (ws *surfaceWatches) recheck(s *server) {
 	ws.mu.Lock()
 	type room struct{ tenant, folded string }
 	rooms := make([]room, 0, len(ws.rooms))
-	for k := range ws.rooms {
+	whose := map[room][]string{} // the accounts its watches ask about
+	for k, set := range ws.rooms {
 		tenant, folded, _ := strings.Cut(k, "\x00")
-		rooms = append(rooms, room{tenant, folded})
+		r := room{tenant, folded}
+		rooms = append(rooms, r)
+		for w := range set {
+			whose[r] = append(whose[r], w.g.Account, w.g.Of)
+		}
 	}
 	ws.mu.Unlock()
 	for _, r := range rooms {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		doc, found, err := s.network(r.tenant).room(ctx, r.folded)
+		doc, found, err := s.network(r.tenant).room(ctx, r.folded, whose[r]...)
 		cancel()
 		if err != nil {
 			s.log.Warn("irc: rechecking a shared room", zap.String("err", err.Error()))

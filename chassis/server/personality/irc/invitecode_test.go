@@ -137,8 +137,16 @@ func seedOldRoomLink(h *harness, room, by string) string {
 		h.t.Fatal(err)
 	}
 	now := h.srv.now().UTC()
+	l := roomLink{By: by, At: now, Expires: now.Add(linkTTL)}
+	if doc.hashed() {
+		b, _ := json.Marshal(l)
+		if err := h.srv.kv.HSet(ctx, "t1", setsNS, setKey(doc, setLinks), map[string]json.RawMessage{hash: b}); err != nil {
+			h.t.Fatal(err)
+		}
+		return token
+	}
 	if _, err := h.srv.network("t1").editRoom(ctx, doc.Name, doc.Gen, 0, func(d *roomDoc) error {
-		d.Links[hash] = roomLink{By: by, At: now, Expires: now.Add(linkTTL)}
+		d.Links[hash] = l
 		return nil
 	}); err != nil {
 		h.t.Fatal(err)

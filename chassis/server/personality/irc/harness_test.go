@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,12 +28,51 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/event"
 	kvstore "github.com/loremlabs/thanks-computer/chassis/kv"
 	boltdb "github.com/loremlabs/thanks-computer/chassis/kv/boltstore"
+	"github.com/loremlabs/thanks-computer/chassis/kv/redisstore"
 	"github.com/loremlabs/thanks-computer/chassis/notebook"
 	"github.com/loremlabs/thanks-computer/chassis/oidc"
 	"github.com/loremlabs/thanks-computer/chassis/server/personality/tcp"
 )
 
 const testIssuer = "https://issuer.example"
+
+// A room's sets read for some accounts and asked of another is a bug.
+func init() { strictReads = true }
+
+// testRoomSets is the room shape the harness's nodes make: version 3,
+// unless TXCO_TEST_IRC_ROOMS=2, which runs the same tests on version 2.
+var testRoomSets = os.Getenv("TXCO_TEST_IRC_ROOMS") != "2"
+
+// testStore is the harness's KV store: boltdb, or, with
+// TXCO_TEST_IRC_REDIS_FLUSHABLE (host:port/db), a redis database each
+// harness empties first. Name only one that may be emptied.
+func testStore(t *testing.T) store.Store {
+	t.Helper()
+	if addr := os.Getenv("TXCO_TEST_IRC_REDIS_FLUSHABLE"); addr != "" {
+		host, db, _ := strings.Cut(addr, "/")
+		n := 0
+		for _, r := range db {
+			n = n*10 + int(r-'0')
+		}
+		s, err := redisstore.New(context.Background(), []string{host}, &redisstore.Config{DB: n})
+		if err != nil {
+			t.Fatalf("redis: %v", err)
+		}
+		if err := s.DeleteTree(context.Background(), ""); err != nil && !errors.Is(err, store.ErrKeyNotFound) {
+			t.Fatalf("emptying redis: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	path := filepath.Join(t.TempDir(), "kv.db")
+	s, err := valkeyrie.NewStore(context.Background(), boltdb.StoreName,
+		[]string{path}, &boltdb.Config{Bucket: "test", PersistConnection: true})
+	if err != nil {
+		t.Fatalf("boltdb: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
 
 // fakeVerifier accepts the tokens it was given, as the claims it was
 // given, and nothing else.
@@ -89,13 +130,16 @@ type harness struct {
 
 func newHarness(t *testing.T, tune func(*settings)) *harness {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "kv.db")
-	store, err := valkeyrie.NewStore(context.Background(), boltdb.StoreName,
-		[]string{path}, &boltdb.Config{Bucket: "test", PersistConnection: true})
-	if err != nil {
-		t.Fatalf("boltdb: %v", err)
+	return newHarnessWith(t, tune, nil)
+}
+
+// newHarnessWith is newHarness whose nodes reach the KV store through wrap.
+func newHarnessWith(t *testing.T, tune func(*settings), wrap func(store.Store) store.Store) *harness {
+	t.Helper()
+	store := testStore(t)
+	if wrap != nil {
+		store = wrap(store)
 	}
-	t.Cleanup(func() { _ = store.Close() })
 	db, err := sql.Open("sqlite3", "file:"+filepath.Join(t.TempDir(), "notebook.db")+"?mode=rwc&_journal_mode=WAL&_busy_timeout=15000&_txlock=immediate")
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +154,7 @@ func newHarness(t *testing.T, tune func(*settings)) *harness {
 	cfg := settings{
 		pingInterval: time.Minute, pingTimeout: time.Minute, registerTimeout: time.Minute,
 		sendQ: 256, historyTTL: time.Hour, fillWait: 50 * time.Millisecond, maxLogins: 3,
-		limits: defaultLimits,
+		limits: defaultLimits, roomSets: testRoomSets,
 	}
 	if tune != nil {
 		tune(&cfg)

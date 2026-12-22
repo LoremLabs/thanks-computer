@@ -33,7 +33,7 @@ func (c *testClient) roomLines(line, want, end string) []string {
 // its stack's.
 func TestRoomFailsafes(t *testing.T) {
 	h := newHarness(t, func(s *settings) {
-		s.limits = limits{rooms: 3, people: 3, links: 2, bans: 2, invited: 2, directory: 1000}
+		s.limits = limits{rooms: 3, people: 3, recordPeople: 3, links: 2, bans: 2, invited: 2, directory: 1000}
 	})
 	h.setRules(roomRules)
 	alice, bob, carol, dave, erin := h.dial("alice"), h.dial("bob"), h.dial("carol"), h.dial("dave"), h.dial("erin")
