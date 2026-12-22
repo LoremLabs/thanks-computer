@@ -557,7 +557,7 @@ that each need `allow` (see [Events](#events)).
   into a room, `members` at `INVITE`, and `members` and `links` at `ROOM
   LINK`. The chassis keeps only failsafes, far past any network's policy:
   1,000 rooms an account owns or is in (`CHANLIMIT` is 1,001, with the
-  network's channel); 2,000 members, invitations and open links in a room,
+  network's channel); 10,000 members, invitations and open links in a room,
   of which at most 1,000 open links; 2,000 bans in a room (`478` past it);
   1,000 pending invitations an account is shown, the newest; 1,000 public
   rooms in `LIST`.

@@ -61,7 +61,7 @@ const (
 
 // convertRooms is whether a node makes its rooms version 3, and converts
 // version-2 records as it reads them (settings.roomSets).
-const convertRooms = false
+const convertRooms = true
 
 // errSetsMoved is a version-2 change finding the record converted: it is
 // made again on the hashes.
