@@ -125,7 +125,8 @@ type client struct {
 	failures    int
 	account     string // set on sign-in, then fixed; read by others
 	registered  bool
-	// invitation is an invitation link's token, given as PASS by someone
+	// invitation is an invitation's code (or a link's token from before
+	// codes, validInvitation), given as PASS by someone
 	// without an account yet (pause docs/0026), until they are signed in.
 	// A bearer secret: never logged, never in a fact, never in a reply.
 	invitation string
@@ -321,10 +322,11 @@ func (c *client) handle(m ircmsg.Message) error {
 		return c.authenticate(m)
 	case "PASS":
 		// The password is the SASL one. Before sign-in, a PASS that is an
-		// invitation link's token is kept, for a first sign-in to bring
-		// (login); anything else is ignored, as it always was.
+		// invitation's code, or a link's token from before codes, is kept,
+		// for a first sign-in to bring (login); anything else is ignored,
+		// as it always was.
 		if c.account == "" && len(m.Params) == 1 {
-			if t := strings.ToLower(m.Params[0]); linkToken.MatchString(t) {
+			if t := strings.ToLower(m.Params[0]); validInvitation(t) {
 				c.invitation = t
 			}
 		}
@@ -539,17 +541,31 @@ func (c *client) login(data []byte) error {
 		nick = asked
 	}
 	// A first sign-in may bring an invitation (PASS): the stack is told
-	// whether it does, and by whom, never the token (pause docs/0026).
-	// One with an account already uses none.
+	// whether it does, and by whom, never the code (pause docs/0026).
+	// One with an account already uses none. Each lookup is one of the
+	// identity's guesses for the day (takeGuess), given back unless it
+	// finds no open invitation; with none left, it brings none.
 	var (
 		n   *network // only with an invitation to look up
 		inv invitation
 	)
 	if bound == "" && c.invitation != "" {
 		n = c.srv.network(tenant)
-		if inv, err = n.invitationFor(c.ctx, c.invitation); err != nil {
-			c.log.Warn("irc: looking up an invitation", zap.String("err", err.Error()))
-			return c.loginFailed("SASL authentication failed: try again", "invitation lookup failed")
+		key := idGuessesKey(claims.Issuer, claims.Subject)
+		since, left, err := n.takeGuess(c.ctx, key)
+		if err != nil {
+			c.log.Warn("irc: counting an invitation's guesses", zap.String("err", err.Error()))
+			return c.loginFailed("SASL authentication failed: try again", "invitation guesses unreadable")
+		}
+		if left {
+			inv, err = n.invitationFor(c.ctx, c.invitation)
+			if err != nil || inv.ok() {
+				n.giveBack(c.ctx, key, since)
+			}
+			if err != nil {
+				c.log.Warn("irc: looking up an invitation", zap.String("err", err.Error()))
+				return c.loginFailed("SASL authentication failed: try again", "invitation lookup failed")
+			}
 		}
 	}
 	facts := map[string]any{

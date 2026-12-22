@@ -314,12 +314,12 @@ func TestOneLinkOnTwoNodes(t *testing.T) {
 }
 
 // ownLinkOf has c ask for its own invitation link, open for 30 days
-// from when it was made, and returns its token and expiry.
+// from when it was made, and returns its code and expiry.
 func (c *testClient) ownLinkOf() (string, int64) {
 	c.t.Helper()
 	c.send("ROOM LINK")
 	f := strings.Fields(c.expect(" ROOM LINK * "))
-	if len(f) != 6 || !linkToken.MatchString(f[4]) {
+	if len(f) != 6 || !inviteCode(f[4]) {
 		c.t.Fatalf("an own link: %q", f)
 	}
 	exp, err := strconv.ParseInt(f[5], 10, 64)

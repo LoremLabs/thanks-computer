@@ -51,8 +51,10 @@ import (
 // same name: its write fails, and it ends the room there (lostRoom). Its
 // sequencer ends it too, on seeing another generation (seqr.gone).
 //
-// An invitation link (ROOM LINK) is a token of 128 random bits, said
-// once to whoever asked for it, that brings in anyone who has it:
+// An invitation link (ROOM LINK) is a code, its maker's nick and three
+// random words (invitecode.go), said once to whoever asked for it (one
+// made before codes is a token of 128 random bits), that brings in anyone
+// who has it:
 // redeemed (ROOM REDEEM), they are invited as if by whoever made it, and
 // it stays open. A link is open for 30 days, unless revoked, and counts
 // as one among the room's people meanwhile. The record keeps each open
@@ -312,11 +314,12 @@ func roomKey(folded string) string   { return "room." + chanID(folded) }
 func roomsKey(account string) string { return "rooms." + account }
 func linkKey(hash string) string     { return "link." + hash }
 
-// linkToken is what an invitation link's token is: 128 bits in lowercase
-// base32, without padding.
+// linkToken is what a token is: 128 bits in lowercase base32, without
+// padding. An invitation was one before codes (validInvitation); a resume
+// or a surface's ticket is one still.
 var linkToken = regexp.MustCompile(`^[a-z2-7]{26}$`)
 
-// newLinkToken makes an invitation link's token, and its hash.
+// newLinkToken makes a token, and its hash.
 func newLinkToken() (token, hash string, err error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -1082,20 +1085,17 @@ func (n *network) purgeRoom(ctx context.Context, doc roomDoc) {
 }
 
 // makeLink opens an invitation link to the room at generation gen, by
-// one of its members: its token, which is said once and kept nowhere, and
-// when it expires. Its entry in link.<hash> goes first, so the record
-// never has a link that can't be found.
+// one of its members (their account, which is their nick): its code,
+// which is said once and kept nowhere, and when it expires. Its entry in
+// link.<hash> goes first, so the record never has a link that can't be
+// found.
 func (n *network) makeLink(ctx context.Context, folded, by string, gen int64) (string, time.Time, error) {
-	token, hash, err := newLinkToken()
+	token, hash, err := n.newLinkEntry(ctx, by, linkDoc{Room: folded, Gen: gen})
 	if err != nil {
 		return "", time.Time{}, err
 	}
 	now := n.srv.now().UTC()
 	expires := now.Add(linkTTL)
-	b, _ := json.Marshal(linkDoc{Room: folded, Gen: gen})
-	if err := n.srv.kv.Set(ctx, n.tenant, clusterNS, linkKey(hash), b, linkTTL); err != nil {
-		return "", time.Time{}, err
-	}
 	_, err = n.editRoom(ctx, folded, gen, 0, func(d *roomDoc) error {
 		switch {
 		case !d.member(by):

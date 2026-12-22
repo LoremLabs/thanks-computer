@@ -15,10 +15,14 @@ import (
 // network itself, not to a room, that anyone may make. Each account has
 // at most one, open to anyone who has it for 30 days (linkTTL) unless
 // revoked; asked for again while it is open, it is the same link. So its
-// token is kept, in invite.<account>, in clusterNS, which only the
+// code is kept, in invite.<account>, in clusterNS, which only the
 // chassis reads (no rule can), and which is the truth about it; and
-// link.<hash> finds its maker from a token, as a room link's finds its
+// link.<hash> finds its maker from a code, as a room link's finds its
 // room (linkDoc.By, with no Room).
+//
+// One made before codes (a linkToken) is asked for again as a code: the
+// code takes its place, and it stays open beside it (Was) until it would
+// have expired, so that a link already given out keeps working.
 //
 // A newcomer it lets in is not invited anywhere: the first line of their
 // conversation with its maker is written instead (firstLine).
@@ -28,13 +32,24 @@ type ownLinkDoc struct {
 	Token   string    `json:"token"`
 	At      time.Time `json:"at"`
 	Expires time.Time `json:"expires"`
+
+	// Was is the link made before codes that Token took the place of,
+	// open still until WasExpires, when it was made to expire.
+	Was        string    `json:"was,omitempty"`
+	WasExpires time.Time `json:"was_expires,omitempty"`
 }
 
 func ownLinkKey(account string) string { return "invite." + account }
 
 // open reports whether d is a link, open at now.
 func (d ownLinkDoc) open(now time.Time) bool {
-	return linkToken.MatchString(d.Token) && now.Before(d.Expires)
+	return validInvitation(d.Token) && now.Before(d.Expires)
+}
+
+// wasOpen reports whether d keeps a link it took the place of, open at
+// now.
+func (d ownLinkDoc) wasOpen(now time.Time) bool {
+	return validInvitation(d.Was) && now.Before(d.WasExpires)
 }
 
 // ownLink is account's own link, and whether it has one open.
@@ -50,28 +65,31 @@ func (n *network) ownLink(ctx context.Context, account string) (ownLinkDoc, bool
 	return d, true, nil
 }
 
-// makeOwnLink is account's own link: the one open, or, with none, a new
-// one (made). Its entry in link.<hash> goes first, so the record never
-// names a link that can't be found; one made by another connection
-// meanwhile wins, and this one's entry goes.
+// makeOwnLink is account's own link: the code open, or, with none, a new
+// one (made). One open that was made before codes is kept beside the new
+// one (Was), open until it would have expired; the record lasts linkTTL
+// from now, past both. The new one's entry in link.<hash> goes first, so
+// the record never names a link that can't be found; a code made by
+// another connection meanwhile, from none or from the same old link,
+// wins, and this one's entry goes.
 func (n *network) makeOwnLink(ctx context.Context, account string) (d ownLinkDoc, made bool, err error) {
-	if d, ok, err := n.ownLink(ctx, account); err != nil || ok {
+	if d, ok, err := n.ownLink(ctx, account); err != nil || ok && inviteCode(d.Token) {
 		return d, false, err
 	}
-	token, hash, err := newLinkToken()
+	code, hash, err := n.newLinkEntry(ctx, account, linkDoc{By: account})
 	if err != nil {
 		return ownLinkDoc{}, false, err
 	}
 	now := n.srv.now().UTC()
-	mine := ownLinkDoc{Token: token, At: now, Expires: now.Add(linkTTL)}
-	b, _ := json.Marshal(linkDoc{By: account})
-	if err := n.srv.kv.Set(ctx, n.tenant, clusterNS, linkKey(hash), b, linkTTL); err != nil {
-		return ownLinkDoc{}, false, err
-	}
 	d, err = editJSON(ctx, n, ownLinkKey(account), linkTTL, func(cur *ownLinkDoc, found bool) error {
 		made = false
-		if found && cur.open(n.srv.now()) {
+		open := found && cur.open(n.srv.now())
+		if open && inviteCode(cur.Token) {
 			return errUnchanged
+		}
+		mine := ownLinkDoc{Token: code, At: now, Expires: now.Add(linkTTL)}
+		if open {
+			mine.Was, mine.WasExpires = cur.Token, cur.Expires
 		}
 		*cur, made = mine, true
 		return nil
@@ -85,8 +103,9 @@ func (n *network) makeOwnLink(ctx context.Context, account string) (d ownLinkDoc
 	return d, made, nil
 }
 
-// revokeOwnLink closes account's own link, and says how many it closed:
-// 1, or 0 with none open.
+// revokeOwnLink closes account's own link, and the one made before codes
+// it took the place of, and says how many it closed: 1 if either was
+// open, or 0.
 func (n *network) revokeOwnLink(ctx context.Context, account string) (int, error) {
 	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, ownLinkKey(account))
 	if err != nil || !found {
@@ -94,11 +113,16 @@ func (n *network) revokeOwnLink(ctx context.Context, account string) (int, error
 	}
 	var d ownLinkDoc
 	closed := 0
-	if json.Unmarshal(raw, &d) == nil && linkToken.MatchString(d.Token) {
-		if err := n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(linkHash(d.Token))); err != nil {
-			return 0, err
+	if json.Unmarshal(raw, &d) == nil {
+		for _, token := range []string{d.Token, d.Was} {
+			if !validInvitation(token) {
+				continue
+			}
+			if err := n.srv.kv.Delete(ctx, n.tenant, clusterNS, linkKey(linkHash(token))); err != nil {
+				return 0, err
+			}
 		}
-		if d.open(n.srv.now()) {
+		if now := n.srv.now(); d.open(now) || d.wasOpen(now) {
 			closed = 1
 		}
 	}
@@ -106,18 +130,22 @@ func (n *network) revokeOwnLink(ctx context.Context, account string) (int, error
 }
 
 // ownInvitation is the invitation an account's own link is, found by
-// its token's hash: open, it is from by, "link".
+// its code's hash, or by the hash of the one made before codes that it
+// took the place of while that is open: open, it is from by, "link".
 func (n *network) ownInvitation(ctx context.Context, by, hash string) (invitation, error) {
 	d, ok, err := n.ownLink(ctx, by)
-	if err != nil || !ok || linkHash(d.Token) != hash {
+	if err != nil || !ok {
 		return invitation{}, err
+	}
+	if linkHash(d.Token) != hash && (!d.wasOpen(n.srv.now()) || linkHash(d.Was) != hash) {
+		return invitation{}, nil
 	}
 	return invitation{by: by, via: "link"}, nil
 }
 
-// ownLinkOf is, for a token, whether it is an account's own link (own),
-// and whose, if it is open ("" if not). A room's link, or no link, is
-// not own.
+// ownLinkOf is, for a code or a token, whether it is an account's own
+// link (own), and whose, if it is open ("" if not). A room's link, or no
+// link, is not own.
 func (n *network) ownLinkOf(ctx context.Context, token string) (by string, own bool, err error) {
 	hash := linkHash(token)
 	raw, found, err := n.srv.kv.Get(ctx, n.tenant, clusterNS, linkKey(hash))
@@ -141,9 +169,11 @@ func (n *network) dropLinkEntry(ctx context.Context, hash string) {
 }
 
 // ownLinkCmd is ROOM LINK with no room: c's own invitation link, to the
-// network, that anyone who has it may sign up by for 30 days; the one
-// open, or, with the stack's allow, a new one. Answered ROOM LINK * <token>
-// <expiry, Unix seconds>, to this connection only.
+// network, that anyone who has it may sign up by for 30 days; the code
+// open, or, with the stack's allow, a new one. One open that was made
+// before codes is asked of the stack as a new one: refused, it is the
+// answer still. Answered ROOM LINK * <code> <expiry, Unix seconds>, to
+// this connection only.
 func (c *client) ownLinkCmd() error {
 	busy := func() { c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "LINK", "*", "No link made; try again") }
 	d, ok, err := c.net.ownLink(c.ctx, c.account)
@@ -152,7 +182,7 @@ func (c *client) ownLinkCmd() error {
 		busy()
 		return nil
 	}
-	if !ok {
+	if !ok || !inviteCode(d.Token) {
 		v, err := c.ask(map[string]any{"cmd": "LINK", "account": c.account, "nick": c.account})
 		if err != nil {
 			if terminal(err) {
@@ -161,13 +191,15 @@ func (c *client) ownLinkCmd() error {
 			busy()
 			return nil
 		}
-		if v.action != "allow" {
+		switch {
+		case v.action == "allow":
+			if d, _, err = c.net.makeOwnLink(c.ctx, c.account); err != nil {
+				c.log.Warn("irc: making an own link", zap.String("err", err.Error()))
+				busy()
+				return nil
+			}
+		case !ok:
 			c.fail("ROOM", "NOT_ALLOWED", "LINK", "*", "You can't make an invitation link"+v.reasonSuffix())
-			return nil
-		}
-		if d, _, err = c.net.makeOwnLink(c.ctx, c.account); err != nil {
-			c.log.Warn("irc: making an own link", zap.String("err", err.Error()))
-			busy()
 			return nil
 		}
 	}

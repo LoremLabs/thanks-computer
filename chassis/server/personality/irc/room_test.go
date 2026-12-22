@@ -634,12 +634,12 @@ func TestLastMemberKickedThenRejoin(t *testing.T) {
 }
 
 // linkOf has c make an invitation link to room, open for 30 days from
-// now, and returns its token.
+// now, and returns its code.
 func (c *testClient) linkOf(room string, now func() time.Time) string {
 	c.t.Helper()
 	c.send("ROOM LINK " + room)
 	f := strings.Fields(c.expect(" ROOM LINK " + room + " "))
-	if len(f) != 6 || !linkToken.MatchString(f[4]) {
+	if len(f) != 6 || !inviteCode(f[4]) {
 		c.t.Fatalf("a link: %q", f)
 	}
 	exp, err := strconv.ParseInt(f[5], 10, 64)
@@ -715,7 +715,7 @@ func TestInvitationLinks(t *testing.T) {
 	erin.send("ROOM REDEEM " + token)
 	erin.expect("alice!alice@user/alice INVITE erin " + room)
 	erin.expect("ROOM REDEEMED " + room + " alice private")
-	for _, l := range []string{"nonsense", strings.Repeat("a", 26)} {
+	for _, l := range []string{"nonsense", strings.Repeat("a", 26), "nobody-" + strings.Join(inviteWords[:3], "-")} {
 		dave.send("ROOM REDEEM " + l)
 		dave.expect("FAIL ROOM INVALID_LINK REDEEM :That invitation link was revoked or has expired")
 	}

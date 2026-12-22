@@ -455,24 +455,44 @@ func (c *client) roomLink(name string) error {
 	return nil
 }
 
-// roomRedeem is ROOM REDEEM <token>: an invitation link taken, its room
+// roomRedeem is ROOM REDEEM <code>: an invitation link taken, its room
 // is said, and c is invited to it; JOIN goes in. Every connection of c's
-// hears the invitation, as for INVITE.
+// hears the invitation, as for INVITE. Each is one of c's guesses for the
+// day (takeGuess), given back unless it finds no open invitation; with
+// none left, nothing is looked up.
 func (c *client) roomRedeem(token string) {
 	token = strings.ToLower(token)
 	bad := func() {
 		c.fail("ROOM", "INVALID_LINK", "REDEEM", "That invitation link was revoked or has expired")
 	}
-	if !linkToken.MatchString(token) {
+	if !validInvitation(token) {
 		bad()
 		return
 	}
+	key := acctGuessesKey(c.account)
+	since, left, err := c.net.takeGuess(c.ctx, key)
+	switch {
+	case err != nil:
+		c.log.Warn("irc: counting a redeem's guesses", zap.String("err", err.Error()))
+		c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "REDEEM", "Nothing changed; try again")
+		return
+	case !left:
+		c.fail("ROOM", "INVALID_LINK", "REDEEM", "Too many wrong invitation codes today: try again tomorrow")
+		return
+	}
+	wrong := false
+	defer func() {
+		if !wrong {
+			c.net.giveBack(c.ctx, key, since)
+		}
+	}()
 	switch by, own, err := c.net.ownLinkOf(c.ctx, token); {
 	case err != nil:
 		c.log.Warn("irc: reading a link", zap.String("err", err.Error()))
 		c.fail("ROOM", "TEMPORARILY_UNAVAILABLE", "REDEEM", "Nothing changed; try again")
 		return
 	case own && by == "":
+		wrong = true
 		bad()
 		return
 	case own:
@@ -485,6 +505,7 @@ func (c *client) roomRedeem(token string) {
 	doc, by, used, err := c.net.redeemLink(c.ctx, token, c.account)
 	switch {
 	case errors.Is(err, errBadLink):
+		wrong = true
 		bad()
 		return
 	case errors.Is(err, errBanned):
