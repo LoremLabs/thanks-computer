@@ -189,6 +189,51 @@ func TestNickBinding(t *testing.T) {
 	}
 }
 
+// TestSignInAsTheAccount — a sign-in that asks for no nick (the authcid
+// "*") is the identity's account, if it has one, whatever nick the
+// connection gave. With none it is refused, saying a nick is needed:
+// before any run, with nothing bound, and only to a token that checks.
+func TestSignInAsTheAccount(t *testing.T) {
+	h := newHarness(t, nil)
+	matt := h.token("sub-matt", "chat-app")
+	auth := func(c *testClient, nick, token string) {
+		t.Helper()
+		c.send("CAP LS 302", "CAP REQ sasl", "NICK "+nick, "USER x s e :x", "AUTHENTICATE PLAIN")
+		c.expect("AUTHENTICATE +")
+		c.send(plain(asAccount, token)...)
+	}
+
+	// No account yet: a nick is needed, and nothing was asked of the stack
+	// or kept.
+	c := h.dial("new")
+	auth(c, "someone", matt)
+	c.expect("FAIL AUTHENTICATE NICK_NEEDED", " 900 ")
+	c.expect(" 904 ", " 900 ")
+	if n := len(h.eventsWith("LOGIN")); n != 0 {
+		t.Errorf("%d LOGIN runs for a sign-in that asked for no nick", n)
+	}
+	if d, ok := acctOf(h, h.srv, "sub-matt"); ok {
+		t.Errorf("an account was kept: %+v", d)
+	}
+
+	// With one: signed in as it, and on the network under it.
+	h.dial("m1").signIn("matt", matt)
+	c = h.dial("m2")
+	auth(c, "someone", matt)
+	if got := c.expect(" 900 ", " 904 "); !strings.Contains(got, " matt :You are now logged in as matt") {
+		t.Errorf("900 = %q, want the account", got)
+	}
+	c.send("CAP END")
+	c.expect(" 001 matt ")
+
+	// A token that doesn't check learns nothing of either.
+	for _, sub := range []string{"sub-matt", "sub-nobody"} {
+		d := h.dial("bad-" + sub)
+		auth(d, "someone", h.token(sub, "chat-app")+"x")
+		d.expect(" 904 ", "NICK_NEEDED", " 900 ")
+	}
+}
+
 // TestJoinFailsClosed — like a sign-in, a JOIN needs the stack's allow: a
 // stack that says nothing about channels has none.
 func TestJoinFailsClosed(t *testing.T) {

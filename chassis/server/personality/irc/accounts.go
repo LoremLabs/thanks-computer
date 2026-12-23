@@ -42,7 +42,9 @@ type acctDoc struct {
 	At   time.Time `json:"at"`
 	// By and Via: who invited the identity, and how ("room": by a link to
 	// a room), when its first sign-in brought an invitation; written once,
-	// with the nick. Empty for one that came in without.
+	// with the nick. With none that worked, the stack may say (conn.go,
+	// stackOrigin): someone a waitlist let in is by whoever invited them,
+	// or by their cohort, "202651" (pause docs/0043). Empty otherwise.
 	By  string `json:"by,omitempty"`
 	Via string `json:"via,omitempty"`
 }

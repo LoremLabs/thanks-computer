@@ -46,6 +46,39 @@ func validChannel(c string) bool {
 	return true
 }
 
+// validOriginBy is who the stack may say invited a new identity that
+// brought no invitation that works (pause docs/0043): an account's nick,
+// or a name no account can have, a digit then up to 31 of a-z, 0-9, '_'
+// and '-', such as a cohort, the week someone asked to join (202651).
+func validOriginBy(s string) bool {
+	if validNick(s) {
+		return true
+	}
+	if len(s) > 32 || s == "" || !isDigit(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if c := s[i]; (c < 'a' || c > 'z') && !isDigit(c) && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// validVia is how the stack may say a new identity was invited: 1 to 16
+// of a-z, such as "waitlist".
+func validVia(s string) bool {
+	if s == "" || len(s) > 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
 func isLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 func isDigit(c byte) bool  { return c >= '0' && c <= '9' }
 

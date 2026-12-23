@@ -521,9 +521,16 @@ func (c *client) authenticate(m ircmsg.Message) error {
 	return c.login(data)
 }
 
+// asAccount is the authcid of a sign-in that asks for no nick: as the
+// account the identity has. With none, it is refused (FAIL AUTHENTICATE
+// NICK_NEEDED) before any run, and nothing is bound: so a client can
+// learn whether to ask someone for a nick before it has them choose one.
+const asAccount = "*"
+
 // login checks a PLAIN response: authzid NUL authcid NUL passwd, where the
-// authcid is the nick asked for and passwd an id_token. passwd is a bearer
-// secret: it is never logged, never in a fact, never in a reply.
+// authcid is the nick asked for (or asAccount) and passwd an id_token.
+// passwd is a bearer secret: it is never logged, never in a fact, never in
+// a reply.
 func (c *client) login(data []byte) error {
 	parts := bytes.SplitN(data, []byte{0}, 3)
 	if len(parts) != 3 {
@@ -533,7 +540,7 @@ func (c *client) login(data []byte) error {
 	if authzid != "" && authzid != authcid {
 		return c.loginFailed("SASL authentication failed", "authzid differs from authcid")
 	}
-	if !validNick(authcid) {
+	if authcid != asAccount && !validNick(authcid) {
 		return c.loginFailed("SASL authentication failed: a nick is 2 to 16 of a-z, 0-9, _ and -, starting with a letter", "invalid nick")
 	}
 	asked := fold(authcid)
@@ -547,6 +554,12 @@ func (c *client) login(data []byte) error {
 	if err != nil {
 		c.log.Warn("irc: reading an account binding", zap.String("err", err.Error()))
 		return c.loginFailed("SASL authentication failed: try again", "account lookup failed")
+	}
+	if authcid == asAccount && bound == "" {
+		// Whoever the token is has no account, and asked for no nick: said
+		// to them alone, since the token checked.
+		c.fail("AUTHENTICATE", "NICK_NEEDED", "Choose a nick")
+		return c.loginFailed("SASL authentication failed: choose a nick", "no account, and no nick asked for")
 	}
 	// A device removed from the account (device.go) is refused, before
 	// any run: the client is told why, so it can forget the sign-in.
@@ -625,7 +638,13 @@ func (c *client) login(data []byte) error {
 		return c.loginFailed("SASL authentication failed"+v.reasonSuffix(), "the stack did not allow it")
 	}
 	if bound == "" {
-		bound, err = c.srv.accts.bind(c.ctx, tenant, claims.Issuer, claims.Subject, asked, origin{By: inv.by, Via: inv.via})
+		// Who invited them: the invitation's maker, or with none that
+		// works, whoever the stack says (stackOrigin).
+		from := origin{By: inv.by, Via: inv.via}
+		if !inv.ok() {
+			from = c.stackOrigin(v)
+		}
+		bound, err = c.srv.accts.bind(c.ctx, tenant, claims.Issuer, claims.Subject, asked, from)
 		if errors.Is(err, errNickTaken) {
 			c.failures++
 			c.numeric("902", asked+" belongs to someone else; sign in with another nick")
@@ -1470,8 +1489,27 @@ func (c *client) targetsCmd(m ircmsg.Message) {
 // verdict is a run's answer, under @irc.res.
 // verdict is what the stack said of a run: its action, and why, shown on
 // a refusal. need, on a refused first sign-in, is what would let the
-// identity in: "invitation", an invitation link (pause docs/0026).
-type verdict struct{ action, reason, need string }
+// identity in: "invitation", an invitation link (pause docs/0026). by and
+// via, on an allowed first sign-in with no invitation that works, are who
+// invited the identity, and how (stackOrigin).
+type verdict struct{ action, reason, need, by, via string }
+
+// stackOrigin is who the stack says invited a new identity that brought
+// no invitation that works (pause docs/0043): someone a waitlist let in,
+// by whoever invited them before their link ran out, or by their cohort,
+// the week they asked (202651), a name no account can have. It is kept
+// in the account's record as an invitation's maker is, but nothing else
+// follows: no room, no first conversation. Anything unreadable is none.
+func (c *client) stackOrigin(v verdict) origin {
+	if v.by == "" && v.via == "" {
+		return origin{}
+	}
+	if !validOriginBy(v.by) || !validVia(v.via) {
+		c.log.Info("irc: a first sign-in's inviter from the stack is unreadable, and not kept")
+		return origin{}
+	}
+	return origin{By: v.by, Via: v.via}
+}
 
 // reasonSuffix is the stack's reason as the end of a reply: ": reason".
 func (v verdict) reasonSuffix() string {
@@ -1500,6 +1538,8 @@ func (c *client) ask(facts map[string]any) (verdict, error) {
 		action: gjson.Get(res.Payload.Raw, "_txc.irc.res.action").String(),
 		reason: gjson.Get(res.Payload.Raw, "_txc.irc.res.reason").String(),
 		need:   gjson.Get(res.Payload.Raw, "_txc.irc.res.need").String(),
+		by:     gjson.Get(res.Payload.Raw, "_txc.irc.res.by").String(),
+		via:    gjson.Get(res.Payload.Raw, "_txc.irc.res.via").String(),
 	}, nil
 }
 

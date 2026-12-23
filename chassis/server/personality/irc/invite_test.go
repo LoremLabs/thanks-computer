@@ -429,3 +429,70 @@ func TestOwnLinks(t *testing.T) {
 	}
 	noTokens(h, token, next)
 }
+
+// TestAnInviterFromTheStack — a new identity the stack lets in with no
+// invitation that works, saying who invited it (pause docs/0043: someone
+// a waitlist let in): its record keeps it, a cohort or an account's nick.
+// Anything unreadable is kept as none; an invitation that works is kept
+// over it; an account that exists writes nothing.
+func TestAnInviterFromTheStack(t *testing.T) {
+	h := newHarness(t, nil)
+	h.setRules(roomRules) // alice came before
+	alice := h.dial("alice")
+	alice.signIn("alice", h.token("a", "chat-app"))
+	room := alice.makeRoom("#club", "private")
+	token := alice.linkOf(room, h.srv.now)
+
+	// Each sub: the inviter the stack says, and how.
+	says := map[string][2]string{
+		"c":  {"202651", "waitlist"},
+		"r":  {"alice", "link"},
+		"x1": {"Alice!", "waitlist"},
+		"x2": {strings.Repeat("2", 40), "waitlist"},
+		"x3": {"202651 x", "waitlist"},
+		"x4": {"202651", "wait list"},
+		"x5": {"202651", ""},
+		"i":  {"202651", "waitlist"}, // brings a link that works
+		"a":  {"202651", "waitlist"}, // alice, who has an account
+	}
+	h.setRules(func(facts map[string]any) (map[string]any, error) {
+		if o, ok := says[fmt.Sprint(facts["sub"])]; ok && facts["cmd"] == "LOGIN" {
+			return map[string]any{"action": "allow", "by": o[0], "via": o[1]}, nil
+		}
+		return roomRules(facts)
+	})
+	in := func(sub, nick, pass string) acctDoc {
+		t.Helper()
+		c := h.dial(nick)
+		if l := c.authWith(pass, nick, h.token(sub, "chat-app")); !strings.Contains(l, " 900 ") {
+			t.Fatalf("%s: %q", nick, l)
+		}
+		c.registered()
+		d, ok := acctOf(h, h.srv, sub)
+		if !ok {
+			t.Fatalf("%s: no record", nick)
+		}
+		return d
+	}
+
+	if d := in("c", "cee", ""); d.Nick != "cee" || d.By != "202651" || d.Via != "waitlist" {
+		t.Fatalf("a cohort: %+v", d)
+	}
+	if d := in("r", "arr", ""); d.By != "alice" || d.Via != "link" {
+		t.Fatalf("a person: %+v", d)
+	}
+	for _, x := range []struct{ sub, nick string }{{"x1", "xone"}, {"x2", "xtwo"}, {"x3", "xthree"}, {"x4", "xfour"}, {"x5", "xfive"}} {
+		if d := in(x.sub, x.nick, ""); d.By != "" || d.Via != "" {
+			t.Fatalf("%s, unreadable, is kept: %+v", x.nick, d)
+		}
+	}
+	if d := in("i", "eye", token); d.By != "alice" || d.Via != "room" {
+		t.Fatalf("with a link that works: %+v", d)
+	}
+	if d := roomOf(h, h.srv, room); d.Invited["eye"].By != "alice" || d.Invited["arr"].By != "" {
+		t.Fatalf("the room: only the link brings anyone in: %+v", d.Invited)
+	}
+	if d := in("a", "alice", ""); d.By != "" || d.Via != "" {
+		t.Fatalf("an account that exists: %+v", d)
+	}
+}
