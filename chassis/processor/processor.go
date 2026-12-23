@@ -54,6 +54,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/txcl"
 	"github.com/loremlabs/thanks-computer/chassis/txcl/ast"
 	"github.com/loremlabs/thanks-computer/chassis/txcl/runtime"
+	"github.com/loremlabs/thanks-computer/chassis/uploads"
 	"github.com/loremlabs/thanks-computer/chassis/usage"
 	"github.com/loremlabs/thanks-computer/chassis/utils/filematch"
 	"github.com/loremlabs/thanks-computer/chassis/workspace"
@@ -197,6 +198,11 @@ type Unit struct {
 	// frames through it, with no run per frame. The IRC personality tells
 	// it who may. nil-safe: the ops fail in-band when unset.
 	Surface *surface.Hub
+
+	// Uploads are the files irc clients put for others to open by a link
+	// (--irc-uploads): the irc personality makes them, and the
+	// `txco://upload/open` op opens one for a stack's web rule. nil: none.
+	Uploads *uploads.Uploads
 
 	// Usage is the usage sink. nil-safe. When set, each compute or
 	// workspace invocation emits a usage event (src="compute" /

@@ -3,6 +3,7 @@ package trace
 import (
 	"bytes"
 	"context"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -52,7 +53,25 @@ var (
 		Omit: []string{"_txc.lmtp.msg.raw", "_txc.lmtp.msg.attachments", "_txc.lmtp.msg.html",
 			"_txc.irc.text", "_txc.irc.topic", "_txc.irc.reason"},
 	}
+	// urlPaths are where a request's URL is kept: a path that ends in what
+	// is shaped as a link's token has that token masked (MaskToken).
+	urlPaths = []string{"_txc.web.req.url.path", "_txc.web.req.url.full"}
+	// tokenSegment is a URL path's last segment shaped as the token an
+	// upload's link ends in (chassis/uploads): 26 of [a-z2-7], 128 bits.
+	tokenSegment = regexp.MustCompile(`/[a-z2-7]{26}([?#]|$)`)
 )
+
+// MaskToken is s, a URL path or what holds one at its end, with its last
+// segment masked if it is shaped as the token an upload's link ends in
+// (chassis/uploads): the link opens what it names for anyone who has it,
+// so it is a credential, and no log or trace keeps it. Whatever follows a
+// ? or # is kept as it was.
+func MaskToken(s string) string {
+	if len(s) < 27 {
+		return s
+	}
+	return tokenSegment.ReplaceAllString(s, "/<token>${1}")
+}
 
 // Scrub removes what never reaches a trace. b must be whole JSON: a value cut
 // short cannot be found (AsyncSink scrubs before it caps). It never mutates b.
@@ -73,12 +92,13 @@ func Scrub(b []byte) []byte {
 
 // scrubWhole looks up every path from the top of b, and each edit copies b.
 func scrubWhole(b []byte) []byte {
-	return scrubPaths(b, headerRoots, builtinHints)
+	return scrubPaths(b, headerRoots, builtinHints, urlPaths)
 }
 
 // scrubPaths finds the sensitive headers under roots, then applies builtin
-// and redacts those headers, in Scrub's order.
-func scrubPaths(b []byte, roots []string, builtin Hints) []byte {
+// and redacts those headers, in Scrub's order; and masks a token at the end
+// of the URLs at urls.
+func scrubPaths(b []byte, roots []string, builtin Hints, urls []string) []byte {
 	var paths []string
 	for _, root := range roots {
 		gjson.GetBytes(b, root).ForEach(func(k, _ gjson.Result) bool {
@@ -88,11 +108,25 @@ func scrubPaths(b []byte, roots []string, builtin Hints) []byte {
 			return true
 		})
 	}
-	return ApplyHints(ApplyHints(b, builtin), Hints{Redact: paths})
+	out := ApplyHints(ApplyHints(b, builtin), Hints{Redact: paths})
+	for _, u := range urls {
+		r := gjson.GetBytes(out, u)
+		if r.Type != gjson.String {
+			continue
+		}
+		if m := MaskToken(r.Str); m != r.Str {
+			// A copy: out may still be b, which is never mutated.
+			if e, err := sjson.SetBytes(append([]byte(nil), out...), u, m); err == nil {
+				out = e
+			}
+		}
+	}
+	return out
 }
 
 // Scrub's paths with their `_txc.` taken off, for scrubTxc.
 var (
+	txcURLPaths     = underTxc(urlPaths)
 	txcHeaderRoots  = underTxc(headerRoots)
 	txcBuiltinHints = Hints{Redact: underTxc(builtinHints.Redact), Omit: underTxc(builtinHints.Omit)}
 )
@@ -140,7 +174,7 @@ func scrubTxc(b []byte) ([]byte, bool) {
 	if laterTxcKey(b[r.Index+len(r.Raw):]) {
 		return nil, false
 	}
-	edited := scrubPaths(sub, txcHeaderRoots, txcBuiltinHints)
+	edited := scrubPaths(sub, txcHeaderRoots, txcBuiltinHints, txcURLPaths)
 	if len(edited) == 0 {
 		return nil, false // not an edit sjson makes to a valid object
 	}

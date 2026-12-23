@@ -54,16 +54,17 @@ const (
 	capReadMarker
 	capRedact
 	capUnfurl
+	capUpload
 )
 
 var capNames = map[string]capBit{
 	"sasl": capSASL, "server-time": capServerTime, "message-tags": capMessageTags,
 	"echo-message": capEchoMessage, "batch": capBatch, "draft/chathistory": capChathistory,
 	"account-tag": capAccountTag, "multi-prefix": capMultiPrefix, "draft/read-marker": capReadMarker,
-	"draft/message-redaction": capRedact, unfurlTag: capUnfurl,
+	"draft/message-redaction": capRedact, unfurlTag: capUnfurl, uploadTag: capUpload,
 }
 
-const capList = "account-tag batch draft/chathistory draft/message-redaction draft/read-marker echo-message message-tags multi-prefix sasl server-time " + unfurlTag
+const capList = "account-tag batch draft/chathistory draft/message-redaction draft/read-marker echo-message message-tags multi-prefix sasl server-time " + unfurlTag + " " + uploadTag
 
 // errQuit ends the connection in good order.
 var errQuit = errors.New("quit")
@@ -369,6 +370,8 @@ func (c *client) handle(m ircmsg.Message) error {
 		return c.surfaceCmd(m)
 	case "DEVICE":
 		return c.deviceCmd(m)
+	case "UPLOAD":
+		return c.uploadCmd(m)
 	case "INVITE":
 		return c.inviteCmd(m)
 	case "KICK":
@@ -1491,8 +1494,9 @@ func (c *client) targetsCmd(m ircmsg.Message) {
 // a refusal. need, on a refused first sign-in, is what would let the
 // identity in: "invitation", an invitation link (pause docs/0026). by and
 // via, on an allowed first sign-in with no invitation that works, are who
-// invited the identity, and how (stackOrigin).
-type verdict struct{ action, reason, need, by, via string }
+// invited the identity, and how (stackOrigin). link, on an allowed
+// UPLOAD, is what the upload's link begins with (upload.go).
+type verdict struct{ action, reason, need, by, via, link string }
 
 // stackOrigin is who the stack says invited a new identity that brought
 // no invitation that works (pause docs/0043): someone a waitlist let in,
@@ -1540,6 +1544,7 @@ func (c *client) ask(facts map[string]any) (verdict, error) {
 		need:   gjson.Get(res.Payload.Raw, "_txc.irc.res.need").String(),
 		by:     gjson.Get(res.Payload.Raw, "_txc.irc.res.by").String(),
 		via:    gjson.Get(res.Payload.Raw, "_txc.irc.res.via").String(),
+		link:   gjson.Get(res.Payload.Raw, "_txc.irc.res.link").String(),
 	}, nil
 }
 

@@ -129,6 +129,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/tenants"
 	txtls "github.com/loremlabs/thanks-computer/chassis/tls"
 	"github.com/loremlabs/thanks-computer/chassis/trace"
+	"github.com/loremlabs/thanks-computer/chassis/uploads"
 	"github.com/loremlabs/thanks-computer/chassis/usage"
 	"github.com/loremlabs/thanks-computer/chassis/vector"
 	_ "github.com/loremlabs/thanks-computer/chassis/vector/sqlitevec" // registers the bundled "sqlite" vector backend
@@ -2981,6 +2982,48 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		pu.Surface.SetDrops(d)
 		logger.Info("surface drops enabled", zap.String("drops", name))
 	}
+	// Images irc clients put to show in a chat (--irc-uploads): kept by a
+	// store, by URLs it signs, and opened by links the _irc stack makes
+	// (txco://upload/open). On this node's disk, the web head takes and
+	// serves them; anywhere else, the backend does.
+	var uploadsDisk *uploads.Disk
+	if name := strings.TrimSpace(conf.IRCUploads); name != "" && name != "off" {
+		ttl, terr := time.ParseDuration(conf.IRCUploadTTL)
+		if terr != nil || ttl <= 0 {
+			cancel()
+			return ctx, nil, fmt.Errorf("--irc-upload-ttl=%q is not a duration", conf.IRCUploadTTL)
+		}
+		if kv == nil {
+			cancel()
+			return ctx, nil, errors.New("--irc-uploads needs a KV store: uploads' records are kept there")
+		}
+		var store uploads.Store
+		if name == "disk" {
+			d, derr := uploads.NewDisk(conf.IRCUploadsDir, signedURLBase(conf), ttl+time.Hour, logger)
+			if derr != nil {
+				cancel()
+				return ctx, nil, fmt.Errorf("irc uploads on disk: %w", derr)
+			}
+			uploadsDisk, store = d, d
+		} else {
+			s, serr := uploads.Open(name, uploads.StoreConfig{Logger: logger})
+			if serr != nil {
+				cancel()
+				return ctx, nil, fmt.Errorf("irc uploads %q: %w", name, serr)
+			}
+			store = s
+		}
+		pu.Uploads = uploads.New(store, kvstore.New(kv, 0, 0), "_txc.uploads", uploads.Limits{
+			Max: int64(conf.IRCUploadMax), PerDay: int64(conf.IRCUploadsDay), BytesPerDay: int64(conf.IRCUploadDayBytes), TTL: ttl,
+		}, logger)
+		logger.Info("irc uploads enabled", zap.String("store", name), zap.Duration("ttl", ttl))
+	}
+	uploadD := uploadDeps{up: pu.Uploads, log: logger}
+	pu.Handle([]byte("txco://upload/open"), event.OpsHandlerFunc(
+		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
+			return uploadOpen(ctx, uploadD, in)
+		}))
+
 	// Between nodes (--surface-relay): the directory of shares is in the
 	// shared KV store and the frames ride the named relay backend. As for
 	// --websocket-relay, a node-local store makes the flag a
@@ -3121,6 +3164,10 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// and fetched.
 	if surfaceDisk != nil {
 		webCtrl.SetDropHandler(surfaceDisk)
+	}
+	// And of --irc-uploads=disk: where an upload is put and fetched.
+	if uploadsDisk != nil {
+		webCtrl.SetUploadHandler(uploadsDisk)
 	}
 
 	// The login resolver (chassis/authn) the four credential heads share —

@@ -31,6 +31,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/signedurl"
 	"github.com/loremlabs/thanks-computer/chassis/surface"
 	"github.com/loremlabs/thanks-computer/chassis/trace"
+	"github.com/loremlabs/thanks-computer/chassis/uploads"
 )
 
 type WebController struct {
@@ -82,6 +83,9 @@ type WebController struct {
 	// kept on this node's disk (chassis/surface DiskDrops). Nil ⇒ the path
 	// falls through to the catch-all.
 	dropHandler http.Handler
+	// uploadHandler, when set (via SetUploadHandler), takes PUT and serves
+	// the uploads of --irc-uploads=disk at /_txc/upload/<token>.
+	uploadHandler http.Handler
 
 	// davMounts, when set (via MountDAV / SetCalendar), serve a DAV
 	// personality — the calendar's CalDAV + ICS feeds, the contacts' CardDAV
@@ -141,6 +145,11 @@ func (web *WebController) SetSignedHandler(h http.HandlerFunc) { web.signedHandl
 // operator BasicAuth wrapper and the opstack bus, its body is never
 // buffered here, and the access log redacts the token. Call before Start.
 func (web *WebController) SetDropHandler(h http.Handler) { web.dropHandler = h }
+
+// SetUploadHandler mounts h at /_txc/upload/ (uploads.Path), as
+// SetDropHandler mounts its own: the token in the path is the
+// authorization, and the access log redacts it. Call before Start.
+func (web *WebController) SetUploadHandler(h http.Handler) { web.uploadHandler = h }
 
 // hostMount is one personality's claim on a whole CLASS of hostnames — the
 // inverse of a davMount, which claims a path on every hostname.
@@ -394,6 +403,10 @@ func (web *WebController) Start() {
 			}
 			if web.dropHandler != nil {
 				r.PathPrefix(surface.DropPath).Handler(web.dropHandler).
+					Methods(http.MethodGet, http.MethodHead, http.MethodPut)
+			}
+			if web.uploadHandler != nil {
+				r.PathPrefix(uploads.Path).Handler(web.uploadHandler).
 					Methods(http.MethodGet, http.MethodHead, http.MethodPut)
 			}
 

@@ -94,6 +94,7 @@ type card struct {
 	Site   string `json:"site,omitempty"`
 	Image  string `json:"image,omitempty"` // og:image, resolved; for a client that draws it
 	Err    string `json:"err,omitempty"`   // why there's nothing more: "http 404", "timeout"…
+	Until  int64  `json:"until,omitempty"` // an upload's: when its link stops, Unix seconds (upload.go)
 }
 
 // unfurlDoc is a typeUnfurl entry: the card of the message at Seq,
@@ -141,7 +142,7 @@ type unfurlAt struct {
 // unfurlLine starts looking at the links in a line just stored, if it
 // has any. facts say where it was said, as the line's own run's did.
 func (c *client) unfurlLine(at unfurlAt, text string, facts map[string]any) {
-	if c.srv.unf.prev == nil {
+	if c.srv.unf.prev == nil && c.srv.uploads == nil {
 		return
 	}
 	links := findLinks(plainText(text))
@@ -171,8 +172,14 @@ func (c *client) unfurl(ctx context.Context, at unfurlAt, links []string, facts 
 		return
 	}
 	for n, link := range links {
-		k, fuel, ok := c.srv.cardFor(ctx, c.rc.Tenant, link)
-		c.rc.AddFuel(fuel)
+		// A link to an upload made here has its card from the upload's
+		// record; any other is fetched, where this node fetches.
+		k, ok := c.srv.uploadCard(ctx, c.rc.Tenant, link)
+		if !ok && c.srv.unf.prev != nil {
+			var fuel int64
+			k, fuel, ok = c.srv.cardFor(ctx, c.rc.Tenant, link)
+			c.rc.AddFuel(fuel)
+		}
 		if !ok {
 			continue
 		}

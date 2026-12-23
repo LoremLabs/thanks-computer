@@ -66,7 +66,7 @@ var countedCommands = []string{
 	"CAP", "PING", "PONG", "QUIT", "NICK", "USER", "AUTHENTICATE",
 	"JOIN", "PART", "PRIVMSG", "NOTICE", "REDACT", "NAMES", "CHATHISTORY",
 	"MARKREAD", "ROOM", "SURFACE", "INVITE", "KICK", "MODE", "WHO", "TOPIC",
-	"AWAY", "WHOIS", "LIST",
+	"AWAY", "WHOIS", "LIST", "UPLOAD",
 }
 
 var frameKinds = []string{frameMsg, frameDM, frameMark, frameInvite, framePeople, frameSurface, frameCard, frameDevice, frameConn, frameSync}

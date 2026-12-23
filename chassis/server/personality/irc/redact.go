@@ -119,6 +119,7 @@ func (c *client) redactCmd(m ircmsg.Message) error {
 	}
 	var wrote struct {
 		Account string `json:"account"`
+		Text    string `json:"text"`
 	}
 	if jsonUnmarshal(e.Data, &wrote) != nil || wrote.Account == "" {
 		return unknown()
@@ -147,6 +148,13 @@ func (c *client) redactCmd(m ircmsg.Message) error {
 	// The text goes first. An entry already a tombstone is left as it is:
 	// this is someone asking again, and only the second write is owed.
 	if e.Type != typeRedacted {
+		// Before it, the uploads it links to that its author made: the
+		// links stop now, and asked again, the text is still here to find
+		// them in.
+		if err := c.srv.deleteUploads(c.ctx, c.rc.Tenant, wrote.Account, wrote.Text); err != nil {
+			c.log.Warn("irc: deleting a message's uploads", zap.String("err", err.Error()))
+			return unavailable()
+		}
 		tomb, _ := jsonMarshal(tombDoc{Account: wrote.Account, By: c.account})
 		if _, err := c.srv.logs.Rewrite(c.ctx, notebook.RewriteReq{
 			Ref: log, Seq: seq, IfGeneration: gen, IfType: e.Type, Type: typeRedacted, Data: tomb,

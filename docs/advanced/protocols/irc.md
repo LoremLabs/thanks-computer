@@ -136,6 +136,7 @@ under `@irc.res.*`.
 | `MODE` (a change to a room, by a member) | `channel`, `mode` (`+i`, `-i`, `+b` or `-b`), `target` (for a ban), `room` (true), `private`, `owner`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `REDACT` ([deleting a message](#deleting-a-message)) | `channel`, `room`, `private`, `owner` (whether the account owns the room); or, of a direct message, `target` (the other account) and `direct` (true); and `author` (who wrote the message), `own` (whether that is the account asking), `age` (seconds since it was said), `account`, `nick`. Never the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL REDACT REDACT_FORBIDDEN`) | refused |
 | `UNFURL` ([link previews](#link-previews), after a `PRIVMSG` with links is sent) | `hosts` (the links' hosts, lowercase: never a path or a query), `target` (the channel, or the recipient's account), `account`, `nick`; of a channel `room`, `private` and `group`; of a direct message `direct` (true). Never the message's text | `action = "allow"`: the links are fetched | nothing is fetched |
+| `UPLOAD` ([uploads](#uploads), an image to show in a chat) | as `REDACT`'s, of the channel or the other account (and `group`), with `type` (its media type) and `size` (bytes), `account`, `nick` | `action = "allow"` and `link`, what the upload's link begins with (`https://…/`, or `http://` to this machine); `reason` is shown on a refusal (`FAIL UPLOAD NOT_ALLOWED`) | refused |
 | `SURFACE` ([sharing a screen](#sharing-a-screen), by a member of a room) | `verb` (`share` or `watch`), `channel`, `room` (true), `private`, `owner`, `target` (whose screen: the account itself to share), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
 | `QUIT` | `reason`, `account`, `nick` | none: it runs after the connection has gone | — |
 | `NOTIFY` (see "Telling people", below) | `kind` (`direct`, `mention` or `group`), `target` (whom it's for), `on` (whether `target` has a connection anywhere on the network), `account` and `nick` (who wrote), `text` (as a person reads it: no formatting codes, a `/me` unwrapped), `action`, `msgid`, `at_ms` (when it was stored, Unix ms), `conv` (the conversation or channel's id), `read_key` (`target`'s read marker, in `irc.read`); for a direct message `first`, for a mention `channel`, `room` and `private`, for a group's line `channel`, `room`, `private` and `title` (what the group is called for `target`: its name, or the others in it) | none: it runs after the fact | — |
@@ -197,8 +198,9 @@ sender's next event.
   bytes (`TOPICLEN`).
 - Capabilities: `sasl` (PLAIN), `server-time`, `message-tags`, `echo-message`,
   `batch`, `draft/chathistory`, `draft/read-marker`,
-  `draft/message-redaction`, `account-tag`, `multi-prefix`, and
-  `thanks.computer/unfurl` ([link previews](#link-previews)).
+  `draft/message-redaction`, `account-tag`, `multi-prefix`,
+  `thanks.computer/unfurl` ([link previews](#link-previews)), and
+  `thanks.computer/upload` ([uploads](#uploads)).
 - Every message carries a `msgid`, and `account` and `time` tags for clients
   that asked for them.
 - **Presence follows the account, not the connection.** One account may be
@@ -403,6 +405,63 @@ WHEN @irc.cmd == "UNFURL"
 - **A deleted message takes its cards with it.** `REDACT` rewrites them as
   tombstones that say nothing of the link, and a card for a message deleted
   while its link was fetched is never sent.
+- **A link to an upload made here** ([uploads](#uploads)) is never fetched:
+  its card is made from the upload, `type`, `size` and `until` (when its link
+  stops, Unix seconds), with `status` 200, as long as the link lasts.
+
+## Uploads
+
+An image someone shows in a chat: the client puts it to a store, and says a
+link to it in an ordinary `PRIVMSG`, which any client shows and anyone with
+the link can open, until it runs out (`--irc-upload-ttl`, a day) or the
+message is deleted. The bytes go from the client to the store and from the
+store to whoever opens the link, never through the chat. Off unless
+`--irc-uploads` names a store (`disk`, for a server on its own, or one a
+build registers), and only for clients that asked for
+`thanks.computer/upload`.
+
+```txcl
+# Uploads anywhere, with links on the chat's own host, which a web rule
+# of the stack answers (below).
+WHEN @irc.cmd == "UPLOAD"
+  EMIT @irc.res.action = "allow", @irc.res.link = "https://chat.example/i/"
+```
+
+- **Asking for a place:** `UPLOAD <target> <ref> <type> <size>`. `target` is
+  a channel the connection is in, or a nick; `ref` the client's name for the
+  upload (`[A-Za-z0-9_-]{1,32}`), sent back; `type` `image/png`,
+  `image/jpeg`, `image/gif` or `image/webp`, and nothing else, so nothing a
+  browser opens as a page; `size` its bytes, up to `--irc-upload-max` (10
+  MiB). An account may make `--irc-uploads-day` (50) a day and
+  `--irc-upload-day-bytes` (200 MiB), counted in KV across the nodes.
+- **The answer** carries where to put the bytes in its tag, the URL being
+  longer than a line:
+
+  ```
+  @thanks.computer/upload=https://store…/put… :irc.example UPLOAD #lobby r1 https://chat.example/i/<token> <until>
+  ```
+
+  `PUT` the bytes there within ten minutes, with the `Content-Type` and
+  length asked for; a store refuses any other. Then say the link. A refusal
+  is `FAIL UPLOAD <code> <target> <ref> :why`, the code `TOO_LARGE`,
+  `BAD_TYPE`, `LIMIT`, `NOT_ALLOWED`, `DISABLED` or `TEMPORARILY_UNAVAILABLE`.
+- **The link** is the run's `link` and a token of 128 random bits. The chassis
+  keeps the upload's record in its own KV, by the token's hash, until the link
+  runs out. Opening it is the stack's web rule's, with `txco://upload/open`,
+  which gives `url`, where the bytes are for five minutes, to redirect to, or
+  `gone`:
+
+  ```txcl
+  WHEN @src == "http" && @web.req.url.path =~ /^\/i\/[a-z2-7]{26}$/
+    EXEC "txco://upload/open" WITH path = @web.req.url.path, into = "._upload"
+  ```
+
+  The token is a credential: a URL whose path ends in one is logged and
+  traced with it masked (`/i/<token>`), from the request's first record, and
+  the op keeps the URL it gives out of every record after it.
+- **Deleting the message deletes the upload**, when its author made it: a
+  `REDACT` of a message with the link ends the link at once, and deletes
+  the bytes. A link to someone else's upload, deleted, deletes nothing.
 
 ## Direct messages
 

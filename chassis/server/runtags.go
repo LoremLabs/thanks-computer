@@ -105,7 +105,7 @@ func about(src, raw string) string {
 		}
 		b.WriteString(v.String())
 	}
-	return trace.CutTag(b.String())
+	return trace.CutTag(trace.MaskToken(b.String())) // a link's token, at the end of a path
 }
 
 // aboutValue is a path's value as a word: a string or a number as it is, the

@@ -13,6 +13,8 @@ import (
 
 	"github.com/loremlabs/thanks-computer/chassis/signedurl"
 	"github.com/loremlabs/thanks-computer/chassis/surface"
+	"github.com/loremlabs/thanks-computer/chassis/trace"
+	"github.com/loremlabs/thanks-computer/chassis/uploads"
 )
 
 type LogEntry struct {
@@ -170,7 +172,10 @@ func redactURI(uri string) string {
 	if strings.HasPrefix(uri, surface.DropPath) {
 		return surface.DropPath + "<redacted>"
 	}
-	return uri
+	if strings.HasPrefix(uri, uploads.Path) {
+		return uploads.Path + "<redacted>"
+	}
+	return trace.MaskToken(uri) // an upload's link, wherever a stack answers it
 }
 
 func (web *WebController) Log(entry LogEntry) {

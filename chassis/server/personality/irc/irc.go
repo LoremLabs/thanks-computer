@@ -40,6 +40,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/processor"
 	"github.com/loremlabs/thanks-computer/chassis/server/personality/tcp"
 	"github.com/loremlabs/thanks-computer/chassis/surface"
+	"github.com/loremlabs/thanks-computer/chassis/uploads"
 )
 
 // Name is the handler's name: `;handler=irc`, `@src == "irc"`, and the
@@ -150,6 +151,8 @@ type server struct {
 	cl     *cluster // nil: this node is the whole network
 	met    *meters
 	unf    unfurls // link previews (unfurl.go)
+	// uploads: images put to show in a chat (upload.go); nil, none here.
+	uploads *uploads.Uploads
 	// revoke asks the issuer to end a removed device's sign-in
 	// (device.go); nil: nobody does.
 	revoke revoker
@@ -240,6 +243,7 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 	case secret != "":
 		return nil, errors.New("irc: --irc-oidc-device-revoke-secret without --irc-oidc-device-revoke-url")
 	}
+	s.uploads = pu.Uploads
 	if pu.Surface != nil {
 		// This node's IRC is what grants shares of a screen, and says when a
 		// grant ends. Installed before any connection is taken.
