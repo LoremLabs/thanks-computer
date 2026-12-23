@@ -114,6 +114,10 @@ Global:
 | `GET·DELETE /auth/browser/session` | Browser-session introspection / logout (admin UI) |
 | `GET·POST /v1/tenants` | List / create tenants |
 
+A browser session (`txco ui`) acts only on the tenant it was opened for and
+lasts 7 days. A super-admin's session acts on every tenant, so it lasts 8
+hours and cannot renew itself: run `txco ui` again.
+
 Tenant-scoped, under `/v1/tenants/{tenant}`:
 
 | Endpoint | What |

@@ -43,7 +43,25 @@ const (
 	// (~128 bits at base58). The session cookie is an unauthenticated
 	// bearer credential, so this must be high-entropy and unguessable.
 	sessionRandomBytes = 16
+
+	// SuperAdminSessionTTL is the longest a super-admin's session may live,
+	// whatever ttl it was created with: its cookie acts on every tenant, so
+	// it lasts a working day and then `txco ui` has to mint another.
+	SuperAdminSessionTTL = 8 * time.Hour
 )
+
+// sessionExpiry caps a super-admin session's expiry at SuperAdminSessionTTL
+// from its creation. Applied when a session is created and again when it is
+// read, so rows written before the cap existed are held to it too.
+func sessionExpiry(superAdmin bool, created, expires time.Time) time.Time {
+	if !superAdmin {
+		return expires
+	}
+	if limit := created.Add(SuperAdminSessionTTL); expires.IsZero() || expires.After(limit) {
+		return limit
+	}
+	return expires
+}
 
 // Bootstrap is one row of browser_bootstrap.
 type Bootstrap struct {
@@ -244,7 +262,7 @@ func (r *Registry) CreateSession(ctx context.Context, b *Bootstrap, ua, ip strin
 		return nil, fmt.Errorf("mint session id: %w", err)
 	}
 	now := time.Now().UTC()
-	expiresAt := now.Add(ttl)
+	expiresAt := sessionExpiry(b.SuperAdmin, now, now.Add(ttl))
 	capsJSON, err := json.Marshal(b.Capabilities)
 	if err != nil {
 		return nil, fmt.Errorf("marshal capabilities: %w", err)
@@ -415,7 +433,7 @@ func scanSession(s rowScanner) (*Session, error) {
 		return nil, fmt.Errorf("unmarshal capabilities: %w", err)
 	}
 	sess.CreatedAt = parseTime(createdAt)
-	sess.ExpiresAt = parseTime(expiresAt)
+	sess.ExpiresAt = sessionExpiry(sess.SuperAdmin, sess.CreatedAt, parseTime(expiresAt))
 	sess.LastSeenAt = parseTime(lastSeenAt)
 	if revokedAt.Valid {
 		t := parseTime(revokedAt.String)

@@ -13,6 +13,8 @@
 //
 // See internal docs/todo-trace-live-stream.md for the design rationale.
 
+import { throwIfTenantNotFound } from './api'
+
 // dispatchSessionLost notifies the store that an authenticated fetch
 // returned 401 (App.svelte listens for this event and routes to the
 // login view). The function is module-private in api.ts; we inline the
@@ -93,7 +95,10 @@ export async function fetchTraceStream(
         throw new Error('trace stream: 401 unauthorized')
     }
     if (resp.status === 202) return null
-    if (resp.status === 404) throw new TraceStreamUnavailableError()
+    if (resp.status === 404) {
+        await throwIfTenantNotFound(resp)
+        throw new TraceStreamUnavailableError()
+    }
     if (!resp.ok) {
         throw new Error(`trace stream: ${resp.status} ${resp.statusText}`)
     }

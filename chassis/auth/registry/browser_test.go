@@ -381,3 +381,41 @@ func TestNewSessionID(t *testing.T) {
 		seen[id] = true
 	}
 }
+
+// A super-admin's session is held to SuperAdminSessionTTL whatever ttl it was
+// asked for, including a row written before the cap existed; a member's is not.
+func TestSuperAdminSessionLifetimeCapped(t *testing.T) {
+	r := New(newBrowserTestDB(t), nil)
+	ctx := context.Background()
+	week := 7 * 24 * time.Hour
+
+	for _, super := range []bool{true, false} {
+		want := week
+		if super {
+			want = SuperAdminSessionTTL
+		}
+		b := &Bootstrap{ActorID: "actor_test", TenantID: "tnt_default", SuperAdmin: super}
+		sess, err := r.CreateSession(ctx, b, "ua", "", week)
+		if err != nil {
+			t.Fatalf("CreateSession(super=%v): %v", super, err)
+		}
+		if got := sess.ExpiresAt.Sub(sess.CreatedAt); got != want {
+			t.Errorf("super=%v: created lifetime = %v, want %v", super, got, want)
+		}
+
+		// An old row: stored with the full week, created nine hours ago.
+		created := time.Now().UTC().Add(-9 * time.Hour)
+		if _, err := r.DB.Exec(
+			`UPDATE browser_sessions SET created_at = ?, expires_at = ? WHERE session_id = ?`,
+			formatTime(created), formatTime(created.Add(week)), sess.SessionID); err != nil {
+			t.Fatalf("age session: %v", err)
+		}
+		got, err := r.GetSession(ctx, sess.SessionID)
+		if err != nil {
+			t.Fatalf("GetSession: %v", err)
+		}
+		if valid := got.IsValid(time.Now().UTC()); valid == super {
+			t.Errorf("super=%v: nine-hour-old session valid = %v", super, valid)
+		}
+	}
+}

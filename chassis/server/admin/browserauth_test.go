@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/loremlabs/thanks-computer/chassis/auth"
+	"github.com/loremlabs/thanks-computer/chassis/auth/registry"
 	"github.com/loremlabs/thanks-computer/chassis/config"
 )
 
@@ -789,4 +790,57 @@ func exchangeForCookie(t *testing.T, baseURL, token string) *http.Cookie {
 	}
 	t.Fatalf("no session cookie in exchange response")
 	return nil
+}
+
+// TestBrowserSessionCrossTenant: a super-admin's cookie reaches every tenant,
+// lives no longer than SuperAdminSessionTTL and cannot renew itself; a
+// member's cookie stays pinned to the tenant it was minted for.
+func TestBrowserSessionCrossTenant(t *testing.T) {
+	c, srv := browserAuthTestServer(t, auth.ModeSigned)
+	caps := []string{"opstack:*:read"}
+	seedTenantActor(t, c, "actor_test", "tnt_default", "default", caps)
+	seedTenantActor(t, c, "actor_other", "tnt_other", "other", caps)
+
+	cookieFor := func(super bool) *http.Cookie {
+		t.Helper()
+		token, _, err := c.registry.CreateBootstrap(context.Background(),
+			"actor_test", "tnt_default", caps, super, "", time.Minute)
+		if err != nil {
+			t.Fatalf("CreateBootstrap: %v", err)
+		}
+		return exchangeForCookie(t, srv.URL, token)
+	}
+	status := func(slug string, cookie *http.Cookie) int {
+		t.Helper()
+		resp := getWithCookie(t, srv.URL+"/v1/tenants/"+slug+"/auth/sessions", cookie)
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	member := cookieFor(false)
+	if got := status("other", member); got != http.StatusNotFound {
+		t.Errorf("member on another tenant: %d, want 404", got)
+	}
+	if want := int(sessionDefaultTTL.Seconds()); member.MaxAge != want {
+		t.Errorf("member cookie MaxAge = %d, want %d", member.MaxAge, want)
+	}
+
+	super := cookieFor(true)
+	for _, slug := range []string{"default", "other"} {
+		if got := status(slug, super); got != http.StatusOK {
+			t.Errorf("super-admin on %q: %d, want 200", slug, got)
+		}
+	}
+	if got := status("nope", super); got != http.StatusNotFound {
+		t.Errorf("super-admin on an unknown tenant: %d, want 404", got)
+	}
+	if want := int(registry.SuperAdminSessionTTL.Seconds()); super.MaxAge != want {
+		t.Errorf("super-admin cookie MaxAge = %d, want %d", super.MaxAge, want)
+	}
+
+	resp := postJSON(t, srv.URL+"/v1/tenants/default/auth/browser/bootstrap", map[string]any{}, super)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("super-admin cookie minting its own successor: %d, want 403", resp.StatusCode)
+	}
 }

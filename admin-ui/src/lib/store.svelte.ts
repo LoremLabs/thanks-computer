@@ -310,7 +310,10 @@ function createStore() {
         liveTraceOrder: [] as string[],
     })
 
-    async function refreshTenants() {
+    // signedInTenantId is set right after a sign-in: the tenant the new
+    // session was minted for wins over the one this browser last viewed, so
+    // `txco ui --tenant x` opens x.
+    async function refreshTenants(signedInTenantId = '') {
         try {
             const tenants = await listTenants()
             state.tenants = tenants
@@ -320,7 +323,9 @@ function createStore() {
                 return
             }
             const saved = readSavedTenant()
-            const found = saved && tenants.find((t) => t.slug === saved)
+            const found =
+                (signedInTenantId && tenants.find((t) => t.tenant_id === signedInTenantId)) ||
+                (saved && tenants.find((t) => t.slug === saved))
             // Fallback when no valid saved preference: prefer the first
             // non-`_`-prefixed tenant. `_sys` (and any future system
             // tenants) sort alphabetically first but are internal
@@ -569,7 +574,9 @@ function createStore() {
         state.secrets = []
         state.secretsLoaded = false
         state.secretsUnavailable = false
-        writeHash({ op: '', stack: '', version: null, page: '' })
+        // An open trace belongs to the tenant being left: back to the list.
+        if (state.showTraces) state.showTraces = '__list__'
+        writeHash({ op: '', stack: '', version: null, page: state.showTraces ? 'traces' : '' })
         await refresh()
         refreshLastDurations()
         refreshSecrets()
@@ -1026,8 +1033,8 @@ function createStore() {
     // after a browser-auth token exchange — so switching identities via
     // `txco ui` repaints the whole view as the new actor instead of
     // stranding the previous user's tenants/ops on screen.
-    async function loadAuthedData() {
-        await refreshTenants()
+    async function loadAuthedData(signedInTenantId = '') {
+        await refreshTenants(signedInTenantId)
         await refresh()
         refreshLastDurations()
         refreshSecrets()
@@ -1039,9 +1046,11 @@ function createStore() {
     async function tryExchange(token: string) {
         state.loginPending = true
         state.loginError = null
+        let signedInTenantId = ''
         try {
             await exchangeToken(token)
             await refreshSession()
+            signedInTenantId = state.session?.tenant_id ?? ''
             // Restore the URL the user was trying to reach (captured
             // when a 401 routed them here). If there was no intended
             // hash, leave them on the default landing page.
@@ -1069,7 +1078,7 @@ function createStore() {
         // deep-link path and is what makes `txco ui` as a different user
         // actually switch the on-screen identity AND its tenants/ops.
         if (isAuthed(state.session)) {
-            await loadAuthedData()
+            await loadAuthedData(signedInTenantId)
         }
     }
 

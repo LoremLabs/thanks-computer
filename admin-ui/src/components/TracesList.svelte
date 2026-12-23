@@ -72,8 +72,11 @@
 
     async function tick() {
         if (typeof document !== 'undefined' && document.hidden) return
+        const tenant = store.state.currentTenant
         try {
-            const r = await listTracesETag(store.state.currentTenant, 50, search, etag)
+            const r = await listTracesETag(tenant, 50, search, etag)
+            // Switched tenant while this was in flight: not our answer.
+            if (tenant !== store.state.currentTenant) return
             if (r.notModified) {
                 error = ''
                 return
@@ -84,11 +87,27 @@
                 error = ''
             }
         } catch (e) {
+            if (tenant !== store.state.currentTenant) return
             error = e instanceof Error ? e.message : String(e)
         } finally {
             loading = false
         }
     }
+
+    // A tenant switch starts over: nothing of the previous tenant's stays on
+    // screen, and the live stream is tried again even if that tenant had
+    // fallen back to the archive. Declared before the two effects below so
+    // they run with the mode it sets.
+    let shownTenant = store.state.currentTenant
+    $effect(() => {
+        const t = store.state.currentTenant
+        if (t === shownTenant) return
+        shownTenant = t
+        traces = []
+        error = ''
+        loading = true
+        mode = 'live'
+    })
 
     $effect(() => {
         // Archive polling — only runs when we've fallen back to archive

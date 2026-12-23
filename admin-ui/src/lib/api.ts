@@ -3,6 +3,31 @@ import type { ListOpsResponse, Op } from './types'
 // Same-origin fetch: when the SPA is served at /admin/ from the chassis
 // itself, /v1/* is a sibling path. In dev (vite serve) the proxy in
 // vite.config.ts forwards /v1/* to localhost:8081.
+// TenantNotFoundError is the chassis refusing the tenant itself: it is
+// unknown, or this session may not act on it (the chassis answers both the
+// same way). Kept apart from every other 404, which callers read as "nothing
+// here yet", so a refused tenant never looks like an empty one.
+export class TenantNotFoundError extends Error {
+    code = 'tenant_not_found' as const
+    constructor() {
+        super(
+            'this session cannot open that tenant; run `txco ui --tenant <slug>` to sign in to it'
+        )
+    }
+}
+
+// throwIfTenantNotFound raises TenantNotFoundError when a 404 says so, and
+// returns for any other 404 (many of which have no JSON body).
+export async function throwIfTenantNotFound(resp: Response): Promise<void> {
+    let body: { error?: string } | null = null
+    try {
+        body = await resp.json()
+    } catch {
+        return
+    }
+    if (body?.error === 'tenant_not_found') throw new TenantNotFoundError()
+}
+
 async function getJSON<T>(path: string): Promise<T | null> {
     const resp = await fetch(path, { credentials: 'same-origin' })
     if (resp.status === 401) {
@@ -10,7 +35,10 @@ async function getJSON<T>(path: string): Promise<T | null> {
         throw new Error(`${path}: 401 unauthorized`)
     }
     if (!resp.ok) {
-        if (resp.status === 404) return null
+        if (resp.status === 404) {
+            await throwIfTenantNotFound(resp)
+            return null
+        }
         throw new Error(`${path}: ${resp.status} ${resp.statusText}`)
     }
     return resp.json() as Promise<T>
@@ -693,6 +721,7 @@ export async function listTracesETag(
         return { response: null, etag: ifNoneMatch, notModified: true }
     }
     if (resp.status === 404) {
+        await throwIfTenantNotFound(resp)
         // No trace dir yet (fresh chassis, no requests served). This is
         // the empty state, not an error — return an empty list so the
         // caller renders "no traces yet" without a red error box.

@@ -36,7 +36,8 @@ const (
 	bootstrapMaxTTL     = 300 * time.Second
 
 	// sessionTTL is the absolute ceiling on a session's lifetime.
-	// Renewals (last_seen_at) don't extend past this.
+	// Renewals (last_seen_at) don't extend past this. A super-admin's
+	// session is capped lower, by registry.SuperAdminSessionTTL.
 	sessionDefaultTTL = 7 * 24 * time.Hour
 )
 
@@ -103,6 +104,16 @@ func (c *Controller) handleBrowserBootstrap(w http.ResponseWriter, r *http.Reque
 	ac := auth.FromContext(r.Context())
 	if ac == nil || ac.ActorID == "" || ac.TenantID == "" {
 		writeJSONError(w, http.StatusBadRequest, "tenant_unresolved", nil)
+		return
+	}
+	// A super-admin's session is short-lived, so its cookie must not be able
+	// to mint the next one: that takes the signing key.
+	if ac.Source == "browser" && ac.SuperAdmin {
+		auth.WriteForbiddenDetail(w, signature.ErrCapabilityDenied, map[string]any{
+			"required": "signed request",
+			"scope":    "browser bootstrap",
+			"hint":     "a super-admin browser session cannot renew itself; run `txco ui`",
+		})
 		return
 	}
 	// Browser bootstrap is a self-service action — the actor mints a
@@ -274,7 +285,7 @@ func (c *Controller) handleBrowserExchange(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	http.SetCookie(w, c.sessionCookie(r, sess.SessionID, sessionDefaultTTL))
+	http.SetCookie(w, c.sessionCookie(r, sess.SessionID, sess.ExpiresAt.Sub(sess.CreatedAt)))
 
 	c.pu.Logger.Info("browser session minted",
 		zap.String("session", sess.SessionID),

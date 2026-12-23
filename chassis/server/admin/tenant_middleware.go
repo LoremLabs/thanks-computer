@@ -72,7 +72,12 @@ func (c *Controller) resolveTenantMiddleware(next http.Handler) http.Handler {
 		// session's tenant (set by verifyCookie); signed callers arrive
 		// with it empty. Uniform 404 so a session can't enumerate or
 		// probe other tenants.
-		if ac.Source == "browser" && ac.TenantID != tenant.TenantID {
+		//
+		// A super-admin's session is not pinned: its authority is the
+		// super_admin flag, not caps borrowed from one tenant, and the UI's
+		// tenant switcher offers it every tenant. Its lifetime is capped
+		// instead (registry.SuperAdminSessionTTL).
+		if ac.Source == "browser" && !ac.SuperAdmin && ac.TenantID != tenant.TenantID {
 			writeJSONError(w, http.StatusNotFound, "tenant_not_found",
 				map[string]any{"slug": slug})
 			return
