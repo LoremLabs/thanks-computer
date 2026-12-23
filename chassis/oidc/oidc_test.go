@@ -130,6 +130,29 @@ func TestVerifyAcceptsATrustedToken(t *testing.T) {
 	}
 }
 
+// TestVerifyNamesTheDevice — a token's device_id is its Claims' Device;
+// one without is a sign-in as before, and one whose device_id is anything
+// but a device's id is refused.
+func TestVerifyNamesTheDevice(t *testing.T) {
+	iss := newTestIssuer(t)
+	v := verifierFor(t, iss.URL+"=chat-app")
+	with := func(d any) string {
+		return iss.sign(t, func(tok jwt.Token) { _ = tok.Set(DeviceClaim, d) })
+	}
+	c, err := v.Verify(context.Background(), with("0123456789abcdef"))
+	if err != nil || c.Device != "0123456789abcdef" {
+		t.Fatalf("Verify = %+v, %v; want the device", c, err)
+	}
+	if c, err := v.Verify(context.Background(), iss.sign(t, nil)); err != nil || c.Device != "" {
+		t.Fatalf("Verify of no device_id = %+v, %v; want no device", c, err)
+	}
+	for _, bad := range []any{"", "short", "0123456789ABCDEF", "0123456789abcdef 1", strings.Repeat("a", 65), 1234567890123456, true} {
+		if _, err := v.Verify(context.Background(), with(bad)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("Verify of device_id %#v: err = %v, want ErrInvalid", bad, err)
+		}
+	}
+}
+
 // TestVerifyRefusesAnotherAudience — a token the trusted issuer really
 // signed, but for another application, is refused by the node: it never
 // gets as far as a tenant's rules.

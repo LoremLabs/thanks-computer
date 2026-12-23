@@ -320,7 +320,7 @@ as it may today).
 **Nobody waits for a watcher.** Each has a queue of 20 frames or 1 MiB;
 past it the queue is dropped and the watcher told to resync. A publisher
 may send 256 KiB a second on average (1 MiB at once), a share has at most
-32 watchers, and an account at most 4 shares on a node. A publisher is
+128 watchers, and an account at most 4 shares on a node. A publisher is
 told who is watching, so it can send nothing while nobody is.
 
 **What one account may do** is counted on each node, in memory:
@@ -347,7 +347,7 @@ without being able to read it:
 
 | Direction | Text frame |
 |---|---|
-| watcher → chassis | `{"type":"hello","v":2,"suite":1,"key":"…"}`: its public key, kept as it came. The first hello of a connection is the one that counts |
+| watcher → chassis | `{"type":"hello","v":2,"suite":1,"key":"…"}`: its public key, kept as it came, at most 1,024 bytes as JSON. The first hello of a connection is the one that counts |
 | chassis → publisher | `watchers` gains `"who":[{"id","nick","suite","key"}]`, one entry for each watcher that said hello, and `"rate"`, `"burst"`: the bytes a second and at once it may send |
 | publisher → chassis | `{"type":"key","to":"<id>","box":"…"}`: the share's key sealed for that watcher |
 | chassis → watcher | `{"type":"key","box":"…"}`, to that watcher alone. It may come again, the same, after a resync |

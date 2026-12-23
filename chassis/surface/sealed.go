@@ -39,7 +39,12 @@ const (
 	kindLast  = 0x04
 	kindAll   = 0x08
 
-	maxKeyText = 4096 // a hello's public key, or a box, as text
+	maxKeyText = 4096 // a box, as text
+
+	// maxHelloKey is the most a hello's public key may take in what the
+	// publisher is told: every watcher's key at once, in one message,
+	// which pause reads up to 260 KiB of. A full share's keys fit.
+	maxHelloKey = 1024
 )
 
 // sealedFrame reports whether p is a frame of a sealed share, and if so
@@ -283,7 +288,10 @@ func (s *share) helloLocked(sub *Sub, data []byte) {
 		Suite int    `json:"suite"`
 		Key   string `json:"key"`
 	}
-	if json.Unmarshal(data, &h) != nil || h.V != sealedVersion || h.Key == "" || len(h.Key) > maxKeyText {
+	if json.Unmarshal(data, &h) != nil || h.V != sealedVersion || h.Key == "" {
+		return
+	}
+	if told, _ := json.Marshal(h.Key); len(told) > maxHelloKey {
 		return
 	}
 	sub.hello, sub.suite, sub.key = true, h.Suite, h.Key

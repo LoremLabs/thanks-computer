@@ -74,6 +74,13 @@ told so (`904`) and disconnected. In order:
    for, if nobody holds it (`902` if somebody does); after that, always that
    one, whatever it asks for. The account name is the nick.
 
+A token may name the device it was given to, as its `device_id` claim (16 to
+64 of `0-9`, `a-z`, `_` and `-`; anything else refuses the token). The run is
+then told `device`, and the connection is that device of the account's
+([devices](#devices)). A device the account has removed is refused before any
+run, with `FAIL AUTHENTICATE DEVICE_REMOVED :<reason>` before the `904`, so
+that a client can forget its sign-in.
+
 Three failed sign-ins on one connection close it.
 
 **An invitation can come with a first sign-in.** A client may send `PASS` with
@@ -163,10 +170,11 @@ sender's next event.
   `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`,
   `REDACT` ([deleting a message](#deleting-a-message)),
   `ROOM`, `INVITE`, `KICK`, `MODE` and `LIST` ([rooms](#rooms)),
-  `PEOPLE` ([stars, mutes and profiles](#stars-mutes-and-profiles)), `QUIT`,
+  `PEOPLE` ([stars, mutes and profiles](#stars-mutes-and-profiles)),
+  `DEVICE` ([devices](#devices)), `QUIT`,
   and minimal `WHO`, `WHOIS` and `AWAY` replies. `ISUPPORT` says
-  `ROOMS=public,private` and `PEOPLE`, so a client can tell they are there
-  before asking.
+  `ROOMS=public,private`, `PEOPLE` and `DEVICES`, so a client can tell they
+  are there before asking.
 - **`ROOM INTEREST <kind>`** is a run and nothing else: no room is made. A
   stack that keeps who asked, as below, can count who would want a kind of
   room before anyone builds it. `ROOM` is not a standard IRC command; an
@@ -461,6 +469,61 @@ The muted person isn't told: their messages are logged as anyone's. After
 
 Otherwise the answer is `FAIL PEOPLE INVALID_PARAMS SETPROFILE`, saying why. Profiles are kept in KV (`irc.profile/<account>`), and are never in a run's facts or in the log.
 
+## Devices
+
+When the issuer names devices (a token's `device_id`, [signing
+in](#signing-in)), an account can see its devices and remove one it has lost.
+A removed device's connections end at once, on every node, sessions carried
+on from another node included, and it can't sign in here again. With
+`--irc-oidc-device-revoke-url`, the issuer is asked to end that device's
+sign-in too, so that it gets no new tokens. `DEVICE` is not a standard IRC
+command.
+
+| Sent | Answer |
+|---|---|
+| `DEVICE HELLO <key> <platform>` | Nothing. What the device says of itself: a public key, as its client writes one (16 to 128 of base64url), and what it runs on (`mac`, `ios`, up to 16 of `a-z`, `0-9` and `-`). Once a connection, and only from one whose token names a device. |
+| `DEVICE LIST` | `DEVICE ITEM <id> <platform> <key> <first> <last> [<removed> <by>]` for each device, the first seen first, then `DEVICE END`. `*` is a platform or key not said; times are Unix seconds; `by` is the device that removed it (`*`: a sign-in that named none). |
+| `DEVICE REMOVE <id>` | A run with `@irc.cmd == "DEVICE"`, `@irc.verb == "REMOVE"`, `@irc.target` (the id) and `@irc.device` (the asker's own, when it has one); only `allow` removes. Then `DEVICE REMOVED <id> <by> <at>`. |
+
+`DEVICE REMOVED <id> <by> <at>` is told to each of the account's connections
+that has sent `HELLO`, `LIST` or `REMOVE`, on every node. The removed
+device's own are told, then ended (`ERROR :Closing link: This device was
+removed from your account`).
+
+Refusals:
+- `FAIL DEVICE OWN REMOVE <id>`: a connection can't remove its own device;
+  signing out is its client's;
+- `FAIL DEVICE UNKNOWN REMOVE <id>`, for a device the account hasn't had;
+- `FAIL DEVICE NOT_ALLOWED REMOVE <id>`, without the stack's allow;
+- `FAIL DEVICE NO_DEVICE HELLO`, from a sign-in that names no device;
+- `FAIL DEVICE INVALID_PARAMS` and `FAIL DEVICE TEMPORARILY_UNAVAILABLE`.
+
+Each `DEVICE` costs a fuel unit, besides `REMOVE`'s run.
+
+A token that names no device signs in as before, and is no device: nothing
+can remove it. An issuer that names devices should name them on every token,
+refreshes included.
+
+The devices are kept in KV (`devices.<account>`, in the chassis' own
+namespace, which no rule can read or write): for each, its key and platform,
+the issuer, audience and subject it signed in with (for revoking), when it
+was first and last seen, and when it was removed and by which device. At most
+100 devices are kept; past that, the least recently seen goes, one not
+removed first.
+
+**The revoke** is a `POST` to `--irc-oidc-device-revoke-url`, with
+`Authorization: Bearer` and `--irc-oidc-device-revoke-secret`, and the body
+`{"client_id": <the token's audience>, "sub": <its subject>, "device_id":
+<the device>}`, answered `2xx`. It is asked only for a device that signed in
+with an issuer at the URL's scheme and host, up to four times in about a
+minute. Neither the secret nor any token is logged.
+
+```txcl
+# Anyone may remove one of their own devices.
+WHEN @irc.cmd == "DEVICE" && @irc.verb == "REMOVE"
+  EMIT @irc.res.action = "allow"
+```
+
 ## Rooms
 
 A room is a channel someone made, whose members the chassis keeps. Rooms
@@ -728,7 +791,7 @@ account, a channel, a tenant or what was said.
 | --- | --- |
 | `chassis.irc.connections` | Connections open on the node |
 | `chassis.irc.arrivals` | By `irc.how`: `signed_in`, or `carried_on` from another node |
-| `chassis.irc.departures` | By `irc.how`: `quit`, `closed`, `ping_timeout`, `register_timeout`, `refused`, `send_queue_full`, `restart`, `handed_on` |
+| `chassis.irc.departures` | By `irc.how`: `quit`, `closed`, `ping_timeout`, `register_timeout`, `refused`, `send_queue_full`, `restart`, `device_removed`, `handed_on` |
 | `chassis.irc.commands` | By `irc.command`; one not listed is `other` |
 | `chassis.irc.lines_out`, `chassis.irc.bytes_out` | Written to clients |
 | `chassis.irc.relay.frames`, `chassis.irc.relay.bytes` | By `irc.direction`; frames received also by `irc.kind` |

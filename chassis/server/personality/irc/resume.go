@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/loremlabs/thanks-computer/chassis/notebook"
+	"github.com/loremlabs/thanks-computer/chassis/oidc"
 	"github.com/loremlabs/thanks-computer/chassis/server/personality/tcp"
 )
 
@@ -80,6 +81,11 @@ type resumeTicket struct {
 	Caps    uint32 `json:"caps,omitempty"`
 	Exp     int64  `json:"exp,omitempty"` // Unix seconds
 	People  bool   `json:"pp,omitempty"`  // it had listed its account's people (people.go)
+	// Device is the account's device it is, and Devices that it hears of
+	// them (device.go). The next node reads again whether the device was
+	// removed.
+	Device  string `json:"dv,omitempty"`
+	Devices bool   `json:"dvs,omitempty"`
 
 	Chans []resumeLog `json:"ch,omitempty"`
 	// DMs are the account's conversations as the node held them. DMsAll
@@ -272,7 +278,8 @@ func (c *client) release(unread []byte, tooLong bool) {
 // log, the seq noted and the connection's going are one step under that
 // log's lock.
 func (c *client) detach() resumeTicket {
-	t := resumeTicket{V: resumeV, ID: c.id, Account: c.account, Caps: c.caps.Load(), People: c.peopleOn.Load()}
+	t := resumeTicket{V: resumeV, ID: c.id, Account: c.account, Caps: c.caps.Load(), People: c.peopleOn.Load(),
+		Device: c.device, Devices: c.devicesOn.Load()}
 	if !c.srv.draining.Load() {
 		// This node goes on serving: it goes on listing the connection
 		// too, and counts it present elsewhere from before it leaves the
@@ -402,6 +409,10 @@ func (c *client) resume(token []byte) bool {
 	c.id, c.account, c.nick = t.ID, t.Account, t.Account
 	c.caps.Store(t.Caps)
 	c.peopleOn.Store(t.People)
+	if oidc.ValidDevice(t.Device) {
+		c.device = t.Device
+		c.devicesOn.Store(t.Devices)
+	}
 	c.loadMutes(ctx) // before its channels and conversations catch it up
 	c.gotUser, c.registered, c.net = true, true, n
 	// No conversation delivers to it until that conversation has been
@@ -414,6 +425,10 @@ func (c *client) resume(token []byte) bool {
 	back := n.takeBack(ctx, c)
 	if !back {
 		n.connect(ctx, c)
+	}
+	if c.device != "" {
+		// Removed while it was between nodes: read now it can be told.
+		go c.deviceArrived()
 	}
 
 	// Put back or not, it is no longer counted as present elsewhere.

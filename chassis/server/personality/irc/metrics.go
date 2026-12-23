@@ -55,6 +55,7 @@ const (
 	endRefused  = "refused"          // its sign-ins were refused
 	endSendQ    = "send_queue_full"  // too slow to read what it was sent
 	endRestart  = "restart"          // the node ended it, stopping
+	endRemoved  = "device_removed"   // its device was removed from the account
 	endHandedOn = "handed_on"        // another node carries it on
 	endOther    = "other"
 )
@@ -68,7 +69,7 @@ var countedCommands = []string{
 	"AWAY", "WHOIS", "LIST",
 }
 
-var frameKinds = []string{frameMsg, frameDM, frameMark, frameInvite, framePeople, frameSurface, frameCard, frameConn, frameSync}
+var frameKinds = []string{frameMsg, frameDM, frameMark, frameInvite, framePeople, frameSurface, frameCard, frameDevice, frameConn, frameSync}
 
 type meters struct {
 	arrivals, departures, commands, frames, relayBytes metric.Int64Counter
@@ -120,7 +121,7 @@ func newMeters(meter metric.Meter, s *server) *meters {
 		return out
 	}
 	m.arrive = set("irc.how", []string{arriveSignedIn, arriveCarriedOn})
-	m.depart = set("irc.how", []string{endQuit, endClosed, endPing, endRegister, endRefused, endSendQ, endRestart, endHandedOn})
+	m.depart = set("irc.how", []string{endQuit, endClosed, endPing, endRegister, endRefused, endSendQ, endRestart, endRemoved, endHandedOn})
 	m.command = set("irc.command", countedCommands)
 	m.frameIn = make(map[string]metric.AddOption, len(frameKinds)+1)
 	for _, k := range slices.Concat(frameKinds, []string{endOther}) {

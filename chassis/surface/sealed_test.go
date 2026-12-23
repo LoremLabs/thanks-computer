@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -516,4 +520,55 @@ func (s *share) waitsOf(account string) int {
 		return w.n
 	}
 	return 0
+}
+
+// TestFullShareFitsPause: a share with as many watchers as it may have,
+// each with the longest key and name a hello may give, is told of them
+// in a message pause can read (its read limit is 256 KiB and 4096 bytes).
+// A key that would take more is not passed on, however it is spelled.
+func TestFullShareFitsPause(t *testing.T) {
+	const pauseReads = 256<<10 + 4096
+	h := newHub(t, newMemStore(), "a", Limits{})
+	_, pr := sealedShare(t, h)
+	key, _ := json.Marshal(strings.Repeat("k", maxHelloKey-2))
+	n := h.lim.Watchers
+	for i := range n {
+		w := mustWatch(t, h, watchGrant(fmt.Sprintf("w%015d", i), "matt"))
+		say(t, w, "hello", `{"type":"hello","v":2,"suite":1,"key":`+string(key)+`}`)
+	}
+	if _, err := h.Watch(context.Background(), watchGrant("one-too-many", "matt")); !errors.Is(err, ErrFull) {
+		t.Fatalf("watcher %d: %v", n+1, err)
+	}
+	var size int
+	pr.until(t, "every watcher", func(f frame) bool {
+		var tw toldWatchers
+		if !f.text || json.Unmarshal(f.data, &tw) != nil || len(tw.Who) != n {
+			return false
+		}
+		size = len(f.data)
+		return true
+	})
+	if size > pauseReads {
+		t.Errorf("%d watchers are told in %d bytes, more than pause reads (%d)", n, size, pauseReads)
+	}
+
+	// Each spelling below takes more than maxHelloKey once told.
+	h2 := newHub(t, newMemStore(), "a", Limits{})
+	_, pr2 := sealedShare(t, h2)
+	for i, k := range []string{strings.Repeat("k", maxHelloKey-1), strings.Repeat("<", maxHelloKey/6+1), strings.Repeat("\x01", maxHelloKey/6+1)} {
+		w := mustWatch(t, h2, watchGrant(fmt.Sprintf("long%d", i), "matt"))
+		b, _ := json.Marshal(map[string]any{"type": "hello", "v": 2, "suite": 1, "key": k})
+		say(t, w, "hello", string(b))
+	}
+	say(t, mustWatch(t, h2, watchGrant("short", "matt")), "hello", `{"type":"hello","v":2,"suite":1,"key":"key-of-short"}`)
+	pr2.until(t, "short among the watchers", func(f frame) bool {
+		var tw toldWatchers
+		if !f.text || json.Unmarshal(f.data, &tw) != nil || !slices.ContainsFunc(tw.Who, func(w Who) bool { return w.Nick == "short" }) {
+			return false
+		}
+		if len(tw.Who) != 1 {
+			t.Errorf("told of %d watchers, wanted only short", len(tw.Who))
+		}
+		return true
+	})
 }

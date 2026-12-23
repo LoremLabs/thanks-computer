@@ -126,6 +126,15 @@ type client struct {
 	failures    int
 	account     string // set on sign-in, then fixed; read by others
 	registered  bool
+	// The account's device this connection is (device.go), from its
+	// token: set on sign-in, then fixed; read by others. "" for a token
+	// that names none. signin is the rest of what the token said, for
+	// keeping the device.
+	device     string
+	signin     oidc.Claims
+	helloed    bool        // it has said DEVICE HELLO
+	devicesOn  atomic.Bool // it has said DEVICE HELLO or LIST, so hears DEVICE REMOVED
+	devRemoved atomic.Bool // its device was removed: why it was kicked
 	// invitation is an invitation's code (or a link's token from before
 	// codes, validInvitation), given as PASS by someone
 	// without an account yet (pause docs/0026), until they are signed in.
@@ -191,7 +200,7 @@ func (c *client) serve() error {
 		}
 		if why := c.kicked.Load(); why != nil {
 			c.bye(*why)
-			c.how = endRestart
+			c.how = c.kickedHow()
 			return nil
 		}
 		line, tooLong, rest, err := readLine(r)
@@ -207,7 +216,7 @@ func (c *client) serve() error {
 				switch {
 				case c.kicked.Load() != nil:
 					c.bye(*c.kicked.Load())
-					c.how = endRestart
+					c.how = c.kickedHow()
 					return nil
 				case !c.registered && !c.srv.now().Before(registerBy):
 					c.bye("Registration timed out")
@@ -358,6 +367,8 @@ func (c *client) handle(m ircmsg.Message) error {
 		return c.roomCmd(m)
 	case "SURFACE":
 		return c.surfaceCmd(m)
+	case "DEVICE":
+		return c.deviceCmd(m)
 	case "INVITE":
 		return c.inviteCmd(m)
 	case "KICK":
@@ -537,6 +548,19 @@ func (c *client) login(data []byte) error {
 		c.log.Warn("irc: reading an account binding", zap.String("err", err.Error()))
 		return c.loginFailed("SASL authentication failed: try again", "account lookup failed")
 	}
+	// A device removed from the account (device.go) is refused, before
+	// any run: the client is told why, so it can forget the sign-in.
+	if claims.Device != "" && bound != "" {
+		d, err := c.srv.readDevices(c.ctx, tenant, bound)
+		if err != nil {
+			c.log.Warn("irc: reading an account's devices", zap.String("err", err.Error()))
+			return c.loginFailed("SASL authentication failed: try again", "devices unreadable")
+		}
+		if d.removed(claims.Device) {
+			c.fail("AUTHENTICATE", "DEVICE_REMOVED", devicesWhy)
+			return c.loginFailed("SASL authentication failed: "+strings.ToLower(devicesWhy[:1])+devicesWhy[1:], "a removed device")
+		}
+	}
 	nick := bound
 	if nick == "" {
 		nick = asked
@@ -575,6 +599,9 @@ func (c *client) login(data []byte) error {
 	}
 	if inv.ok() {
 		facts["by"], facts["via"] = inv.by, inv.via
+	}
+	if claims.Device != "" {
+		facts["device"] = claims.Device
 	}
 	// The stack decides, and must say yes: no verdict is no.
 	v, err := c.ask(facts)
@@ -622,6 +649,7 @@ func (c *client) login(data []byte) error {
 	}
 	c.invitation = ""
 	c.account = bound
+	c.device, c.signin = claims.Device, claims
 	c.log.Info("irc: signed in", zap.String("account", bound), zap.String("issuer", claims.Issuer))
 	c.numeric("900", c.mask(), bound, "You are now logged in as "+bound)
 	c.numeric("903", "SASL authentication successful")
@@ -663,6 +691,9 @@ func (c *client) tryRegister() error {
 	c.net = c.srv.network(c.rc.Tenant)
 	c.net.connect(c.ctx, c)
 	c.srv.met.arrived(arriveSignedIn)
+	if c.device != "" {
+		go c.deviceArrived()
+	}
 
 	network := c.host
 	c.numeric("001", "Welcome to the "+network+" IRC network, "+c.account)
@@ -679,7 +710,8 @@ func (c *client) tryRegister() error {
 	// client can tell before asking.
 	// SURFACE: a screen can be shared with a room (SURFACE SHARE, surface.go).
 	// PEOPLE: stars and mutes kept with the account (people.go).
-	extra := []string{"KICKLEN=" + strconv.Itoa(kickLen), "ROOMS=public,private", "PEOPLE"}
+	// DEVICES: an account's devices, and removing one (device.go).
+	extra := []string{"KICKLEN=" + strconv.Itoa(kickLen), "ROOMS=public,private", "PEOPLE", "DEVICES"}
 	if c.srv.surf != nil {
 		extra = append(extra, "SURFACE")
 	}
@@ -1485,6 +1517,14 @@ func terminal(err error) bool {
 func (c *client) kick(why string) {
 	c.kicked.Store(&why)
 	_ = c.rc.Conn.SetReadDeadline(time.Now())
+}
+
+// kickedHow is how a kicked connection ended, as the metrics count it.
+func (c *client) kickedHow() string {
+	if c.devRemoved.Load() {
+		return endRemoved
+	}
+	return endRestart
 }
 
 func (c *client) bye(why string) {

@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -134,15 +135,29 @@ func isLoopback(host string) bool {
 }
 
 // Claims is what a verified token says, and only what a caller should act
-// on: who issued it, whom it names, and which of this node's audiences it
-// was for. No email or profile claims: those are personal data a protocol
-// head has no use for.
+// on: who issued it, whom it names, which of this node's audiences it was
+// for, and which of the subject's devices it was issued to. No email or
+// profile claims: those are personal data a protocol head has no use for.
 type Claims struct {
 	Issuer   string
 	Subject  string
 	Audience string // the trusted audience the token names
 	Expiry   time.Time
+	// Device is the token's device_id claim: which of the subject's
+	// devices the issuer gave it to, so one device can be told from
+	// another and signed out alone. Empty when the token has none. A
+	// device_id that isn't one (ValidDevice) refuses the token.
+	Device string
 }
+
+// DeviceClaim is the claim that names a token's device.
+const DeviceClaim = "device_id"
+
+var deviceID = regexp.MustCompile(`^[0-9a-z_-]{16,64}$`)
+
+// ValidDevice reports whether s is a device's id: 16 to 64 of 0-9, a-z, _
+// and -, so it can stand in a key or an IRC parameter as it is.
+func ValidDevice(s string) bool { return deviceID.MatchString(s) }
 
 // Errors Verify wraps. None of them carries any of the token.
 var (
@@ -331,7 +346,13 @@ func (v *Verifier) VerifyToken(ctx context.Context, raw string) (Claims, jwt.Tok
 	if aud == "" && !iss.trust.AnyAudience {
 		return Claims{}, nil, ErrAudience
 	}
-	return Claims{Issuer: iss.trust.Issuer, Subject: tok.Subject(), Audience: aud, Expiry: tok.Expiration()}, tok, nil
+	device := ""
+	if v, ok := tok.Get(DeviceClaim); ok {
+		if device, _ = v.(string); !ValidDevice(device) {
+			return Claims{}, nil, fmt.Errorf("%w: its %s is not a device's id", ErrInvalid, DeviceClaim)
+		}
+	}
+	return Claims{Issuer: iss.trust.Issuer, Subject: tok.Subject(), Audience: aud, Expiry: tok.Expiration(), Device: device}, tok, nil
 }
 
 // keys returns iss's key set, discovering it on first use and refreshing

@@ -150,6 +150,9 @@ type server struct {
 	cl     *cluster // nil: this node is the whole network
 	met    *meters
 	unf    unfurls // link previews (unfurl.go)
+	// revoke asks the issuer to end a removed device's sign-in
+	// (device.go); nil: nobody does.
+	revoke revoker
 
 	// Sharing a screen with a room (surface.go): the hub the frames move
 	// through, nil where there is none, and the grants being watched.
@@ -225,6 +228,17 @@ func newHandler(pu *processor.Unit, env tcp.Env) (tcp.Handler, error) {
 	}
 	if pu.Mc != nil && pu.Mc.Meter != nil {
 		s.met = newMeters(pu.Mc.Meter, s)
+	}
+	switch u, secret := strings.TrimSpace(pu.Conf.IRCOIDCDeviceRevokeURL), strings.TrimSpace(pu.Conf.IRCOIDCDeviceRevokeSecret); {
+	case u != "":
+		r, err := newHTTPRevoker(u, secret, log)
+		if err != nil {
+			return nil, err
+		}
+		s.revoke = r
+		log.Info("irc: a removed device's sign-in is ended at its issuer", zap.String("issuer", r.origin))
+	case secret != "":
+		return nil, errors.New("irc: --irc-oidc-device-revoke-secret without --irc-oidc-device-revoke-url")
 	}
 	if pu.Surface != nil {
 		// This node's IRC is what grants shares of a screen, and says when a

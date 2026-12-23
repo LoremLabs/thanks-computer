@@ -16,6 +16,7 @@ import (
 
 	kvstore "github.com/loremlabs/thanks-computer/chassis/kv"
 	"github.com/loremlabs/thanks-computer/chassis/notebook"
+	"github.com/loremlabs/thanks-computer/chassis/oidc"
 )
 
 // Several nodes serving one network (design decision 3, M1).
@@ -409,6 +410,10 @@ func (cl *cluster) deliver(tenant string, b []byte) {
 		id := strings.TrimPrefix(fr.Chan, selfMark)
 		if fr.Acct != "" && isSelfRoom(fr.Chan) && surfaceSelfID.MatchString(id) && cardMachine.MatchString(fr.Target) && cardText.MatchString(fr.Card) {
 			n.surfaceSelfCard(fr.Acct, id, fr.Target, fr.Card)
+		}
+	case frameDevice:
+		if validNick(fr.Acct) && oidc.ValidDevice(fr.Target) && (fr.By == "" || oidc.ValidDevice(fr.By)) {
+			n.deviceRemoved(fr.Acct, fr.Target, fr.By, fr.At)
 		}
 	case frameConn:
 		if fr.Conn != nil {

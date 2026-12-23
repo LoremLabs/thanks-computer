@@ -116,7 +116,10 @@ const (
 	// Acct shares with itself as Chan ("@" and its id): for Acct's
 	// connections here.
 	frameCard = "card"
-	frameConn = "conn"
+	// frameDevice is the device Target removed from the account Acct, by
+	// its device By (none: ""), at At (device.go).
+	frameDevice = "device"
+	frameConn   = "conn"
 	// frameSync asks the other nodes to read the sender's snapshot again:
 	// it is back after its lease ran out, and they may have dropped it.
 	frameSync = "sync"
