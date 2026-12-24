@@ -537,6 +537,10 @@ func (ch *channel) sayToLocked(c *client, since int64, e notebook.Entry) (gone b
 		if json.Unmarshal(e.Data, &d) == nil && d.Seq > 0 && d.Seq >= since {
 			c.sendCard(ch.name, msgid(ch.chanID, ch.gen, d.Seq), d.Account, e.At, d.Card, "")
 		}
+	case typeReact:
+		if d, ok := reactOf(e); ok && d.Seq >= since {
+			c.sendReact(ch.name, msgid(ch.chanID, ch.gen, d.Seq), msgid(ch.chanID, ch.gen, e.Seq), d, e.At, "")
+		}
 	case typeKick:
 		var k kickDoc
 		if !ch.room || json.Unmarshal(e.Data, &k) != nil || k.Account == "" {
@@ -672,6 +676,10 @@ func (cv *convo) catchUpLocked(ctx context.Context, c *client, at resumeLog, kno
 			var d unfurlDoc
 			if json.Unmarshal(e.Data, &d) == nil && d.Seq > 0 {
 				c.sendCard(sentTo(d.Account, cv.a, cv.b), msgid(cv.id, cv.gen, d.Seq), d.Account, e.At, d.Card, "")
+			}
+		case typeReact:
+			if d, ok := reactOf(e); ok {
+				c.sendReact(sentTo(d.Account, cv.a, cv.b), msgid(cv.id, cv.gen, d.Seq), msgid(cv.id, cv.gen, e.Seq), d, e.At, "")
 			}
 		}
 	})

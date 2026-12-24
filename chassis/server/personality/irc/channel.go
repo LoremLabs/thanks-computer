@@ -554,6 +554,9 @@ func (ch *channel) deliverLocked(e notebook.Entry) {
 	case typeUnfurl:
 		ch.unfurlLocked(e)
 		return
+	case typeReact:
+		ch.reactLocked(e)
+		return
 	default:
 		return
 	}

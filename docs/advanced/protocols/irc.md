@@ -135,6 +135,7 @@ under `@irc.res.*`.
 | `KICK` (from a room, by a member) | `channel`, `target`, `reason`, `room` (true), `private`, `owner`, `invited` (the target is only invited: the invitation is withdrawn), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `MODE` (a change to a room, by a member) | `channel`, `mode` (`+i`, `-i`, `+b` or `-b`), `target` (for a ban), `room` (true), `private`, `owner`, `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal (`482`) | refused |
 | `REDACT` ([deleting a message](#deleting-a-message)) | `channel`, `room`, `private`, `owner` (whether the account owns the room); or, of a direct message, `target` (the other account) and `direct` (true); and `author` (who wrote the message), `own` (whether that is the account asking), `age` (seconds since it was said), `account`, `nick`. Never the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL REDACT REDACT_FORBIDDEN`) | refused |
+| `REACT` ([reactions](#reactions), a `TAGMSG` with a reaction) | as `REDACT`'s, and `off` (true when it takes one back). Never the reaction or the message's text | `action = "allow"`; `reason` is shown on a refusal (`FAIL TAGMSG REACT_FORBIDDEN`) | refused |
 | `UNFURL` ([link previews](#link-previews), after a `PRIVMSG` with links is sent) | `hosts` (the links' hosts, lowercase: never a path or a query), `target` (the channel, or the recipient's account), `account`, `nick`; of a channel `room`, `private` and `group`; of a direct message `direct` (true). Never the message's text | `action = "allow"`: the links are fetched | nothing is fetched |
 | `UPLOAD` ([uploads](#uploads), an image to show in a chat) | as `REDACT`'s, of the channel or the other account (and `group`), with `type` (its media type) and `size` (bytes), `account`, `nick` | `action = "allow"` and `link`, what the upload's link begins with (`https://…/`, or `http://` to this machine); `reason` is shown on a refusal (`FAIL UPLOAD NOT_ALLOWED`) | refused |
 | `SURFACE` ([sharing a screen](#sharing-a-screen), by a member of a room) | `verb` (`share` or `watch`), `channel`, `room` (true), `private`, `owner`, `target` (whose screen: the account itself to share), `account`, `nick` | `action = "allow"`; `reason` is shown on a refusal | refused |
@@ -170,12 +171,14 @@ sender's next event.
   `JOIN`, `PART`, `PRIVMSG`, `NOTICE` (to a channel, or to a nick),
   `NAMES`, `TOPIC`, `CHATHISTORY LATEST` and `TARGETS`, `MARKREAD`,
   `REDACT` ([deleting a message](#deleting-a-message)),
+  `TAGMSG` ([reactions](#reactions)),
   `ROOM`, `INVITE`, `KICK`, `MODE` and `LIST` ([rooms](#rooms)),
   `PEOPLE` ([stars, mutes and profiles](#stars-mutes-and-profiles)),
   `DEVICE` ([devices](#devices)), `QUIT`,
   and minimal `WHO`, `WHOIS` and `AWAY` replies. `ISUPPORT` says
-  `ROOMS=public,private`, `PEOPLE` and `DEVICES`, so a client can tell they
-  are there before asking.
+  `ROOMS=public,private`, `PEOPLE`, `DEVICES` and
+  `CLIENTTAGDENY=*,-draft/react,-draft/unreact,-draft/reply`, so a client
+  can tell they are there before asking.
 - **`ROOM INTEREST <kind>`** is a run and nothing else: no room is made. A
   stack that keeps who asked, as below, can count who would want a kind of
   room before anyone builds it. `ROOM` is not a standard IRC command; an
@@ -340,6 +343,49 @@ WHEN @irc.cmd == "REDACT" && @irc.room == true && @irc.owner == true
 - **Asking again is safe.** A `REDACT` of a message already deleted runs the
   stack again and is answered to the asker alone. A reason given with a
   `REDACT` is not kept or sent on.
+
+## Reactions
+
+A reaction is a `TAGMSG` to a channel or room the connection is in, or to
+a nick, with IRCv3's client tags: `+draft/reply` names the message, and
+`+draft/react` is the reaction. `+draft/unreact` (proposed alongside it)
+takes one back. **It needs the stack's allow**:
+
+```txcl
+# Anyone, to anything they can see.
+WHEN @irc.cmd == "REACT"
+  EMIT @irc.res.action = "allow"
+```
+
+```
+→ @+draft/reply=<msgid>;+draft/react=👍 TAGMSG #lobby
+← @msgid=<its own>;time=…;+draft/reply=<msgid>;+draft/react=👍 :eve!eve@user/eve TAGMSG #lobby
+```
+
+- **The server keeps no tally.** Each reaction, and each taking back, is an
+  entry of its own in the message's log, sent to everyone who was sent the
+  message, on every node, in the log's order. A client keeps each account's
+  latest for each reaction. Given, taken back and given again is three
+  entries.
+- **What a reaction is, is the clients'.** The server takes up to 32 bytes
+  of UTF-8 with no space or control character in it (an emoji, with its
+  joiners), and answers anything else `FAIL TAGMSG INVALID_REACTION`.
+- **Only to a message**, not to a deleted one, nor to a reaction. A msgid
+  that names nothing the connection may react to is `FAIL TAGMSG
+  UNKNOWN_MSGID`, and no run, as for a `REDACT`; a channel it isn't in,
+  `FAIL TAGMSG INVALID_TARGET`.
+- **Only clients that asked for `message-tags` are told**, and only they may
+  send a `TAGMSG` (`421` otherwise). The connection that reacted hears its
+  own only with `echo-message`. Someone an account has muted isn't heard
+  reacting either.
+- **History plays them back.** A reaction within the entries a
+  `CHATHISTORY LATEST` reads is sent in the batch, also when its message is
+  older than the batch, and doesn't count toward the limit. Many reactions
+  can leave a batch short of its limit, and a reaction counts as the
+  conversation's latest activity in `TARGETS`.
+- **Nothing else is passed on.** A `TAGMSG` with no reaction (a typing
+  notice) is let go without an answer, and no other client tag is relayed.
+- **Quiet.** A reaction starts no `NOTIFY` and no email.
 
 ## Link previews
 

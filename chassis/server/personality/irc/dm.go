@@ -98,6 +98,9 @@ func (cv *convo) deliverLocked(e notebook.Entry) {
 	case typeUnfurl:
 		cv.unfurlLocked(e)
 		return
+	case typeReact:
+		cv.reactLocked(e)
+		return
 	default:
 		return
 	}

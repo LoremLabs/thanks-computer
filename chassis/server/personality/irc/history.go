@@ -35,6 +35,8 @@ const (
 	// What a deleted message's preview is rewritten as: a goneDoc, its
 	// link and page gone with the message's text.
 	typeUnfurlGone = "unfurl-gone"
+	// A reaction to a message, or one taken back (react.go): a reactDoc.
+	typeReact = "react"
 )
 
 // chanRef is the notebook of channel id in tenant.

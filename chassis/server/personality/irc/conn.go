@@ -356,6 +356,8 @@ func (c *client) handle(m ircmsg.Message) error {
 		return c.sayCmd(cmd, m)
 	case "REDACT":
 		return c.redactCmd(m)
+	case "TAGMSG":
+		return c.tagmsgCmd(m)
 	case "NAMES":
 		c.namesCmd(m)
 	case "CHATHISTORY":
@@ -733,7 +735,8 @@ func (c *client) tryRegister() error {
 	// SURFACE: a screen can be shared with a room (SURFACE SHARE, surface.go).
 	// PEOPLE: stars and mutes kept with the account (people.go).
 	// DEVICES: an account's devices, and removing one (device.go).
-	extra := []string{"KICKLEN=" + strconv.Itoa(kickLen), "ROOMS=public,private", "PEOPLE", "DEVICES"}
+	// CLIENTTAGDENY: only a reaction's client tags are passed on (react.go).
+	extra := []string{"KICKLEN=" + strconv.Itoa(kickLen), "ROOMS=public,private", "PEOPLE", "DEVICES", clientTagDeny}
 	if c.srv.surf != nil {
 		extra = append(extra, "SURFACE")
 	}
@@ -1339,6 +1342,21 @@ func (c *client) historyCmd(m ircmsg.Message) {
 			c.sendRedact(d.By, to, msgid(id, head.Generation, d.Seq), e.At, batch)
 			continue
 		}
+		if e.Type == typeReact {
+			// A reaction: after its message, and only to one this caller
+			// was sent; also when that is older than the batch, for a
+			// client that has it from before.
+			d, ok := reactOf(e)
+			if !ok || d.Seq < since {
+				continue
+			}
+			to := name
+			if direct {
+				to = sentTo(d.Account, c.account, name)
+			}
+			c.sendReact(to, msgid(id, head.Generation, d.Seq), msgid(id, head.Generation, e.Seq), d, e.At, batch)
+			continue
+		}
 		var s said
 		if jsonUnmarshal(e.Data, &s) != nil {
 			continue
@@ -1359,8 +1377,9 @@ func (c *client) historyCmd(m ircmsg.Message) {
 // from seq floor on, and after afterTime if set. Other entries (topic
 // changes, kicks, what is left of a deleted message) are passed over, and
 // the log read further back to make up the number, a few pages at most.
-// The deletions and links' cards met on the way (typeRedact, typeUnfurl)
-// come back too, in their places, and don't count toward limit.
+// The deletions, links' cards and reactions met on the way (typeRedact,
+// typeUnfurl, typeReact) come back too, in their places, and don't count
+// toward limit.
 func (c *client) latest(log notebook.Ref, gen int64, limit int, floor int64, afterTime time.Time) ([]notebook.Entry, error) {
 	var got []notebook.Entry // newest first
 	var upTo int64
@@ -1382,7 +1401,7 @@ func (c *client) latest(log notebook.Ref, gen int64, limit int, floor int64, aft
 			case typePrivmsg, typeNotice:
 				got = append(got, e)
 				n++
-			case typeRedact, typeUnfurl:
+			case typeRedact, typeUnfurl, typeReact:
 				got = append(got, e)
 			}
 		}
