@@ -412,8 +412,21 @@ the client made for that screen (two runs of 16 hex digits):
 |---|---|
 | `SURFACE SHARE @ <id>` | `SURFACE TICKET @ share <id> <token> <seconds>`, then `SURFACE SHARING @ <id>` once it is up |
 | `SURFACE WATCH @ <id>` | `SURFACE TICKET @ watch <id> <token> <seconds>`, or `FAIL SURFACE NOT_SHARING WATCH @ <id>` |
-| `SURFACE LIST @` | `SURFACE SHARING @ <id>` for each one up, then `SURFACE END @` |
+| `SURFACE LIST @` | `SURFACE SHARING @ <id>` for each one up, each followed by its cards, then `SURFACE END @` |
+| `SURFACE CARD @ <id> <machine> <card>` | the same line |
 
+- A card is what a client says of one of its screens to the account's
+  other machines: up to 400 characters of base64url, sealed by the
+  client for the machine named (16 hex digits), which the server
+  carries and never reads. No rules are run for one, and a connection
+  may send 16 at once and 2 a second after.
+  - For a screen the account is sharing, it is kept beside the share,
+    for at most 8 machines, told again by `LIST`, and dropped when the
+    share ends. The same card again is told to nobody.
+  - For an id the account isn't sharing, it is passed on to the
+    account's connections, on every node, and not kept: a client whose
+    screen isn't shared can still tell the account's other machines how
+    its program is. `LIST` never has it.
 - The ticket names the room `@<id>`, which no room can be called. The
   hub hashes a room's name and never reads it, so it carries the share
   as any other, and one account may have several at once.

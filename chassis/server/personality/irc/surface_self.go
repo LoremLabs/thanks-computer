@@ -57,12 +57,21 @@ import (
 // to the account's connections, kept beside the share's id, told again
 // after SHARING in LIST, and dropped when the share ends.
 //
+// A card may have no screen behind it: one for an id the account isn't
+// sharing. A client whose screen isn't shared can still say how its
+// program is to the account's other machines (pause docs/0047). It is
+// told to the account's connections as any card is, and not kept: there
+// is no share to keep it beside, so LIST never tells it again, and
+// nothing is left when the connection ends. The id means nothing here,
+// and only the account's own connections hear it, so what one of them
+// can say with it is what it could say to them anyway.
+//
 // It isn't a request for anything, so no rules are run and it doesn't
 // count against the asks for tickets (Ask). A connection has an allowance
-// of its own (cardBurst, then cardsPerSecond), for a share its account
-// holds now, of at most maxCardMachines machines a share. A pause sends a
-// card for each machine, at most every 5 seconds: the allowance keeps up
-// with that for as many machines as a share may have.
+// of its own (cardBurst, then cardsPerSecond), and a share carries cards
+// for at most maxCardMachines machines. A pause sends a card for each
+// machine, at most every 5 seconds: the allowance keeps up with that for
+// as many machines as a share may have.
 
 var (
 	cardMachine = regexp.MustCompile(`^[0-9a-f]{16}$`)
@@ -343,7 +352,8 @@ func (c *client) surfaceSelfList() error {
 }
 
 // surfaceSelfCard is SURFACE CARD @ id machine card: the screen id's card
-// for machine, kept and told to the account's connections.
+// for machine, told to the account's connections, and kept if the
+// account is sharing that screen.
 func (c *client) surfaceSelfCard(id, machine, card string) error {
 	hub := c.srv.surf
 	if hub == nil || !hub.Self() {
@@ -366,7 +376,7 @@ func (c *client) surfaceSelfCard(id, machine, card string) error {
 		return nil
 	}
 	if !sharing {
-		c.fail("SURFACE", "NOT_SHARING", "CARD", selfMark, id, "That screen isn't shared")
+		c.passCard(id, machine, card) // no screen behind it: told, and not kept
 		return nil
 	}
 	full, same := false, false
@@ -401,12 +411,18 @@ func (c *client) surfaceSelfCard(id, machine, card string) error {
 	case same:
 		return nil // told already
 	}
+	c.passCard(id, machine, card)
+	return nil
+}
+
+// passCard tells the account's connections, here and on the other nodes,
+// the card for machine of the screen id.
+func (c *client) passCard(id, machine, card string) {
 	c.net.surfaceSelfCard(c.account, id, machine, card)
 	if cl := c.srv.cl; cl != nil {
 		b, _ := json.Marshal(frame{Kind: frameCard, Inst: cl.inst, Chan: selfRoom(id), Acct: c.account, Target: machine, Card: card})
 		cl.relay.Publish(c.net.tenant, b)
 	}
-	return nil
 }
 
 // cardAllowed spends one of the connection's allowance of cards: cardBurst

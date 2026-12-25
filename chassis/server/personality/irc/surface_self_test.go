@@ -209,7 +209,7 @@ func TestSurfaceSelfOff(t *testing.T) {
 	alice, _, _, room := club(h, h.srv) // surfaceRules: private rooms only
 	hub := withSurface(h, h.srv)        // a hub with Self off
 
-	for _, ask := range []string{"SHARE @ " + selfID, "WATCH @ " + selfID, "LIST @"} {
+	for _, ask := range []string{"SHARE @ " + selfID, "WATCH @ " + selfID, "LIST @", "CARD @ " + selfID + " " + cardFor + " c2FpZA"} {
 		alice.send("SURFACE " + ask)
 		alice.expect("FAIL SURFACE UNAVAILABLE", "TICKET")
 	}
@@ -315,9 +315,8 @@ func TestSurfaceSelfCard(t *testing.T) {
 	ctx := context.Background()
 	grant := surface.Grant{Tenant: "t1", Room: "@" + selfID, Account: "alice", Verb: surface.VerbShare}
 
-	// Of no share, or a malformed one: refused.
+	// A malformed one: refused.
 	for ask, want := range map[string]string{
-		"CARD @ " + selfID + " " + cardFor + " c2FpZA": "FAIL SURFACE NOT_SHARING CARD @ " + selfID,
 		"CARD @ " + selfID:                                                  "FAIL SURFACE INVALID_PARAMS CARD",
 		"CARD @ " + selfID + " laptop c2FpZA":                               "FAIL SURFACE INVALID_PARAMS CARD",
 		"CARD @ " + selfID + " " + cardFor + " not+base64url":               "FAIL SURFACE INVALID_PARAMS CARD",
@@ -344,9 +343,10 @@ func TestSurfaceSelfCard(t *testing.T) {
 	// The same again is nothing new.
 	desk.send("SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA")
 	laptop.quiet()
-	// Someone else can't give it one: it isn't theirs.
+	// Someone else can't give it one: it isn't theirs. Theirs of that id
+	// has no screen behind it, and only their own connections hear it.
 	bob.send("SURFACE CARD @ " + selfID + " " + cardFor + " YmFk")
-	bob.expect("FAIL SURFACE NOT_SHARING CARD @ " + selfID)
+	bob.expect("SURFACE CARD @ " + selfID + " " + cardFor + " YmFk")
 	laptop.quiet()
 	if n := len(h.eventsWith("SURFACE")); n != rulesAsked {
 		t.Fatalf("the rules were asked of a card: %d runs, was %d", n, rulesAsked)
@@ -417,5 +417,74 @@ func TestSurfaceSelfCard(t *testing.T) {
 			t.Fatalf("the list is %q: the share's cards outlived it", got)
 		}
 		time.Sleep(20 * time.Millisecond) // the record is written after the telling
+	}
+}
+
+// TestSurfaceSelfCardNoScreen — a card for a screen the account isn't
+// sharing is told to the account's connections, on every node, and to
+// nobody else's; and it is not kept: the list never has it, and the same
+// one again is told again. No rules are asked, and a connection's
+// allowance is the same.
+func TestSurfaceSelfCardNoScreen(t *testing.T) {
+	h := newHarness(t, func(s *settings) {
+		clusterSettings(s)
+		s.surfaceRecheck = time.Hour
+	})
+	h.env.KVShared, h.env.NotebookShared = true, true
+	h.hub = newHub()
+	h.setRules(selfRules)
+	a, b := h.addNode("node-a"), h.addNode("node-b")
+	desk, laptop, bob := h.dialTo(a, "desk"), h.dialTo(b, "laptop"), h.dialTo(b, "bob")
+	desk.signIn("alice", h.token("a", "chat-app"))
+	laptop.signIn("alice", h.token("a", "chat-app"))
+	bob.signIn("bob", h.token("b", "chat-app"))
+	withSelf(h, a)
+	withSelf(h, b)
+	rulesAsked := len(h.eventsWith("SURFACE"))
+
+	card := "SURFACE CARD @ " + selfID + " " + cardFor + " c2FpZA"
+	for range 2 { // nothing is kept to say the second is the first again
+		desk.send(card)
+		desk.expect(card)
+		laptop.expect(card)
+	}
+	bob.quiet()
+	if n := len(h.eventsWith("SURFACE")); n != rulesAsked {
+		t.Fatalf("the rules were asked of a card: %d runs, was %d", n, rulesAsked)
+	}
+	// From the other node, the other way.
+	back := "SURFACE CARD @ " + selfID2 + " " + cardFor + " bmV3"
+	laptop.send(back)
+	laptop.expect(back)
+	desk.expect(back)
+	bob.quiet()
+
+	// Not kept: the list has no screen, and no card.
+	for _, c := range []*testClient{desk, laptop} {
+		c.send("SURFACE LIST @")
+		c.expect("SURFACE END @", "CARD", "SHARING")
+	}
+
+	// A malformed one is refused, with no screen as with one.
+	desk.send("SURFACE CARD @ " + selfID + " laptop c2FpZA")
+	desk.expect("FAIL SURFACE INVALID_PARAMS CARD")
+
+	// A connection sends only so many at once.
+	tooMany := false
+	for range cardBurst + 1 {
+		desk.send(card)
+	}
+	desk.send("PING done")
+	for {
+		l := desk.expect(" ")
+		if strings.Contains(l, "FAIL SURFACE TOO_MANY CARD") {
+			tooMany = true
+		}
+		if strings.Contains(l, "PONG") {
+			break
+		}
+	}
+	if !tooMany {
+		t.Fatal("a connection sent more cards than its allowance")
 	}
 }
