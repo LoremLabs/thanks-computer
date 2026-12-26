@@ -45,8 +45,10 @@ you'd otherwise hand-maintain:
 | Contacts clients | **SRV** `_carddavs._tcp` + **TXT** `path=/.well-known/carddav` (RFC 6764) at the same owners when `--dns-carddavs-port` is set, for clients that discover the [contacts](./contacts.md) server from an address |
 | TLS | Wildcard certificates for the zone, issued and renewed automatically via ACME DNS-01 against the chassis's own nameserver |
 
-Records follow your state: activate a stack and its hostname resolves; the same
-tables that drive [routing](../../routing.md) drive the answers. `txco dns
+Records follow your state: activate a stack and its hostname resolves; revoke
+the hostname (`txco stack set web=false --force <stack>`) and the name is gone.
+A stack without a live hostname in the zone gets no records, `MX` included. The
+same tables that drive [routing](../../routing.md) drive the answers. `txco dns
 render` previews the full zone before you delegate, and `txco dns record add`
 overrides any single record when you need to.
 

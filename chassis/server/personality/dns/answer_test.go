@@ -96,7 +96,7 @@ func newLaneController(t *testing.T, bus chan *event.Envelope, o laneOpts) (*DNS
 	seedTenant(t, db, patTenant, patSlug)
 	seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
 	seedActiveStack(t, db, patTenant, observeStack, fixedTS)
-	seedActiveStack(t, db, patTenant, "shop", fixedTS)
+	seedHostedStack(t, db, patTenant, "shop", "pat.example.com", fixedTS)
 	seedZone(t, db, fixedTS)
 	flipZoneToStack(t, db, "pat.example.com", o.fallback)
 	snap := buildOrDie(t, db, patCfg())

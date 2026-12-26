@@ -394,7 +394,7 @@ func TestLookupCNAME(t *testing.T) {
 func TestCNAMEOverrideOccludesSynth(t *testing.T) {
 	db := newTestDB(t)
 	seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
-	seedActiveStack(t, db, patTenant, "shop", fixedTS)
+	seedHostedStack(t, db, patTenant, "shop", "pat.example.com", fixedTS)
 	if _, err := db.Exec(`INSERT INTO dns_records
 		(id, zone_id, name, type, ttl, rdata, created_at, created_by, updated_at)
 		VALUES ('dr_cn_shop', 'dz_pat', 'shop', 'CNAME', NULL, 'edge.pat.example.com.', ?, 'actor_x', ?)`,

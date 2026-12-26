@@ -66,7 +66,7 @@ func newTapController(t *testing.T, bus chan *event.Envelope, sample, queueDepth
 	seedTenant(t, db, patTenant, patSlug)
 	seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
 	seedActiveStack(t, db, patTenant, observeStack, fixedTS)
-	seedActiveStack(t, db, patTenant, "shop", fixedTS)
+	seedHostedStack(t, db, patTenant, "shop", "pat.example.com", fixedTS)
 	seedZone(t, db, fixedTS) // ops.example.com for testTenantID, no _dns
 	snap := buildOrDie(t, db, patCfg())
 

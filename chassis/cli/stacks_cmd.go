@@ -22,6 +22,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/computesrc"
 	"github.com/loremlabs/thanks-computer/chassis/server/static"
 	"github.com/loremlabs/thanks-computer/chassis/stackdir"
+	"github.com/loremlabs/thanks-computer/chassis/tenants"
 	"github.com/loremlabs/thanks-computer/chassis/txcl/include"
 	"github.com/loremlabs/thanks-computer/chassis/webabi"
 )
@@ -731,7 +732,26 @@ Flags:
 		fmt.Fprintf(stdout, "deactivated %s — activated empty v%d; stack no longer serves\n",
 			stack, act.VersionNumber)
 	}
+	noteLiveHostname(c, stack, stdout)
 	return 0
+}
+
+// noteLiveHostname reminds that a deactivated stack keeps its hostname: the
+// name still resolves and answers 404. Revoking it is left to the operator,
+// because the same hostname routes mail to a nested `<stack>/_mail` that may
+// still be live. Best-effort: the deactivate already succeeded, so a failed
+// lookup says nothing.
+func noteLiveHostname(c *client.Client, stack string, stdout io.Writer) {
+	if !tenants.HostedStack(stack) {
+		return
+	}
+	rec, err := c.GetStack(context.Background(), stack)
+	if err != nil || rec == nil || rec.MintHostname == nil || !*rec.MintHostname {
+		return
+	}
+	fmt.Fprintf(stdout, "  its web address is still on, so the name keeps resolving (404). To revoke it:\n"+
+		"    txco stack set web=false --force %s\n"+
+		"  This also stops mail to %s/_mail, if you use it.\n", stack, stack)
 }
 
 // runVersions: `txco versions <stack>` — list versions reverse chronologically.

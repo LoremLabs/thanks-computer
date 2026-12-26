@@ -238,7 +238,12 @@ type stackInfo struct {
 // overrides. The per-stack label is tenants.StackLabel — the SAME
 // function the activation path uses to mint the routing hostname, so the
 // resolved name and the routing host never diverge.
-func synthesize(z *zone, cfg SynthConfig, stacks []stackInfo) []dns.RR {
+//
+// hosts is the zone's tenant's hostnames. A stack whose `<label>.<origin>`
+// has no live binding gets no records at all: nothing routes there, so the
+// name should not resolve (`txco stack set web=false`, a revoked hostname,
+// or a stack minted under another of the tenant's zones).
+func synthesize(z *zone, cfg SynthConfig, stacks []stackInfo, hosts map[string]hostInfo) []dns.RR {
 	ttl := cfg.TTL
 	if ttl == 0 {
 		ttl = z.defaultTTL
@@ -338,7 +343,11 @@ func synthesize(z *zone, cfg SynthConfig, stacks []stackInfo) []dns.RR {
 			// the resolved name and the routing host still never diverge.
 			continue
 		}
-		owner := dns.Fqdn(label + "." + z.origin)
+		host := label + "." + z.origin
+		if !hosts[host].live {
+			continue
+		}
+		owner := dns.Fqdn(host)
 		out = append(out, mkAddrs(owner, ttl, cfg.EdgeIPs)...)
 		if rr := mkMX(owner, ttl, cfg.MXPriority, cfg.MXHost); rr != nil {
 			out = append(out, rr)

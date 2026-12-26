@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
+
+	"github.com/loremlabs/thanks-computer/chassis/tenants"
 )
 
 func TestSynthesisMailAuth(t *testing.T) {
@@ -85,6 +87,25 @@ func seedActiveStack(t *testing.T, db *sql.DB, tenantID, name, activatedAt strin
 	if _, err := db.Exec(`UPDATE stacks SET active_version = ? WHERE stack_id = ?`, vid, sid); err != nil {
 		t.Fatalf("activate stack: %v", err)
 	}
+}
+
+// seedHostname binds a live, verified hostname to a stack.
+func seedHostname(t *testing.T, db *sql.DB, tenantID, host, stack, ts string) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO tenant_hostnames
+		(id, hostname, tenant_id, stack, created_at, created_by, verified_at)
+		VALUES (?, ?, ?, ?, ?, 'system:dns-zone-host', ?)`,
+		"thn_"+host+"_"+ts, host, tenantID, stack, ts, ts); err != nil {
+		t.Fatalf("insert hostname: %v", err)
+	}
+}
+
+// seedHostedStack is an active stack plus the `<label>.<origin>` hostname a
+// real activation mints with it.
+func seedHostedStack(t *testing.T, db *sql.DB, tenantID, name, origin, ts string) {
+	t.Helper()
+	seedActiveStack(t, db, tenantID, name, ts)
+	seedHostname(t, db, tenantID, tenants.StackLabel(name)+"."+origin, name, ts)
 }
 
 // TestLoadActiveStacksJoinsOnVersionID pins the join column: a stack whose
@@ -208,11 +229,11 @@ func TestSynthesisNoDKIMWithoutKey(t *testing.T) {
 func TestSynthesisPattern(t *testing.T) {
 	db := newTestDB(t)
 	seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
-	seedActiveStack(t, db, patTenant, "web-api", fixedTS)
+	seedHostedStack(t, db, patTenant, "web-api", "pat.example.com", fixedTS)
 	// A system stack must NOT be synthesized, nor a convention handler
 	// nested under an app stack: neither gets a routing host.
-	seedActiveStack(t, db, patTenant, "_sys", fixedTS)
-	seedActiveStack(t, db, patTenant, "web-api/_mail", fixedTS)
+	seedHostedStack(t, db, patTenant, "_sys", "pat.example.com", fixedTS)
+	seedHostedStack(t, db, patTenant, "web-api/_mail", "pat.example.com", fixedTS)
 	snap := buildOrDie(t, db, patCfg())
 
 	t.Run("apex NS synthesized", func(t *testing.T) {
@@ -289,7 +310,7 @@ func TestManualModeNoSynthesis(t *testing.T) {
 		VALUES ('dr_man', 'dz_man', '@', 'A', NULL, '192.0.2.1', ?, 'op', ?)`, fixedTS, fixedTS); err != nil {
 		t.Fatalf("insert manual record: %v", err)
 	}
-	seedActiveStack(t, db, patTenant, "web", fixedTS)
+	seedHostedStack(t, db, patTenant, "web", "man.example.com", fixedTS)
 	snap := buildOrDie(t, db, patCfg())
 
 	if a, _, _ := snap.Lookup(q("man.example.com.", dns.TypeA)); len(a) != 1 || a[0].(*dns.A).A.String() != "192.0.2.1" {
@@ -353,7 +374,7 @@ func TestEffectiveSynthConfig(t *testing.T) {
 func TestSettingsDriveSynthesis(t *testing.T) {
 	db := newTestDB(t)
 	seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
-	seedActiveStack(t, db, patTenant, "web-api", fixedTS)
+	seedHostedStack(t, db, patTenant, "web-api", "pat.example.com", fixedTS)
 	seedSettings(t, db, "ns1.txco.io", "203.0.113.10", "mx.txco.io")
 
 	snap := buildOrDie(t, db, SynthConfig{}) // empty flag defaults
@@ -407,7 +428,7 @@ func TestSynthesisIMAPSSRV(t *testing.T) {
 	t.Run("pattern zone: apex + per-stack, target = the host", func(t *testing.T) {
 		db := newTestDB(t)
 		seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
-		seedActiveStack(t, db, patTenant, "web-api", fixedTS)
+		seedHostedStack(t, db, patTenant, "web-api", "pat.example.com", fixedTS)
 		cfg := patCfg()
 		cfg.IMAPSPort = 993
 		snap := buildOrDie(t, db, cfg)
@@ -453,7 +474,7 @@ func TestSynthesisIMAPSSRV(t *testing.T) {
 	t.Run("off by default", func(t *testing.T) {
 		db := newTestDB(t)
 		seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
-		seedActiveStack(t, db, patTenant, "web-api", fixedTS)
+		seedHostedStack(t, db, patTenant, "web-api", "pat.example.com", fixedTS)
 		snap := buildOrDie(t, db, patCfg())
 		for _, name := range []string{"_imaps._tcp.pat.example.com.", "_imaps._tcp.web-api.pat.example.com."} {
 			if ans, _, _ := snap.Lookup(q(name, dns.TypeSRV)); len(ans) != 0 {
@@ -479,7 +500,7 @@ func TestSynthCalDAVSRV(t *testing.T) {
 	t.Run("pattern zone: SRV + path TXT at apex and per stack", func(t *testing.T) {
 		db := newTestDB(t)
 		seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
-		seedActiveStack(t, db, patTenant, "web-api", fixedTS)
+		seedHostedStack(t, db, patTenant, "web-api", "pat.example.com", fixedTS)
 		cfg := patCfg()
 		cfg.CalDAVSPort = 443
 		snap := buildOrDie(t, db, cfg)
@@ -613,7 +634,7 @@ func TestSynthesisIPPHost(t *testing.T) {
 	t.Run("pattern zone", func(t *testing.T) {
 		db := newTestDB(t)
 		seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
-		seedActiveStack(t, db, patTenant, "web-api", fixedTS)
+		seedHostedStack(t, db, patTenant, "web-api", "pat.example.com", fixedTS)
 
 		// The zone predates the flag: off → NXDOMAIN…
 		if a, _, rc := buildOrDie(t, db, patCfg()).Lookup(q("ipp.pat.example.com.", dns.TypeA)); rc != dns.RcodeNameError || len(a) != 0 {
@@ -653,7 +674,7 @@ func TestSynthesisIPPHost(t *testing.T) {
 func TestSynthesisReservedZoneLabel(t *testing.T) {
 	db := newTestDB(t)
 	seedPatternZone(t, db, patTenant, "pat.example.com", fixedTS)
-	seedActiveStack(t, db, patTenant, "ipp", fixedTS)
+	seedHostedStack(t, db, patTenant, "ipp", "pat.example.com", fixedTS)
 	snap := buildOrDie(t, db, patCfg()) // ipp host flag OFF
 
 	if a, _, _ := snap.Lookup(q("ipp.pat.example.com.", dns.TypeA)); len(a) != 0 {
@@ -662,4 +683,98 @@ func TestSynthesisReservedZoneLabel(t *testing.T) {
 	if mx, _, _ := snap.Lookup(q("ipp.pat.example.com.", dns.TypeMX)); len(mx) != 0 {
 		t.Fatalf("stack labelled ipp synthesized an MX at the reserved name: %v", mx)
 	}
+}
+
+// TestSynthesisNeedsLiveHostname: a stack resolves only while its
+// `<label>.<origin>` hostname is bound. `txco deactivate` leaves an active
+// (empty) version behind, so the version alone must not keep a name alive.
+func TestSynthesisNeedsLiveHostname(t *testing.T) {
+	const origin = "pat.example.com"
+	const later = "2026-06-10T00:00:00Z"
+	cfg := patCfg()
+	cfg.IMAPSPort, cfg.CalDAVSPort, cfg.CardDAVSPort = 993, 443, 443
+	resolves := func(t *testing.T, snap *ZoneSnapshot, label string, want bool) {
+		t.Helper()
+		for _, typ := range []uint16{dns.TypeA, dns.TypeMX} {
+			ans, _, rc := snap.Lookup(q(label+"."+origin+".", typ))
+			if want && (rc != dns.RcodeSuccess || len(ans) != 1) {
+				t.Fatalf("%s type %d: rc=%d %v, want one answer", label, typ, rc, ans)
+			}
+			// NXDOMAIN also proves no SRV/TXT is left below the name.
+			if !want && rc != dns.RcodeNameError {
+				t.Fatalf("%s type %d: rc=%d %v, want NXDOMAIN", label, typ, rc, ans)
+			}
+		}
+	}
+	revoke := func(t *testing.T, db *sql.DB, host, ts string) {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE tenant_hostnames SET revoked_at = ? WHERE hostname = ? AND revoked_at IS NULL`, ts, host); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("revoked: gone, the serial advances, a neighbour stays", func(t *testing.T) {
+		db := newTestDB(t)
+		seedPatternZone(t, db, patTenant, origin, fixedTS)
+		seedHostedStack(t, db, patTenant, "hello", origin, fixedTS)
+		seedHostedStack(t, db, patTenant, "shop", origin, fixedTS)
+		before := buildOrDie(t, db, cfg)
+		resolves(t, before, "hello", true)
+
+		revoke(t, db, "hello."+origin, later)
+		after := buildOrDie(t, db, cfg)
+		resolves(t, after, "hello", false)
+		resolves(t, after, "shop", true)
+		if b, a := before.byOrigin(origin).serial, after.byOrigin(origin).serial; a <= b {
+			t.Fatalf("serial did not advance after a revoke: %d -> %d", b, a)
+		}
+
+		// Bound again: the revoked history row must not hide the live one.
+		seedHostname(t, db, patTenant, "hello."+origin, "hello", "2026-06-11T00:00:00Z")
+		resolves(t, buildOrDie(t, db, cfg), "hello", true)
+	})
+
+	t.Run("never bound, or bound by another tenant", func(t *testing.T) {
+		db := newTestDB(t)
+		seedPatternZone(t, db, patTenant, origin, fixedTS)
+		seedActiveStack(t, db, patTenant, "headless", fixedTS)
+		seedActiveStack(t, db, patTenant, "theirs", fixedTS)
+		seedHostname(t, db, otherTenantID, "theirs."+origin, "theirs", fixedTS)
+		snap := buildOrDie(t, db, cfg)
+		resolves(t, snap, "headless", false)
+		resolves(t, snap, "theirs", false)
+	})
+
+	t.Run("bound but unverified still resolves", func(t *testing.T) {
+		db := newTestDB(t)
+		seedPatternZone(t, db, patTenant, origin, fixedTS)
+		seedHostedStack(t, db, patTenant, "byhand", origin, fixedTS)
+		if _, err := db.Exec(`UPDATE tenant_hostnames SET verified_at = NULL`); err != nil {
+			t.Fatal(err)
+		}
+		resolves(t, buildOrDie(t, db, cfg), "byhand", true)
+	})
+
+	t.Run("nested mail keeps the parent's MX", func(t *testing.T) {
+		db := newTestDB(t)
+		seedPatternZone(t, db, patTenant, origin, fixedTS)
+		seedHostedStack(t, db, patTenant, "test-01", origin, fixedTS)
+		seedActiveStack(t, db, patTenant, "test-01/_mail", fixedTS)
+		resolves(t, buildOrDie(t, db, cfg), "test-01", true)
+	})
+
+	t.Run("a materialized record survives the revoke", func(t *testing.T) {
+		db := newTestDB(t)
+		seedPatternZone(t, db, patTenant, origin, fixedTS)
+		seedHostedStack(t, db, patTenant, "www", origin, fixedTS)
+		if _, err := db.Exec(`INSERT INTO dns_records (id, zone_id, name, type, ttl, rdata, created_at, created_by, updated_at)
+			VALUES ('dr_www', 'dz_pat', 'www', 'A', NULL, '198.51.100.7', ?, 'op', ?)`, fixedTS, fixedTS); err != nil {
+			t.Fatal(err)
+		}
+		revoke(t, db, "www."+origin, later)
+		a, _, _ := buildOrDie(t, db, cfg).Lookup(q("www."+origin+".", dns.TypeA))
+		if len(a) != 1 || a[0].(*dns.A).A.String() != "198.51.100.7" {
+			t.Fatalf("override lost: %v", a)
+		}
+	})
 }

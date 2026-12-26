@@ -155,6 +155,12 @@ func BuildSnapshot(db *sql.DB, cfg SynthConfig, logger *zap.Logger) (*ZoneSnapsh
 	if serr != nil {
 		return nil, serr
 	}
+	// Live routing hostnames per tenant (same drain-first discipline): a
+	// stack's records are published only while its hostname is bound.
+	hostsByTenant, herr := loadHostnames(db)
+	if herr != nil {
+		return nil, herr
+	}
 	// tenant_id → slug, for the observe tap's route hint (drained before
 	// the per-zone record queries, same single-connection discipline).
 	slugByTenant, terr := loadTenantSlugs(db)
@@ -256,7 +262,16 @@ func BuildSnapshot(db *sql.DB, cfg SynthConfig, logger *zap.Logger) (*ZoneSnapsh
 					maxT = t
 				}
 			}
-			for _, rr := range synthesize(z, eff, stacks) {
+			// A bind or a revoke changes which stacks resolve, so it must
+			// advance the serial — a revoke most of all, since the row that
+			// left the live set is the only trace of the change.
+			hosts := hostsByTenant[zr.tenantID]
+			for host, h := range hosts {
+				if strings.HasSuffix(host, "."+origin) && h.changedAt.After(maxT) {
+					maxT = h.changedAt
+				}
+			}
+			for _, rr := range synthesize(z, eff, stacks, hosts) {
 				z.add(rr)
 			}
 			// Default-suffix zone: per-structured-host exact owners — DKIM/
@@ -421,6 +436,55 @@ func loadActiveStacks(db *sql.DB) (map[string][]stackInfo, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("dns: iterate active stacks: %w", err)
+	}
+	return out, nil
+}
+
+// hostInfo is what DNS needs to know about one hostname: whether a live
+// binding exists, and when its bindings last changed (bound, verified or
+// revoked), for the zone serial.
+type hostInfo struct {
+	live      bool
+	changedAt time.Time
+}
+
+// loadHostnames returns each tenant's hostnames, keyed by tenant_id then
+// canonical hostname. Revoked rows are included, not live, because their
+// revoked_at feeds the serial. Unverified rows count as live: routing serves
+// them unless --require-hostname-verification is set, and a zone we answer
+// for is itself the proof of control.
+func loadHostnames(db *sql.DB) (map[string]map[string]hostInfo, error) {
+	rows, err := db.Query(`SELECT tenant_id, hostname, created_at,
+	                              COALESCE(verified_at, ''), COALESCE(revoked_at, '')
+	                         FROM tenant_hostnames`)
+	if err != nil {
+		return nil, fmt.Errorf("dns: query hostnames: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]map[string]hostInfo{}
+	for rows.Next() {
+		var tid, host, created, verified, revoked string
+		if err := rows.Scan(&tid, &host, &created, &verified, &revoked); err != nil {
+			return nil, fmt.Errorf("dns: scan hostname: %w", err)
+		}
+		hosts := out[tid]
+		if hosts == nil {
+			hosts = map[string]hostInfo{}
+			out[tid] = hosts
+		}
+		// A hostname can have several rows: revoked history plus at most
+		// one live binding. Fold them.
+		h := hosts[host]
+		h.live = h.live || revoked == ""
+		for _, ts := range []string{created, verified, revoked} {
+			if t, ok := parseTS(ts); ok && t.After(h.changedAt) {
+				h.changedAt = t
+			}
+		}
+		hosts[host] = h
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("dns: iterate hostnames: %w", err)
 	}
 	return out, nil
 }

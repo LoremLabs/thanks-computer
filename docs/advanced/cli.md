@@ -109,7 +109,7 @@ The CLI verbs map onto that flow:
 | `txco sync [dir]` | Record which chassis version each local stack is, from content, without touching the tree or the chassis: what a new machine runs before its first push (see below). `--stack` checks one; `--adopt` records the active version for a stack it finds no baseline for |
 | `txco draft <stack>` | Upload a draft *without* activating (stage for review); `--activate` flips it too |
 | `txco activate <stack>` | Flip the active-version pointer (defaults to newest draft). Activating an older version = rollback |
-| `txco deactivate <stack>` | Retire a stack: activates an empty version, so it stops serving (HTTP 404, mail 550) and keeps its history. Use it for a stack you removed from `OPS/` — `apply` leaves a stack it no longer finds serving its last version |
+| `txco deactivate <stack>` | Retire a stack: activates an empty version, so it stops serving (HTTP 404, mail 550) and keeps its history. Use it for a stack you removed from `OPS/` — `apply` leaves a stack it no longer finds serving its last version. The hostname stays bound and keeps resolving; `txco stack set web=false --force <stack>` revokes it |
 | `txco stack set web=true\|false <stack>` | Turn a stack's own public web URL on or off (`--match <substr>` selects several) |
 | `txco versions <stack>` | List a stack's versions, active one marked |
 | `txco caps list [--json]` | The tenant's capability catalogue: what its active stacks declare under `CAPS/`, and where a call enters ([capabilities](./capabilities.md#the-catalogue)) |
