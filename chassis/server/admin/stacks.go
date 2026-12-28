@@ -1738,6 +1738,7 @@ func (c *Controller) handleCreateDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	committed = true
 
+	advertiseGzipBody(w)
 	writeJSON(w, http.StatusOK, createDraftResponse{VersionNumber: nextN})
 }
 
@@ -1769,8 +1770,17 @@ func (c *Controller) handlePutDraftFiles(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	body, ok := draftFilesBody(w, r)
+	if !ok {
+		return
+	}
 	var req putFilesRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "body_too_large",
+				map[string]any{"max_bytes": maxInflatedBody})
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "invalid_json", map[string]any{"err": err.Error()})
 		return
 	}

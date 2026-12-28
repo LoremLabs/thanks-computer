@@ -125,7 +125,7 @@ Tenant-scoped, under `/v1/tenants/{tenant}`:
 | `GET /ops` | List the tenant's compiled rules |
 | `GET /stacks` · `GET /stacks/{name}` | List stacks / stack detail |
 | `POST /stacks/{name}/draft` | Open a new draft version |
-| `PUT·PATCH·DELETE /stacks/{name}/versions/{n}/files` | Edit the draft's files |
+| `PUT·PATCH·DELETE /stacks/{name}/versions/{n}/files` | Edit the draft's files. The `PUT` body may be gzipped (`Content-Encoding: gzip`, up to 256 MiB unpacked) when the draft response carried `Accept-Encoding: gzip` |
 | `POST /stacks/{name}/versions/{n}/validate` | Parse-check a version |
 | `POST /stacks/{name}/activate` | Atomic pointer flip to a version |
 | `GET /stacks/{name}/versions` · `/diff` | History / compare |

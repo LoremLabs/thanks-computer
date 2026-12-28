@@ -340,6 +340,7 @@ func (c *Client) CreateDraft(ctx context.Context, name, from string) (int64, err
 	if resp.StatusCode != http.StatusOK {
 		return 0, decodeError(resp)
 	}
+	c.noteGzipDrafts(resp.Header)
 	var out createDraftResp
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return 0, fmt.Errorf("decode create draft: %w", err)
@@ -362,6 +363,19 @@ func (c *Client) PutDraftFilesScoped(ctx context.Context, name string, versionNu
 	if err != nil {
 		return nil, err
 	}
+	encoded, encoding, err := c.encodeDraftBody(body)
+	if err != nil {
+		return nil, err
+	}
+	out, err := c.putDraftBody(ctx, name, versionNumber, encoded, encoding)
+	if encoding != "" && refusedEncoding(err) {
+		c.gzipDrafts.Store(false)
+		return c.putDraftBody(ctx, name, versionNumber, body, "")
+	}
+	return out, err
+}
+
+func (c *Client) putDraftBody(ctx context.Context, name string, versionNumber int64, body []byte, encoding string) (*PutFilesResponse, error) {
 	suffix := stackPath(name, "/versions/"+strconv.FormatInt(versionNumber, 10)+"/files")
 	endpoint := c.scopedURL(suffix)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(body))
@@ -369,6 +383,9 @@ func (c *Client) PutDraftFilesScoped(ctx context.Context, name string, versionNu
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if encoding != "" {
+		req.Header.Set("Content-Encoding", encoding)
+	}
 	if err := c.applyAuth(req, body); err != nil {
 		return nil, err
 	}

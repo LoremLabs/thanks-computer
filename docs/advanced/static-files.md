@@ -116,8 +116,8 @@ requests.
 - **Deploys:** images, fonts and other binary files are uploaded one request
   each, and only when the chassis doesn't already hold those bytes; the deploy
   then names them by hash. Text files (HTML, CSS, JS) travel together in one
-  request, so a proxy in front of the admin endpoint caps their total size
-  (Cloudflare: 100 MB).
+  gzipped request, so a proxy in front of the admin endpoint caps their
+  compressed size (Cloudflare: 100 MB). An older chassis gets it uncompressed.
 
 ## A suspended tenant
 

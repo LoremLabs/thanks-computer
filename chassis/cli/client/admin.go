@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/loremlabs/thanks-computer/chassis/capdecl"
@@ -78,6 +79,10 @@ type Client struct {
 	// server command can wire them into a hosted-page return (see clicmd.Callback).
 	cbURL   string
 	cbState string
+
+	// gzipDrafts is set once the chassis says it reads a gzipped file set
+	// (see noteGzipDrafts); an older one never does and gets plain JSON.
+	gzipDrafts atomic.Bool
 }
 
 // SetCallback attaches a loopback callback URL + state nonce to subsequent
