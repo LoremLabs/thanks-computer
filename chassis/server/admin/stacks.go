@@ -1563,7 +1563,7 @@ func (c *Controller) loadVersionFiles(ctx context.Context, versionID int64, mode
 				if c.fcas == nil {
 					return nil, fmt.Errorf("loadVersionFiles %s: fingerprint-only but no filecas on this node", f.Path)
 				}
-				b, gerr := c.fcas.Get(ctx, f.ContentHash)
+				b, gerr := c.fcas.Get(filecas.WithDiskCache(ctx), f.ContentHash)
 				if gerr != nil {
 					return nil, fmt.Errorf("loadVersionFiles %s (cas %s): %w", f.Path, f.ContentHash, gerr)
 				}

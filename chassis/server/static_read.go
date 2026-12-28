@@ -41,6 +41,7 @@ func (e *staticReadError) Error() string { return "static read: " + e.Err.Error(
 func (e *staticReadError) Unwrap() error { return e.Err }
 
 func (b boundedReads) Get(ctx context.Context, hash string) ([]byte, error) {
+	ctx = filecas.WithDiskCache(ctx)
 	start := time.Now()
 	var last error
 	timedOut := false

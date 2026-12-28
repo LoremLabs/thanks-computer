@@ -1,6 +1,10 @@
 package filecas
 
-import "fmt"
+import (
+	"fmt"
+
+	"go.uber.org/zap"
+)
 
 // StoreConfig carries backend-selecting options resolved from chassis
 // config. The file backend uses FileDir; the S3 fields are the fleet
@@ -20,6 +24,13 @@ type StoreConfig struct {
 	// is served straight from the backend and never cached, so one large
 	// file can't evict the whole cache. 0 means no per-entry guard.
 	MaxEntryBytes int64
+
+	// DiskCacheDir / DiskCacheBytes configure the disk cache between the
+	// memory LRU and a remote backend (diskcache.go). 0 bytes disables it. A
+	// backend whose blobs are local files never gets one.
+	DiskCacheDir   string
+	DiskCacheBytes int64
+	Logger         *zap.Logger // optional
 }
 
 // Constructor builds a backend Store from resolved config.
@@ -51,6 +62,16 @@ func Open(name string, cfg StoreConfig) (Store, error) {
 	s, err := c(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if _, local := capability[PathProvider](s); cfg.DiskCacheBytes > 0 && !local {
+		d, derr := newDiskCache(s, cfg.DiskCacheDir, cfg.DiskCacheBytes, cfg.Logger)
+		switch {
+		case derr == nil:
+			s = d
+		case cfg.Logger != nil:
+			// A cache is no reason not to start.
+			cfg.Logger.Error("filecas disk cache off", zap.String("dir", cfg.DiskCacheDir), zap.Error(derr))
+		}
 	}
 	if cfg.CacheBytes > 0 {
 		s = newCachedStore(s, cfg.CacheBytes, cfg.MaxEntryBytes)

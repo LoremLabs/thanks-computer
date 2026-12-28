@@ -1660,11 +1660,14 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	if conf.FileCASStore != "" {
 		var fcerr error
 		fcas, fcerr = filecas.Open(conf.FileCASStore, filecas.StoreConfig{
-			FileDir:       conf.FileCASStoreFileDir,
-			S3Bucket:      conf.FileCASStoreS3Bucket,
-			S3Prefix:      conf.FileCASStoreS3Prefix,
-			CacheBytes:    int64(conf.FileCASCacheBytes),
-			MaxEntryBytes: int64(conf.FileCASMaxFileBytes),
+			FileDir:        conf.FileCASStoreFileDir,
+			S3Bucket:       conf.FileCASStoreS3Bucket,
+			S3Prefix:       conf.FileCASStoreS3Prefix,
+			CacheBytes:     int64(conf.FileCASCacheBytes),
+			MaxEntryBytes:  int64(conf.FileCASMaxFileBytes),
+			DiskCacheDir:   conf.FileCASDiskCacheDir,
+			DiskCacheBytes: int64(conf.FileCASDiskCacheBytes),
+			Logger:         logger,
 		})
 		if fcerr != nil {
 			cancel()
@@ -1673,6 +1676,12 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		logger.Info("filecas store loaded",
 			zap.String("backend", fcas.Name()),
 			zap.String("dir", conf.FileCASStoreFileDir))
+		if budget := filecas.DiskCacheBudget(fcas); budget > 0 {
+			files, bytes := filecas.DiskCacheUsage(fcas)
+			logger.Info("filecas disk cache ready",
+				zap.String("dir", conf.FileCASDiskCacheDir), zap.Int64("budget_bytes", budget),
+				zap.Int("files", files), zap.Int64("bytes", bytes))
+		}
 	}
 
 	// Dataset cache: node-local materialise + read-only handle cache for
@@ -2101,6 +2110,12 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		if rerr := staticIndex.RebuildTenant(dbc.Snapshot()); rerr != nil {
 			logger.Warn("static tenant index initial build failed", zap.Error(rerr))
 		}
+		// Only a node that serves pages fetches them ahead of time.
+		warmer := newStaticWarmer(staticIndex, fcas, logger)
+		if warmer != nil && conf.HasPersonality("web") {
+			go warmer.run(ctx)
+			warmer.kick()
+		}
 		prevOnReload := dbc.OnReload
 		dbc.OnReload = func(db *sql.DB) error {
 			var err error
@@ -2109,6 +2124,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 			}
 			staticIndex.Rebuild()             // operator/disk + embedded layers
 			_ = staticIndex.RebuildTenant(db) // tenant FILES/ metadata (hashes only)
+			warmer.kick()
 			return err
 		}
 	}

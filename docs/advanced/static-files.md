@@ -111,7 +111,7 @@ requests.
   anything over the cap is skipped at load time (and logged), so a runaway
   `FILES/` tree can't exhaust memory.
 - **Tenant files** (shipped with `txco apply`) have no serving limit. One over
-  `--filecas-max-file-bytes` (10 MiB) is served without being cached. A single
+  `--filecas-max-file-bytes` (10 MiB) is served without being cached in memory. A single
   very large asset still belongs on a CDN.
 - **Deploys:** images, fonts and other binary files are uploaded one request
   each, and only when the chassis doesn't already hold those bytes; the deploy

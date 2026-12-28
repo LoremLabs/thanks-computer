@@ -136,7 +136,7 @@ func readFile(ctx context.Context, ix *static.Index, fcas filecas.Store, in []by
 		switch {
 		case ok && r.Found && r.Hash != "":
 			if fcas != nil {
-				if b, err := fcas.Get(ctx, r.Hash); err == nil {
+				if b, err := fcas.Get(filecas.WithDiskCache(ctx), r.Hash); err == nil {
 					body, ok = b, true
 				} else {
 					ok = false
