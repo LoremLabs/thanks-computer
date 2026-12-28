@@ -10,6 +10,7 @@ package cli
 // seed files (blobs.go) through ensureBlobsResident.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,12 +27,21 @@ import (
 
 // casUpload is a local file whose bytes must be present in the chassis CAS
 // before the draft referencing it (as a fingerprint-only row) can activate:
-// a DATASETS/ artifact or a BLOBS/ seed file.
+// a DATASETS/ artifact, a BLOBS/ seed file or a binary FILES/ asset.
 type casUpload struct {
 	Path      string // stack-relative, e.g. "DATASETS/books.sqlite", "BLOBS/faqs/a.md"
 	LocalPath string // absolute path on disk
+	Data      []byte // the bytes themselves, when already in memory (then no LocalPath)
 	Hash      string // sha256 hex over the raw bytes (streamed)
 	Size      int64
+}
+
+// open returns the upload's bytes from the start; each attempt opens afresh.
+func (u casUpload) open() (io.ReadCloser, error) {
+	if u.LocalPath == "" {
+		return io.NopCloser(bytes.NewReader(u.Data)), nil
+	}
+	return os.Open(u.LocalPath)
 }
 
 // collectDatasetFiles walks <stackDir>/DATASETS/ and returns the draft rows
@@ -160,7 +170,7 @@ func ensureDatasetBlobs(ctx context.Context, c *client.Client, uploads []casUplo
 // ensureBlobsResident makes every upload's bytes resident in the chassis CAS
 // before the draft that references them is sent: one batch probe for which
 // hashes are missing (a HEAD per hash on an older chassis), then an optional
-// precheck and a streamed PUT for the misses. Mirrors uploadComputes —
+// precheck and streamed PUTs (putBlobs) for the misses. Mirrors uploadComputes —
 // activation verifies presence and refuses the version when a blob is
 // missing, so failing here aborts the stack's deploy rather than leaving a
 // doomed draft. Shared by DATASETS/ artifacts, BLOBS/ seed files and
@@ -173,30 +183,19 @@ func ensureBlobsResident(ctx context.Context, c *client.Client, uploads []casUpl
 	if err != nil {
 		return err
 	}
-	put := map[string]bool{}
-	for _, u := range missing {
-		if put[u.Hash] {
-			continue
-		}
-		put[u.Hash] = true
-		if precheck != nil {
+	if precheck != nil {
+		checked := map[string]bool{}
+		for _, u := range missing {
+			if checked[u.Hash] {
+				continue
+			}
+			checked[u.Hash] = true
 			if err := precheck(u); err != nil {
 				return fmt.Errorf("%s: %w", u.Path, err)
 			}
 		}
-		err = spin(progress, fmt.Sprintf("uploading %s (%s bytes)", u.Path, humanBytes(u.Size)), func() error {
-			f, oerr := os.Open(u.LocalPath)
-			if oerr != nil {
-				return oerr
-			}
-			defer f.Close()
-			return c.PutBlob(ctx, u.Hash, f, u.Size)
-		})
-		if err != nil {
-			return fmt.Errorf("%s: blob upload: %w", u.Path, err)
-		}
 	}
-	return nil
+	return putBlobs(ctx, c, missing, progress, stderr)
 }
 
 // missingUploads returns the uploads whose bytes the chassis CAS lacks.

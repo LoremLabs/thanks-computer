@@ -300,7 +300,8 @@ func (b *stackBuild) Hash() string { return localManifestHash(b.Files) }
 
 // ensureResident makes every byte the file set references resident in the
 // chassis's file store, before any draft names it: dataset artifacts,
-// store-seed blobs, compute sources, the stack tree. Call it after the
+// store-seed blobs, compute sources, the stack tree, and binary FILES/
+// assets, whose rows it rewrites in place to name their hash. Call it after the
 // unchanged-skip checks, so an in-sync stack costs no probes.
 func (b *stackBuild) ensureResident(ctx context.Context, c *client.Client, progress, stderr io.Writer) error {
 	if len(b.datasetUploads) > 0 {
@@ -323,7 +324,7 @@ func (b *stackBuild) ensureResident(ctx context.Context, c *client.Client, progr
 			return fmt.Errorf("stack tree: %w", err)
 		}
 	}
-	return nil
+	return offloadBinaryAssets(ctx, c, b.Files, progress, stderr)
 }
 
 // abiWarnings lists what's worth telling the author about the selected

@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -465,6 +467,10 @@ Flags:
 	c := client.New(clientTarget)
 
 	ctx := context.Background()
+	if err := offloadBinaryAssets(ctx, c, files, stderr, stderr); err != nil {
+		fmt.Fprintf(stderr, "draft: %v\n", err)
+		return 1
+	}
 	versionNumber, err := c.CreateDraft(ctx, stack, "active")
 	if err != nil {
 		fmt.Fprintf(stderr, "draft: create draft: %v\n", err)
@@ -536,6 +542,8 @@ func collectStackFiles(stackDir string) ([]client.StackFile, error) {
 		if !utf8.Valid(content) {
 			sf.Content = base64.StdEncoding.EncodeToString(content)
 			sf.Encoding = "base64"
+			sum := sha256.Sum256(content) // over the raw bytes, which the row no longer shows
+			sf.ContentHash = hex.EncodeToString(sum[:])
 		}
 		out = append(out, sf)
 		return nil
