@@ -17,7 +17,7 @@ provenance records hang meaning off unnamed hashes.
 
 ## Operations
 
-All five are `txco://blob/*`, tenant-scoped, and answer at `into` (default
+They are all `txco://blob/*`, tenant-scoped, and answer at `into` (default
 `_blob`, private to the flow). Errors are a root-level `blob.error.{code,
 message}` — handle with `WHEN @blob.error`.
 
@@ -37,6 +37,7 @@ WHEN ._upload.ok == true
 |---|---|---|
 | `blob/put` | address (see below); `from` XOR `value`; `encoding` `base64` (default) \| `utf8`; `content_type`; `filename`; `permissions` | `{name?, sha256, size, existed, replaced?}` |
 | `blob/get` | `name` XOR `sha256`; `encoding` `base64` (default) \| `utf8` \| `auto`; `max_bytes` | `{name?, sha256, size, content_type, filename?, content, encoding}` |
+| `blob/send` | `name` XOR `sha256`; `cache_control` | answers the web request with the blob and halts; see [Sending a blob](#sending-a-blob) |
 | `blob/stat` | `name` XOR `sha256` | `{exists, sha256?, size?, content_type?, filename?, permissions?, updated_at?}` — a miss is a result |
 | `blob/list` | `prefix`, `after`, `limit` (≤ 200) | `{names: [{name, sha256, size, content_type, filename?, permissions, updated_at}], next, count}` |
 | `blob/delete` | `name` | `{deleted}` — unlinks the name; the bytes stay |
@@ -48,7 +49,48 @@ shows an operator the tenant's names.
 Codes: `txco_blob_no_tenant`, `txco_blob_invalid_arg`,
 `txco_blob_invalid_name`, `txco_blob_not_found`, `txco_blob_denied`,
 `txco_blob_too_large`, `txco_blob_disabled` (no content store on this
-node), `txco_blob_store`.
+node), `txco_blob_unsupported` (a `send` with no web response to answer),
+`txco_blob_store`.
+
+## Sending a blob
+
+To answer a web request with a blob, send it. The run carries only a
+reference; the web head opens the bytes and writes them once the run is over.
+
+```txcl
+# scope 100 — /pics/<file>
+WHEN @src == "http" && @web.req.url.path =~ /^\/pics\/[a-z0-9-]+\.jpg$/
+  WITH name = &concat("pics/", &get(&split(@web.req.url.path, "/"), "2")),
+       cache_control = "public, max-age=86400"
+  EXEC "txco://blob/send"
+
+# scope 200 — only reached when there was nothing to send
+WHEN @blob.error.code == "txco_blob_not_found"
+  EMIT @web.res.status = 404, @web.res.body = "", @halt = true
+```
+
+Use `blob/get` when an op needs the content itself. As a way to serve a file
+it is slower and heavier: the bytes ride the envelope as base64 through every
+later scope, and into the trace.
+
+- **The answer** is a 200 with the blob's content type, an `ETag` (its
+  sha256), `nosniff` and your `cache_control`. A request that already has it
+  (`If-None-Match`) gets a 304. `HEAD` gets the headers.
+- **`cache_control`** defaults to `private, max-age=0, must-revalidate`. It
+  also decides what this node keeps. A `public` blob goes through the node's
+  memory and disk caches, as `FILES/` do, so only a node's first request for
+  it reads the store. Any other is read from the store each time and kept
+  nowhere. One larger than `--filecas-max-file-bytes` is never kept either.
+- **Permissions** are `blob/get`'s.
+- **A blob that is missing or denied** is a `blob.error` and does not halt, so
+  a later scope can answer instead.
+- **A store that fails** once the run is over is a 503 with `Retry-After`,
+  which nothing caches. The stack can't answer in its place.
+- **Ranges** work for a blob the node keeps, and on the bundled file store.
+  Otherwise a range request gets the whole blob.
+- **It needs a web response to answer**: from another source, inside a
+  `call://`, or once a streamed response has begun, it is
+  `txco_blob_unsupported`.
 
 ## Addressing
 
@@ -68,7 +110,8 @@ Three ways to name what you put:
   for machine values (projection outputs) whose meaning lives in your own
   records; wrong for user documents, which want replace, not append.
 
-`get` and `stat` take `name`, or `sha256` for the privileged by-hash path.
+`get`, `send` and `stat` take `name`, or `sha256` for the privileged by-hash
+path.
 
 ## Permissions
 
@@ -171,7 +214,7 @@ is right for thousands of names, not millions.
 | `--dataset-max-file-bytes` | 4 GiB | a seeded `BLOBS/` file at upload |
 | name length | 250 bytes | the index key |
 
-A put and a get charge fuel per MiB moved on top of the flat per-operation
+A put, a get and a send charge fuel per MiB moved on top of the flat per-operation
 cost. A 30 MiB upload body stays in the envelope after `blob/put` until
 you drop it: `EMIT @delete = &array("@web.req.body")` is allowed for exactly
 this (the inbound body is delete-only; it can never be written).

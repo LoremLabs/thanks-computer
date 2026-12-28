@@ -17,7 +17,7 @@ happen here:
 ```
 OPS/blob-demo/
   BLOBS/faqs/*.txt        seed tree — streamed via the blob plane, named on activation
-  100/list|get|stat|…     one txco://blob/* op per path (guest + internal lanes)
+  100/list|get|send|stat|…     one txco://blob/* op per path (guest + internal lanes)
   110/upload_put.txcl     blob/put WITH under + filename (derived name), permissions
   200/*.txcl              responders; denied → 403, other blob.error → 400
 ```
@@ -28,6 +28,7 @@ Run it:
 txco dev          # from this directory
 curl 'http://localhost:8080/blobs/list?prefix=faqs/'
 curl 'http://localhost:8080/blobs/get?name=faqs/house-01.txt'
+curl -i 'http://localhost:8080/blobs/send?name=faqs/house-01.txt'   # the file itself, by reference
 curl -X POST http://localhost:8080/blobs/upload -d '{"filename":"Menu (v2).txt","content_b64":"Um9vZnRvcCBwb29sIGNvZGUgaXMgNzMxMSDigJQgZG8gbm90IHNoYXJlIHdpdGggZ3Vlc3RzLg=="}'
 curl 'http://localhost:8080/blobs/get?name=docs/42993b685e9ffdd54b754d17ef41abc8df8a450b8573cd05bfe95bee5822b122'            # 403: guest lane
 curl 'http://localhost:8080/blobs/internal/get?name=docs/42993b685e9ffdd54b754d17ef41abc8df8a450b8573cd05bfe95bee5822b122'   # 200

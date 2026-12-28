@@ -100,6 +100,11 @@ func frameFrom(ctx context.Context) *frame {
 	return f
 }
 
+// InCall reports whether the running op is inside a call (`call://`, or a
+// capability this chassis answers): its answer goes to the caller, not to the
+// inlet, so it can't shape the response itself.
+func InCall(ctx context.Context) bool { return frameFrom(ctx).isCall() }
+
 // rootFrame is the frame of the inlet's own run.
 func rootFrame(source string) *frame {
 	return &frame{source: source, peels: true, mayStream: true, mayContinue: true}

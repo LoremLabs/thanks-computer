@@ -63,6 +63,10 @@ func streamSinkFrom(ctx context.Context) *streamSink {
 	return s
 }
 
+// ResponseStreaming reports whether the client is already receiving this run's
+// response: its head has gone out, so an op can no longer change what it is.
+func ResponseStreaming(ctx context.Context, in []byte) bool { return streamOpen(ctx, string(in)) }
+
 // Opened reports whether the head has gone out — i.e. whether the client is
 // already receiving a streamed response. Never blocks (advanceAfterScope
 // consults it on the merge path).

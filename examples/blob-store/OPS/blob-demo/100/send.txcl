@@ -1,0 +1,8 @@
+# GET /blobs/send?name=… — the guest lane again, as the file itself: the web
+# head writes the blob, and only a reference to it goes through the run. It
+# halts when it answers; a miss or a denial goes on to scope 200, as get's do.
+WHEN @src == "http" && @web.req.url.path == "/blobs/send"
+  EXEC "txco://blob/send"
+    WITH name = @web.req.url.query.name.0,
+         audience = "guest",
+         cache_control = "public, max-age=60"

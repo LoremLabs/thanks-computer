@@ -20,6 +20,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/loremlabs/thanks-computer/chassis/admission"
+	"github.com/loremlabs/thanks-computer/chassis/blob"
 	"github.com/loremlabs/thanks-computer/chassis/config"
 	"github.com/loremlabs/thanks-computer/chassis/connection"
 	"github.com/loremlabs/thanks-computer/chassis/edgeproxy"
@@ -86,6 +87,10 @@ type WebController struct {
 	// uploadHandler, when set (via SetUploadHandler), takes PUT and serves
 	// the uploads of --irc-uploads=disk at /_txc/upload/<token>.
 	uploadHandler http.Handler
+
+	// openBlob, when set (via SetBlobOpener), opens what txco://blob/send
+	// answers with (send.go). Nil ⇒ such an answer is a 503.
+	openBlob BlobOpener
 
 	// davMounts, when set (via MountDAV / SetCalendar), serve a DAV
 	// personality — the calendar's CalDAV + ICS feeds, the contacts' CardDAV
@@ -720,6 +725,15 @@ func (web *WebController) Start() {
 
 					// output every header value the stack wrote
 					web.warnHeaderConflicts(writeResHeaders(w.Header(), output), rid, r)
+
+					// txco://blob/send: the body is a blob, by reference. An
+					// answer the chassis made instead (a failed run, a denied
+					// tenant) is that answer.
+					if sent, ok := blob.SentFrom(output); ok && res.Type != event.ErrorStr &&
+						!gjson.Get(output, "_txc.admission.denied").Bool() {
+						web.writeSent(ctx, w, r, status, sent, rid)
+						return
+					}
 
 					// if body, then return body
 					// if no body, then return json

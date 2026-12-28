@@ -745,6 +745,11 @@ func continuationResultBody(ctx context.Context, runs *continuation.Runs, longPo
 			if !gjson.Get(env, "_txc.web.res.headers.cache-control.0").Exists() {
 				env, _ = sjson.Set(env, "_txc.web.res.headers.cache-control.0", "no-store")
 			}
+			// A body sent by reference (txco://blob/send) comes along. The
+			// run stored it, so its tenant was checked when it was made.
+			if s, ok := blob.SentFrom(string(res)); ok {
+				env, _ = sjson.Set(env, blob.SentPath, s.String())
+			}
 			return env
 		}
 		// Completed run with no web response (non-HTTP result): return
@@ -1305,7 +1310,7 @@ func runWithTrace(
 	// return value (not the strippable _txc.fuel_used); the resolved tenant
 	// (not the `_sys` entry tenant) comes from the final envelope. Rides the
 	// generic timeline Event, written in every mode.
-	trace.EmitUsage(tracer, fuelUsed, len(finalPayload), processor.TenantFromEnvelope(string(finalPayload)))
+	trace.EmitUsage(tracer, fuelUsed, len(finalPayload)+blob.SentBytes(string(finalPayload)), processor.TenantFromEnvelope(string(finalPayload)))
 	tracer.End(status, reason, finalPayload)
 	return finalPayload, fuelUsed, err
 }
@@ -2204,7 +2209,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 			return kvList(ctx, kvHandle, in)
 		}))
 
-	// Runtime blob store (txco://blob/{put,get,stat,list,delete}): a mutable,
+	// Runtime blob store (txco://blob/{put,get,send,stat,list,delete}): a mutable,
 	// permissioned NAME layer over the filecas CAS — stacks' /var/lib, where
 	// FILES/ is /usr/share. Bytes ride the same filecas as FILES/ + DATASETS/
 	// (shared R2 on the fleet); the name index lives in the reserved
@@ -2221,6 +2226,10 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	pu.Handle([]byte("txco://blob/get"), event.OpsHandlerFunc(
 		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
 			return blobGet(ctx, blobD, in)
+		}))
+	pu.Handle([]byte("txco://blob/send"), event.OpsHandlerFunc(
+		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
+			return blobSend(ctx, blobD, in)
 		}))
 	pu.Handle([]byte("txco://blob/stat"), event.OpsHandlerFunc(
 		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
@@ -3156,6 +3165,10 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		cancel()
 		return ctx, nil, lerr
 	}
+	// The serving half of txco://blob/send.
+	if fcas != nil {
+		webCtrl.SetBlobOpener(sentOpener(staticStore, fcas, int64(conf.FileCASMaxFileBytes)))
+	}
 	webCtrl.SetLLMGateway(llmGateway.HandleMessages, llmGateway.HandleCountTokens)
 
 	// Capability inlet (POST /v1/cap/{name} on the web head): a run this
@@ -3724,7 +3737,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 								DurationMS: resTime,
 								Status:     status,
 								BytesIn:    len(eventRaw),
-								BytesOut:   len(finalPayload),
+								BytesOut:   len(finalPayload) + blob.SentBytes(string(finalPayload)),
 								// From eventRaw (what ingress built), not
 								// finalPayload (what the stack returned).
 								WebHost:         processor.WebHostFromEnvelope(eventRaw),

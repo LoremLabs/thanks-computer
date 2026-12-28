@@ -22,6 +22,20 @@
       "contains": "pool door code is 7311"
     },
     {
+      "name": "the same name sent by reference",
+      "method": "GET",
+      "path": "/blobs/send?name=faqs/house-01.txt",
+      "status": 200,
+      "contains": "pool door code is 7311"
+    },
+    {
+      "name": "a missing name falls through to the stack's own answer",
+      "method": "GET",
+      "path": "/blobs/send?name=faqs/nope.txt",
+      "status": 400,
+      "contains": "txco_blob_not_found"
+    },
+    {
       "name": "upload retains a document under a derived name",
       "method": "POST",
       "path": "/blobs/upload",
@@ -33,6 +47,13 @@
       "name": "guest lane cannot read the internal document",
       "method": "GET",
       "path": "/blobs/get?name=docs/42993b685e9ffdd54b754d17ef41abc8df8a450b8573cd05bfe95bee5822b122",
+      "status": 403,
+      "contains": "txco_blob_denied"
+    },
+    {
+      "name": "nor have it sent",
+      "method": "GET",
+      "path": "/blobs/send?name=docs/42993b685e9ffdd54b754d17ef41abc8df8a450b8573cd05bfe95bee5822b122",
       "status": 403,
       "contains": "txco_blob_denied"
     },
