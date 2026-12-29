@@ -5,19 +5,46 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Hashes: a key that holds fields, each a JSON value, read and written one
 // field at a time, so a set of thousands costs a reader or a writer only the
-// fields it names. They are for the chassis's own records (the members of an
-// IRC room), not for ops: there is no txco://kv op over them.
+// fields it names. They hold the chassis's own records (the members of an IRC
+// room) and what stacks keep through the txco://kv/h* ops.
 //
 // A hash is (tenant, namespace, key), as a value is, but give hashes a
-// namespace of their own: a namespace listing reads values, and would not
-// see a hash in it. Fields are what a key may be (segOK). Values are raw
-// JSON, with no expiry; a hash has none either, and lasts until HDrop.
+// namespace of their own: redis holds one or the other at a key, boltdb both,
+// and a namespace listing reads only values. HashNamespace is that namespace
+// for a stack's. Fields are what a key may be (segOK). Values are raw JSON. A
+// hash lasts until HDrop, or until the expiry a write with a ttl gave it;
+// a field has no expiry of its own.
 //
 // Redis keeps each as a native hash; boltdb as a bucket of its own.
+
+// hashNamespacePrefix begins the namespaces that hold stacks' hashes. It is
+// chassis-reserved, so no value op reaches them.
+const hashNamespacePrefix = ReservedNamespacePrefix + ".hash."
+
+// HashNamespace is the namespace a stack's hashes in ns are stored under,
+// apart from its values there: a hash and a value may share a name, and
+// neither's ops can touch the other's, on any backend.
+func HashNamespace(ns string) (string, error) {
+	if !segOK(ns) || !segOK(hashNamespacePrefix+ns) {
+		return "", fmt.Errorf("kv: invalid namespace %q", ns)
+	}
+	return hashNamespacePrefix + ns, nil
+}
+
+// ErrNotInteger is HIncr finding a value it cannot add to.
+var ErrNotInteger = errors.New("kv: the field is not an integer, or the sum would overflow")
+
+// HashTooLargeError is HAll finding more fields than it was asked to read.
+type HashTooLargeError struct{ Len, Max int }
+
+func (e *HashTooLargeError) Error() string {
+	return fmt.Sprintf("kv: the hash has %d fields, over the %d one read returns", e.Len, e.Max)
+}
 
 // ErrHashFull is HAdd finding the hashes it counts already at their max.
 var ErrHashFull = errors.New("kv: the hash is full")
@@ -53,6 +80,128 @@ type hasher interface {
 	HashScan(ctx context.Context, key, cursor string, limit int) ([]string, [][]byte, string, error)
 	// HashDrop removes the hashes whole.
 	HashDrop(ctx context.Context, keys []string) error
+}
+
+// opHasher is what the txco://kv/h* ops need of a backend beyond hasher: an
+// expiry on the hash (ttl <= 0 leaves the one it has, or has not), an integer
+// add, and a bounded whole read. Each is atomic.
+type opHasher interface {
+	hasher
+	HashSetTTL(ctx context.Context, key string, fields []string, values [][]byte, ttl time.Duration) error
+	// HashAddTTL touches the expiry only when it sets the field.
+	HashAddTTL(ctx context.Context, key, field string, value []byte, max int, counted []string, ttl time.Duration) (int, error)
+	// HashIncr is ok=false, with nothing written, when the value is not an
+	// integer or the sum would overflow.
+	HashIncr(ctx context.Context, key, field string, by int64, ttl time.Duration) (n int64, ok bool, err error)
+	// HashAll returns the hash's length too; past max, only that.
+	HashAll(ctx context.Context, key string, max int) (fields []string, values [][]byte, n int, err error)
+}
+
+// opHash is the backend and the composed key for an opHasher call.
+func (k *KV) opHash(tenant, ns, key string) (opHasher, string, error) {
+	h, err := k.hashes()
+	if err != nil {
+		return nil, "", err
+	}
+	oh, ok := h.(opHasher)
+	if !ok {
+		return nil, "", errors.New("kv: the configured store has no hash ops")
+	}
+	fk, err := k.fullKey(tenant, ns, key)
+	return oh, fk, err
+}
+
+// HSetTTL sets fields in the hash key, there or not, as one step, and the
+// hash to expire ttl from now, clamped as in Set (<= 0: its expiry is left
+// alone). More than MaxBatchItems fields are refused.
+func (k *KV) HSetTTL(ctx context.Context, tenant, ns, key string, fields map[string]json.RawMessage, ttl time.Duration) error {
+	h, fk, err := k.opHash(tenant, ns, key)
+	if err != nil {
+		return err
+	}
+	if len(fields) > MaxBatchItems {
+		return fmt.Errorf("kv: %d fields exceeds the %d cap", len(fields), MaxBatchItems)
+	}
+	names := make([]string, 0, len(fields))
+	vals := make([][]byte, 0, len(fields))
+	for f, v := range fields {
+		if err := k.hashValue(f, v); err != nil {
+			return err
+		}
+		names = append(names, f)
+		vals = append(vals, v)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return h.HashSetTTL(ctx, fk, names, vals, k.clampTTL(ttl))
+}
+
+// HAddTTL is HAdd, with nothing counted but the hash itself, that when it
+// sets the field also sets the hash to expire ttl from now, as HSetTTL does.
+func (k *KV) HAddTTL(ctx context.Context, tenant, ns, key, field string, value json.RawMessage, max int, ttl time.Duration) (added bool, err error) {
+	h, fk, err := k.opHash(tenant, ns, key)
+	if err != nil {
+		return false, err
+	}
+	if err := k.hashValue(field, value); err != nil {
+		return false, err
+	}
+	r, err := h.HashAddTTL(ctx, fk, field, value, max, nil, k.clampTTL(ttl))
+	switch {
+	case err != nil:
+		return false, err
+	case r < 0:
+		return false, ErrHashFull
+	}
+	return r > 0, nil
+}
+
+// HIncr adds by to the integer in field of the hash key, 0 if absent, and
+// returns the sum. The backend adds it, so writers at once all count: there
+// is no contention to lose, as Incr has. A ttl is as in HSetTTL. A value that
+// is not an integer, or a sum past int64, is ErrNotInteger.
+func (k *KV) HIncr(ctx context.Context, tenant, ns, key, field string, by int64, ttl time.Duration) (int64, error) {
+	h, fk, err := k.opHash(tenant, ns, key)
+	if err != nil {
+		return 0, err
+	}
+	if !segOK(field) {
+		return 0, fmt.Errorf("kv: invalid field %q", field)
+	}
+	n, ok, err := h.HashIncr(ctx, fk, field, by, k.clampTTL(ttl))
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, ErrNotInteger
+	}
+	return n, nil
+}
+
+// HAll returns every field of the hash key, each as a Pair, as they were at
+// one moment, in no order. A hash of more than MaxBatchItems fields is a
+// *HashTooLargeError; HScan reads one.
+func (k *KV) HAll(ctx context.Context, tenant, ns, key string) ([]Pair, error) {
+	h, fk, err := k.opHash(tenant, ns, key)
+	if err != nil {
+		return nil, err
+	}
+	fields, values, n, err := h.HashAll(ctx, fk, MaxBatchItems)
+	if err != nil {
+		return nil, err
+	}
+	if n > MaxBatchItems {
+		return nil, &HashTooLargeError{Len: n, Max: MaxBatchItems}
+	}
+	if len(fields) != len(values) {
+		return nil, fmt.Errorf("kv: hash read returned %d values for %d fields", len(values), len(fields))
+	}
+	out := make([]Pair, len(fields))
+	for i := range fields {
+		out[i] = Pair{Key: fields[i], Value: json.RawMessage(values[i])}
+	}
+	return out, nil
 }
 
 // DefaultScanLimit is HScan's page when asked for none.

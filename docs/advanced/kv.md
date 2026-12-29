@@ -30,6 +30,20 @@ The ops are identical either way.
 | `txco://kv/mdelete` | `items` | Delete many keys in one atomic step. |
 | `txco://kv/list` | `after?`, `limit?`, `values?`, `into?` | List a namespace's keys (and values), one sorted page at a time. |
 
+And for a key that holds many [fields](#hashes--many-fields-under-one-key):
+
+| Op | WITH | Does |
+|---|---|---|
+| `txco://kv/hset` | `key`, `fields` or `field` + `value?` / `from?`, `ttl?` | Set fields in one atomic step. |
+| `txco://kv/hadd` | `key`, `field`, `value?` / `from?`, `max?`, `ttl?`, `into?` | Set a field only if it's absent. |
+| `txco://kv/hget` | `key`, `field` or `fields`, `fallback?`, `into?` | Read the fields you name. |
+| `txco://kv/hgetall` | `key`, `into?` | Read a whole hash of up to 200 fields. |
+| `txco://kv/hscan` | `key`, `after?`, `limit?`, `into?` | Read a hash of any size, a page at a time. |
+| `txco://kv/hincr` | `key`, `field`, `by?`, `ttl?`, `into?` | Atomically add to an integer field. |
+| `txco://kv/hlen` | `key`, `into?` | Count the fields. |
+| `txco://kv/hdel` | `key`, `field` or `fields`, `into?` | Remove fields. |
+| `txco://kv/hdrop` | `key` | Remove the whole hash. |
+
 Every op also takes an optional `namespace` (see below).
 
 ## Keys are scoped per tenant + namespace
@@ -271,11 +285,94 @@ namespace. `kv/list` suits small namespaces and occasional sweeps; don't list a
 large namespace on every request. `values = true` adds no store work — the
 values are read either way.
 
+## Hashes — many fields under one key
+
+A hash is one key that holds many **fields**, each a JSON value you read and
+write on its own. Two requests that write different fields of one hash don't
+overwrite each other, as they would by each rewriting one JSON object with
+`kv/set`.
+
+```txcl
+# one field
+WITH key = "reader:42", field = "city", value = "Oslo"
+EXEC "txco://kv/hset"
+
+# many, all or none: ._seen was built by an earlier op, {"book-1": 3, "book-2": 1}
+WITH key = "reader:42", fields = ._seen
+EXEC "txco://kv/hset"
+
+# a counter in a field
+WITH key = "reader:42", field = "opens", into = ".opens"
+EXEC "txco://kv/hincr"
+
+# everything, in one read
+WITH key = "reader:42", into = "_reader"
+EXEC "txco://kv/hgetall"
+#   ._reader = {"fields": {"city": "Oslo", "book-1": 3, "book-2": 1, "opens": 1}, "count": 4}
+```
+
+**When to use one.** Use a hash for facts about one thing that you read
+together: it takes one read, where `kv/list` reads a whole namespace and
+`kv/mget` needs to know the names. Use separate keys when each value needs its
+own expiry, `kv/cas`, or a listing: there is no op that lists the hashes in a
+namespace, so keep the names somewhere if you'll need them.
+
+- **A hash and a value of the same name are separate.** `kv/set key="x"` and
+  `kv/hset key="x"` never touch each other, and `kv/get`, `kv/delete` and
+  `kv/list` don't see hashes. Remove one with `kv/hdrop`.
+- **Field names follow the rules for keys**: up to 256 bytes, no `/`. A name with a dot
+  in it, such as an email address, is stored fine but is awkward to reach by
+  path, so read it with `field = …`, or use `kv/hscan`'s rows.
+- **`ttl` is for the whole hash, not a field.** `kv/hset`, `kv/hadd` and
+  `kv/hincr` with a `ttl` set the hash to expire that many seconds from now;
+  without one they leave its expiry as it is. `kv/hadd` only does so when it
+  adds. A hash never given a `ttl` stays until you drop it.
+- **At most 200 fields** in one `kv/hset`, `kv/hget` or `kv/hdel`; above that the
+  whole call is refused, as is one with a bad field name or value.
+
+**`kv/hget`** with one `field` puts its value at `into`, and takes a `fallback`,
+as `kv/get` does. With `fields`, an array of names, it writes
+`{fields: {name: value}, count}`; a field the hash doesn't have isn't there.
+
+**`kv/hadd`** writes `{added, full}`. Exactly one of any number of callers
+adding the same field gets `added: true`, so it records something once. `max`
+caps the hash: when it already holds that many fields, nothing is written and
+`full` is true.
+
+```txcl
+WITH key = "event:9:guests", field = .user, value = true, max = 50, into = "_rsvp"
+EXEC "txco://kv/hadd"
+```
+
+**`kv/hincr`** is added by the store itself, so any number of callers at once
+all count; prefer it to `kv/incr` for a busy counter, which can fail when
+many requests hit one key at the same moment. It fails on a field that isn't
+an integer.
+
+**`kv/hdel`** writes `{removed}`, how many of the fields were there.
+
+**`kv/hgetall`** reads the hash as it was at one moment. It refuses one with more
+than 200 fields rather than return part of it. Page through a larger one:
+
+```txcl
+WITH key = "event:9:guests", after = ._kv.next
+EXEC "txco://kv/hscan"
+LOOP EVERY "2ms" UNTIL ._kv.next == "" MAX 50
+#   ._kv.rows = [{"field": "ada", "value": true}, …]
+```
+
+Stop on `next == ""`, never on an empty page. On `redis` the fields come in no
+order, `limit` (default and maximum 200) is a hint, so a page can be larger or
+empty, and a field can appear twice if the hash changes while you read it. On
+`boltdb` pages are exact and sorted. Code that allows for the first works on
+both.
+
 ## Notes
 
 - KV ops pay normal [fuel](./fuel.md) and appear in [traces](./trace.md).
-  `kv/mget`, and `kv/list` with `values = true`, also pay 100 fuel per MiB of
-  values returned, and `kv/mset` 100 per MiB written — rounded up, so any such
+  `kv/mget`, `kv/list` with `values = true`, `kv/hget` with `fields`,
+  `kv/hgetall` and `kv/hscan` also pay 100 fuel per MiB of values returned, and
+  `kv/mset` and `kv/hset` 100 per MiB written — rounded up, so any such
   call that moves a value pays at least 100.
 - Values over `--kv-max-value-bytes` (default 64 KiB) are rejected.
 - With `boltdb` each chassis keeps its own store; switch to `redis` when several

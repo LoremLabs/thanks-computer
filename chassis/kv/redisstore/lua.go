@@ -95,8 +95,10 @@ return #KEYS
 // hashAddScript sets ARGV[1] to ARGV[2] in the hash KEYS[1] if the field is
 // absent, while KEYS[1] and the hashes after it hold fewer than ARGV[3]
 // fields in all ("0" or less: no limit). It returns 1 when it set it, 0 when
-// the field was there, -1 when full. The check and the write are one step:
-// redis runs a script without interleaving. KEYS/ARGV are only read.
+// the field was there, -1 when full. If it set it, KEYS[1] then expires in
+// ARGV[4] milliseconds (absent or "0": its expiry is left alone). The check
+// and the write are one step: redis runs a script without interleaving.
+// KEYS/ARGV are only read.
 const hashAddScript = `
 if redis.call('hexists', KEYS[1], ARGV[1]) == 1 then return 0 end
 local max = tonumber(ARGV[3])
@@ -106,6 +108,7 @@ if max > 0 then
     if n >= max then return -1 end
 end
 redis.call('hset', KEYS[1], ARGV[1], ARGV[2])
+if ARGV[4] and ARGV[4] ~= "0" then redis.call('pexpire', KEYS[1], ARGV[4]) end
 return 1
 `
 
@@ -116,4 +119,23 @@ const hashMoveScript = `
 if redis.call('hdel', KEYS[1], ARGV[1]) == 0 then return 0 end
 redis.call('hset', KEYS[2], ARGV[2], ARGV[3])
 return 1
+`
+
+// hashIncrScript adds ARGV[2] to the integer in field ARGV[1] of the hash
+// KEYS[1], which then expires in ARGV[3] milliseconds ("0": its expiry is left
+// alone). HINCRBY raising an error ends the script before the expiry moves.
+// The result is read back as a string: Lua numbers are doubles, and would
+// round an integer past 2^53.
+const hashIncrScript = `
+redis.call('hincrby', KEYS[1], ARGV[1], ARGV[2])
+if ARGV[3] ~= "0" then redis.call('pexpire', KEYS[1], ARGV[3]) end
+return redis.call('hget', KEYS[1], ARGV[1])
+`
+
+// hashAllScript returns the length of the hash KEYS[1] and, when that is at
+// most ARGV[1], its fields and values, flat.
+const hashAllScript = `
+local n = redis.call('hlen', KEYS[1])
+if n > tonumber(ARGV[1]) then return {n, {}} end
+return {n, redis.call('hgetall', KEYS[1])}
 `

@@ -2208,6 +2208,17 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
 			return kvList(ctx, kvHandle, in)
 		}))
+	// Hashes: many fields under one key, each read and written on its own.
+	// See chassis/server/kv_hash.go.
+	for op, h := range map[string]func(context.Context, *kvstore.KV, []byte) (event.Payload, error){
+		"hset": kvHSet, "hadd": kvHAdd, "hget": kvHGet, "hgetall": kvHGetAll,
+		"hscan": kvHScan, "hincr": kvHIncr, "hlen": kvHLen, "hdel": kvHDel, "hdrop": kvHDrop,
+	} {
+		pu.Handle([]byte("txco://kv/"+op), event.OpsHandlerFunc(
+			func(ctx context.Context, opName string, in, out []byte) (event.Payload, error) {
+				return h(ctx, kvHandle, in)
+			}))
+	}
 
 	// Runtime blob store (txco://blob/{put,get,send,stat,list,delete}): a mutable,
 	// permissioned NAME layer over the filecas CAS — stacks' /var/lib, where

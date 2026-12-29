@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"math"
+	"strconv"
+	"time"
 
 	"go.etcd.io/bbolt"
 )
@@ -11,10 +14,16 @@ import (
 // Hashes (chassis/kv's hasher). Each is a bucket of its own, named by its
 // key, inside a top-level bucket beside the values' (hashBucket), so a
 // listing of values never meets one. A hash's bucket keeps its fields, and
-// its length under lenKey, which no field can be: chassis/kv refuses
-// control characters in a field.
+// its length under lenKey and any expiry under expKey, which no field can
+// be: chassis/kv refuses control characters in a field.
 
-var lenKey = []byte{0}
+var (
+	lenKey = []byte{0}
+	expKey = []byte{0, 1} // absolute, unix milliseconds; absent = none
+)
+
+// hashNow is the clock expiries are read against; a var for tests.
+var hashNow = time.Now
 
 // hashBucket is the name of the top-level bucket that holds the hashes.
 func (b *Store) hashBucket() []byte {
@@ -38,20 +47,48 @@ func setHashLen(h *bbolt.Bucket, n int) error {
 	return h.Put(lenKey, v[:])
 }
 
-// hashOf is the hash key's bucket in tx, or nil.
+// hashExpired reports whether h has an expiry that has passed.
+func hashExpired(h *bbolt.Bucket) bool {
+	v := h.Get(expKey)
+	return len(v) == 8 && hashNow().UnixMilli() >= int64(binary.BigEndian.Uint64(v))
+}
+
+// expireHash sets h to expire ttl from now. A ttl <= 0 leaves the expiry it
+// has, or has not.
+func expireHash(h *bbolt.Bucket, ttl time.Duration) error {
+	if ttl <= 0 {
+		return nil
+	}
+	var v [8]byte
+	binary.BigEndian.PutUint64(v[:], uint64(hashNow().Add(ttl).UnixMilli()))
+	return h.Put(expKey, v[:])
+}
+
+// hashOf is the hash key's bucket in tx, or nil: there is none, or it has
+// expired.
 func (b *Store) hashOf(tx *bbolt.Tx, key string) *bbolt.Bucket {
 	top := tx.Bucket(b.hashBucket())
 	if top == nil {
 		return nil
 	}
-	return top.Bucket([]byte(key))
+	h := top.Bucket([]byte(key))
+	if h == nil || hashExpired(h) {
+		return nil
+	}
+	return h
 }
 
-// hashFor is the hash key's bucket in tx, made if need be.
+// hashFor is the hash key's bucket in tx, made if need be. An expired one is
+// replaced by an empty one.
 func (b *Store) hashFor(tx *bbolt.Tx, key string) (*bbolt.Bucket, error) {
 	top, err := tx.CreateBucketIfNotExists(b.hashBucket())
 	if err != nil {
 		return nil, err
+	}
+	if h := top.Bucket([]byte(key)); h != nil && hashExpired(h) {
+		if err := top.DeleteBucket([]byte(key)); err != nil {
+			return nil, err
+		}
 	}
 	return top.CreateBucketIfNotExists([]byte(key))
 }
@@ -136,7 +173,13 @@ func (b *Store) HashRead(_ context.Context, keys, fields, lens []string) ([][]by
 
 // HashAdd sets field in key if absent, while key and counted hold fewer
 // than max fields, in one transaction.
-func (b *Store) HashAdd(_ context.Context, key, field string, value []byte, max int, counted []string) (int, error) {
+func (b *Store) HashAdd(ctx context.Context, key, field string, value []byte, max int, counted []string) (int, error) {
+	return b.HashAddTTL(ctx, key, field, value, max, counted, 0)
+}
+
+// HashAddTTL is HashAdd that, when it sets the field, also sets the hash to
+// expire ttl from now (<= 0: leaves its expiry alone).
+func (b *Store) HashAddTTL(_ context.Context, key, field string, value []byte, max int, counted []string, ttl time.Duration) (int, error) {
 	r := 0
 	err := b.update(func(tx *bbolt.Tx) error {
 		if h := b.hashOf(tx, key); h != nil && h.Get([]byte(field)) != nil {
@@ -157,7 +200,10 @@ func (b *Store) HashAdd(_ context.Context, key, field string, value []byte, max 
 			return err
 		}
 		r = 1
-		return putField(h, field, value)
+		if err := putField(h, field, value); err != nil {
+			return err
+		}
+		return expireHash(h, ttl)
 	})
 	return r, err
 }
@@ -184,7 +230,13 @@ func (b *Store) HashMove(_ context.Context, from, fromField, to, toField string,
 }
 
 // HashSet sets fields in key, in one transaction.
-func (b *Store) HashSet(_ context.Context, key string, fields []string, values [][]byte) error {
+func (b *Store) HashSet(ctx context.Context, key string, fields []string, values [][]byte) error {
+	return b.HashSetTTL(ctx, key, fields, values, 0)
+}
+
+// HashSetTTL is HashSet that also sets the hash to expire ttl from now (<= 0:
+// leaves its expiry alone).
+func (b *Store) HashSetTTL(_ context.Context, key string, fields []string, values [][]byte, ttl time.Duration) error {
 	return b.update(func(tx *bbolt.Tx) error {
 		h, err := b.hashFor(tx, key)
 		if err != nil {
@@ -195,8 +247,62 @@ func (b *Store) HashSet(_ context.Context, key string, fields []string, values [
 				return err
 			}
 		}
-		return nil
+		return expireHash(h, ttl)
 	})
+}
+
+// HashIncr adds by to the integer at field of key (0 if absent), in one
+// transaction, and sets the hash to expire ttl from now (<= 0: leaves its
+// expiry alone). ok is false, and nothing is written, when the value is not
+// an integer or the sum would overflow.
+func (b *Store) HashIncr(_ context.Context, key, field string, by int64, ttl time.Duration) (n int64, ok bool, err error) {
+	err = b.update(func(tx *bbolt.Tx) error {
+		var cur int64
+		if h := b.hashOf(tx, key); h != nil {
+			if v := h.Get([]byte(field)); v != nil {
+				c, perr := strconv.ParseInt(string(v), 10, 64)
+				if perr != nil || strconv.FormatInt(c, 10) != string(v) {
+					return nil
+				}
+				cur = c
+			}
+		}
+		if (by > 0 && cur > math.MaxInt64-by) || (by < 0 && cur < math.MinInt64-by) {
+			return nil
+		}
+		h, err := b.hashFor(tx, key)
+		if err != nil {
+			return err
+		}
+		n, ok = cur+by, true
+		if err := putField(h, field, strconv.AppendInt(nil, n, 10)); err != nil {
+			return err
+		}
+		return expireHash(h, ttl)
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return n, ok, nil
+}
+
+// HashAll returns every field and value of key, and how many there are, in
+// one transaction; past max fields it returns only the number.
+func (b *Store) HashAll(_ context.Context, key string, max int) (fields []string, vals [][]byte, n int, err error) {
+	err = b.view(func(tx *bbolt.Tx) error {
+		h := b.hashOf(tx, key)
+		if n = hashLen(h); n == 0 || n > max {
+			return nil
+		}
+		return h.ForEach(func(k, v []byte) error {
+			if k[0] != 0 { // lenKey, expKey
+				fields = append(fields, string(k))
+				vals = append(vals, append([]byte{}, v...))
+			}
+			return nil
+		})
+	})
+	return fields, vals, n, err
 }
 
 // HashDel removes fields from key.
@@ -240,7 +346,7 @@ func (b *Store) HashScan(_ context.Context, key, cursor string, limit int) ([]st
 			}
 		}
 		for ; k != nil; k, v = c.Next() {
-			if bytes.Equal(k, lenKey) {
+			if k[0] == 0 { // lenKey, expKey
 				continue
 			}
 			if len(fields) == limit {

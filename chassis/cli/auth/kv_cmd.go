@@ -65,19 +65,28 @@ func runKVList(args []string, stdout, stderr io.Writer) int {
 	limit := fs.Int("limit", 0, "page size (max 200)")
 	after := fs.String("after", "", "resume cursor")
 	all := fs.Bool("all", false, "follow pagination and print every key")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	// Go's flag package stops at the first positional and drops every flag after
+	// it, so parse again after each one: flags may go anywhere.
+	var pos []string
+	for rest := args; ; rest = fs.Args()[1:] {
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
 	}
-	if fs.NArg() < 1 {
+	if len(pos) == 0 {
 		PrintCLIError(stderr, "kv list: NAMESPACE is required")
 		printKVUsage(stderr)
 		return 2
 	}
-	namespace := fs.Arg(0)
+	namespace := pos[0]
 	// A trailing positional after the namespace selects the target (e.g.
 	// `kv list blog_subscribers cloud`), mirroring the secrets commands.
-	if *targetSel == "" && fs.NArg() > 1 {
-		*targetSel = fs.Arg(1)
+	if *targetSel == "" && len(pos) > 1 {
+		*targetSel = pos[1]
 	}
 	applyTargetSelector(*targetSel, url, profile)
 	resolvedProfile, err := resolveProfileForTenant(*profile, "")

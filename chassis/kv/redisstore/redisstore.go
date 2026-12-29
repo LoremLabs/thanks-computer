@@ -103,6 +103,8 @@ type Store struct {
 	mset   *redis.Script // msetScript: PutMulti's atomic batch write
 	hadd   *redis.Script // hashAddScript: HashAdd
 	hmove  *redis.Script // hashMoveScript: HashMove
+	hincr  *redis.Script // hashIncrScript: HashIncr
+	hall   *redis.Script // hashAllScript: HashAll
 }
 
 // New creates the redis-backed store. ctx is unused (the client dials
@@ -131,6 +133,8 @@ func New(_ context.Context, endpoints []string, options *Config) (*Store, error)
 		mset:   redis.NewScript(msetScript),
 		hadd:   redis.NewScript(hashAddScript),
 		hmove:  redis.NewScript(hashMoveScript),
+		hincr:  redis.NewScript(hashIncrScript),
+		hall:   redis.NewScript(hashAllScript),
 	}, nil
 }
 
