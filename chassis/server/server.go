@@ -745,10 +745,13 @@ func continuationResultBody(ctx context.Context, runs *continuation.Runs, longPo
 			if !gjson.Get(env, "_txc.web.res.headers.cache-control.0").Exists() {
 				env, _ = sjson.Set(env, "_txc.web.res.headers.cache-control.0", "no-store")
 			}
-			// A body sent by reference (txco://blob/send) comes along. The
-			// run stored it, so its tenant was checked when it was made.
+			// A body sent by reference (txco://blob/send, txco://drive/send)
+			// comes along. The run stored it, so its tenant was checked when
+			// it was made; a drive file's reference names its tenant itself.
 			if s, ok := blob.SentFrom(string(res)); ok {
 				env, _ = sjson.Set(env, blob.SentPath, s.String())
+			} else if s, ok := chdrive.SentFrom(string(res)); ok {
+				env, _ = sjson.Set(env, chdrive.SentPath, s.String())
 			}
 			return env
 		}
@@ -1310,7 +1313,7 @@ func runWithTrace(
 	// return value (not the strippable _txc.fuel_used); the resolved tenant
 	// (not the `_sys` entry tenant) comes from the final envelope. Rides the
 	// generic timeline Event, written in every mode.
-	trace.EmitUsage(tracer, fuelUsed, len(finalPayload)+blob.SentBytes(string(finalPayload)), processor.TenantFromEnvelope(string(finalPayload)))
+	trace.EmitUsage(tracer, fuelUsed, len(finalPayload)+sentBytes(string(finalPayload)), processor.TenantFromEnvelope(string(finalPayload)))
 	tracer.End(status, reason, finalPayload)
 	return finalPayload, fuelUsed, err
 }
@@ -2582,7 +2585,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	}
 
 	// Drive store ops (txco://drive/{collection,account,put,get,stat,list,
-	// delete,mkdir,move,copy,sign}): the mutable document store the `webdav`
+	// delete,mkdir,move,copy,sign,send}): the mutable document store the `webdav`
 	// personality serves — a stack provisions a collection + login, writes
 	// and reads files, and lists changes since a sync token. Registered
 	// unconditionally so a node without the store answers `_drive.error
@@ -2604,6 +2607,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		"txco://drive/move":        driveMove,
 		"txco://drive/copy":        driveCopy,
 		"txco://drive/sign":        driveSign,
+		"txco://drive/send":        driveSend,
 	} {
 		fn := fn
 		pu.Handle([]byte(name), event.OpsHandlerFunc(
@@ -3194,6 +3198,10 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 		webCtrl.SetSandboxGateway(grantGateway.HandleSandbox)
 	}
 
+	// The serving half of txco://drive/send.
+	if driveStore != nil {
+		webCtrl.SetDriveOpener(driveSentOpener(driveStore))
+	}
 	// The serving half of txco://drive/sign. Mounted only when this node can
 	// both verify a token and read the store — otherwise the path is an
 	// ordinary one the catch-all answers.
@@ -3748,7 +3756,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 								DurationMS: resTime,
 								Status:     status,
 								BytesIn:    len(eventRaw),
-								BytesOut:   len(finalPayload) + blob.SentBytes(string(finalPayload)),
+								BytesOut:   len(finalPayload) + sentBytes(string(finalPayload)),
 								// From eventRaw (what ingress built), not
 								// finalPayload (what the stack returned).
 								WebHost:         processor.WebHostFromEnvelope(eventRaw),

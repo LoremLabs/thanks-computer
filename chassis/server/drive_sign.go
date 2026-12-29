@@ -18,6 +18,7 @@ import (
 	chdrive "github.com/loremlabs/thanks-computer/chassis/drive"
 	"github.com/loremlabs/thanks-computer/chassis/event"
 	"github.com/loremlabs/thanks-computer/chassis/jsonx"
+	"github.com/loremlabs/thanks-computer/chassis/server/personality/web"
 	"github.com/loremlabs/thanks-computer/chassis/signedurl"
 )
 
@@ -107,13 +108,9 @@ func driveSign(ctx context.Context, d driveDeps, in []byte) (event.Payload, erro
 				"`ttl` is seconds, 1 to "+strconv.Itoa(int(driveSignTTLMax/time.Second))), nil
 		}
 	}
-	filename := ""
-	if f := gjson.GetBytes(meta, "filename"); f.Exists() {
-		filename = strings.TrimSpace(f.String())
-		if f.Type != gjson.String || filename == "" || len(filename) > driveSignNameMax || !bareFilename(filename) {
-			return driveErr(into, "txco_drive_invalid_arg",
-				"`filename` is a bare name for the download: no slashes, no control characters, 1 to "+strconv.Itoa(driveSignNameMax)+" bytes"), nil
-		}
+	filename, ep, ok := driveFilename(meta, into)
+	if !ok {
+		return ep, nil
 	}
 	res, found, err := driveStatFor(ctx, d, coll.ID, path, id)
 	if err != nil {
@@ -158,6 +155,21 @@ func driveSign(ctx context.Context, d driveDeps, in []byte) (event.Payload, erro
 	out.Set(into+".content_type", res.ContentType)
 	out.Set(into+".sha256", res.ETag)
 	return event.Payload{Raw: out.String(), Type: event.JSON}, nil
+}
+
+// driveFilename reads the optional WITH `filename` of drive/sign and
+// drive/send: the name a download is served under. "" when not given.
+func driveFilename(meta []byte, into string) (string, event.Payload, bool) {
+	f := gjson.GetBytes(meta, "filename")
+	if !f.Exists() {
+		return "", event.Payload{}, true
+	}
+	name := strings.TrimSpace(f.String())
+	if f.Type != gjson.String || name == "" || len(name) > driveSignNameMax || !bareFilename(name) {
+		return "", driveErr(into, "txco_drive_invalid_arg",
+			"`filename` is a bare name for the download: no slashes, no control characters, 1 to "+strconv.Itoa(driveSignNameMax)+" bytes"), false
+	}
+	return name, event.Payload{}, true
 }
 
 // bareFilename says whether name can be a download's filename: no path
@@ -220,16 +232,6 @@ func rfc5987Escape(s string) string {
 		b.WriteByte(hex[c&15])
 	}
 	return b.String()
-}
-
-// signedBodyBudget is the write deadline for streaming size bytes: the web
-// listener's global write timeout would cut a large download short.
-func signedBodyBudget(size int64) time.Duration {
-	b := time.Minute + time.Duration(size>>20)*time.Second
-	if b > 2*time.Hour {
-		b = 2 * time.Hour
-	}
-	return b
 }
 
 // signedHandler serves GET/HEAD /_txc/signed/<token>. No session, no Basic
@@ -310,7 +312,7 @@ func signedHandler(store *chdrive.Store, signer *signedurl.Signer, adm admission
 		h.Set("Cache-Control", "private, no-store")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("ETag", `"`+res.ETag+`"`)
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(signedBodyBudget(res.Size)))
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(web.BodyBudget(res.Size)))
 		if logger != nil {
 			// Never the token, never the path: what was read, by whom it was
 			// signed for, and how big.

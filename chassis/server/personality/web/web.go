@@ -23,6 +23,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/blob"
 	"github.com/loremlabs/thanks-computer/chassis/config"
 	"github.com/loremlabs/thanks-computer/chassis/connection"
+	chdrive "github.com/loremlabs/thanks-computer/chassis/drive"
 	"github.com/loremlabs/thanks-computer/chassis/edgeproxy"
 	"github.com/loremlabs/thanks-computer/chassis/event"
 	"github.com/loremlabs/thanks-computer/chassis/hxid"
@@ -91,6 +92,9 @@ type WebController struct {
 	// openBlob, when set (via SetBlobOpener), opens what txco://blob/send
 	// answers with (send.go). Nil ⇒ such an answer is a 503.
 	openBlob BlobOpener
+	// openFile, when set (via SetDriveOpener), opens what txco://drive/send
+	// answers with. Nil ⇒ such an answer is a 503.
+	openFile DriveOpener
 
 	// davMounts, when set (via MountDAV / SetCalendar), serve a DAV
 	// personality — the calendar's CalDAV + ICS feeds, the contacts' CardDAV
@@ -726,13 +730,18 @@ func (web *WebController) Start() {
 					// output every header value the stack wrote
 					web.warnHeaderConflicts(writeResHeaders(w.Header(), output), rid, r)
 
-					// txco://blob/send: the body is a blob, by reference. An
-					// answer the chassis made instead (a failed run, a denied
-					// tenant) is that answer.
-					if sent, ok := blob.SentFrom(output); ok && res.Type != event.ErrorStr &&
-						!gjson.Get(output, "_txc.admission.denied").Bool() {
-						web.writeSent(ctx, w, r, status, sent, rid)
-						return
+					// txco://blob/send, txco://drive/send: the body is a blob
+					// or a drive file, by reference. An answer the chassis made
+					// instead (a failed run, a denied tenant) is that answer.
+					if res.Type != event.ErrorStr && !gjson.Get(output, "_txc.admission.denied").Bool() {
+						if sent, ok := blob.SentFrom(output); ok {
+							web.writeSentBlob(ctx, w, r, status, sent, rid)
+							return
+						}
+						if sent, ok := chdrive.SentFrom(output); ok {
+							web.writeSentFile(ctx, w, r, status, sent, rid)
+							return
+						}
 					}
 
 					// if body, then return body

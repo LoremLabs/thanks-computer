@@ -402,3 +402,48 @@ func TestAddFuelExported(t *testing.T) {
 		t.Errorf("AddFuel without budget: %v", err)
 	}
 }
+
+// TestRunHaltRecordsItsLastScopesFuel — a run that ends by halting reports
+// the fuel its last scope used, as a run that ends by running out of scopes
+// does. The usage line reads `_txc.fuel_used` off the final payload, so a
+// halt that left it at the last hop-time sync recorded nothing an op in the
+// halting scope charged by size (txco://blob/send, txco://drive/send: a file
+// of any size for the price of the scopes before it).
+func TestRunHaltRecordsItsLastScopesFuel(t *testing.T) {
+	const charge = 3 * FuelCostDrivePerMiB
+	final := func(t *testing.T, halt bool) int64 {
+		t.Helper()
+		pu := withBudget(t, 0, 0, 0) // metering only
+		out := `{}`
+		if halt {
+			out = `{"_txc":{"halt":true}}`
+		}
+		pu.Handle([]byte("txco://test-charge"),
+			event.OpsHandlerFunc(func(ctx context.Context, _ string, _, _ []byte) (event.Payload, error) {
+				_ = AddFuel(ctx, charge, "flow/100/send")
+				return event.Payload{Raw: out, Type: event.JSON}, nil
+			}))
+		seedBudgetOp(t, pu, "flow", 100, `EXEC "txco://test-charge"`)
+		resCh := make(chan event.Payload, 2)
+		if err := pu.Run(context.Background(), `{"_txc":{"stack":"flow","src":"http"}}`, "flow/0", resCh); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		select {
+		case p := <-resCh:
+			if gjson.Get(p.Raw, "_txc.halt").Exists() {
+				t.Errorf("the halt flag is in the final payload: %s", p.Raw)
+			}
+			return FuelUsedFromEnvelope(p.Raw)
+		default:
+			t.Fatal("expected a payload on resCh")
+			return 0
+		}
+	}
+	halted, ranOut := final(t, true), final(t, false)
+	if halted < charge {
+		t.Errorf("a halting run recorded %d fuel; its last scope alone charged %d", halted, charge)
+	}
+	if halted != ranOut {
+		t.Errorf("the same work recorded %d fuel ending in a halt and %d running out of scopes", halted, ranOut)
+	}
+}

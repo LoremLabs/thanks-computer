@@ -1778,6 +1778,14 @@ func (pu *Unit) advanceAfterScope(
 			})
 		}
 		if !*opsDone {
+			// Sync the live budget first, as the two other endings do (the
+			// default branch below, the stream's end above): the usage line
+			// reads _txc.fuel_used off this envelope, and the halting scope's
+			// own charges land after the last hop-time sync. Without it a run
+			// that ends by halting, which is most web answers, records none
+			// of its last scope's fuel: its dispatches, and what its ops
+			// charge by size (a blob or drive file sent or read).
+			resp = syncBudgetToEnvelope(ctx, resp)
 			resCh <- event.Payload{Raw: string(resp), Type: event.JSON}
 			// Deferred-join in-request finalize (see the default branch).
 			if di, ok := deferredRunFrom(ctx); ok {

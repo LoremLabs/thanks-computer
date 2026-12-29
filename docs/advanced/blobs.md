@@ -69,7 +69,8 @@ WHEN @blob.error.code == "txco_blob_not_found"
   EMIT @web.res.status = 404, @web.res.body = "", @halt = true
 ```
 
-Use `blob/get` when an op needs the content itself. As a way to serve a file
+A file on the drive is sent the same way with
+[`drive/send`](./drive.md#sending-a-file). Use `blob/get` when an op needs the content itself. As a way to serve a file
 it is slower and heavier: the bytes ride the envelope as base64 through every
 later scope, and into the trace.
 

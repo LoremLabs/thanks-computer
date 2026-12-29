@@ -67,7 +67,7 @@ EXEC "txco://drive/account"
 
 ## Operations
 
-All twelve are `txco://drive/*`, tenant-scoped, and answer at `into` (default
+All thirteen are `txco://drive/*`, tenant-scoped, and answer at `into` (default
 `_drive`, private to the flow). Errors are `<into>.error.{code, message}`
 with the op's own result absent — handle with `WHEN ._drive.error`. A
 collection is always addressed by `collection` (its name); a resource by
@@ -87,6 +87,7 @@ collection is always addressed by `collection` (its name); a resource by
 | `drive/move` | `collection`, `path`, `to`; `overwrite`; `parents` (for `to`) | `{resource_id, path, from, kind, etag, modseq}` — the id is kept |
 | `drive/copy` | `collection`, `path`, `to`; `overwrite`; `parents` | the same shape; a NEW id (every descendant too) |
 | `drive/sign` | `collection`; `path` XOR `resource_id`; `ttl` (seconds, default 600, at most 3600); `filename` (the name the download is served under — a bare name, no slashes, up to 255 bytes; the document's own name otherwise) | `{url, expires_at, ttl, resource_id, path, name, filename, size, content_type, sha256}` — a short-lived URL for that exact document; see [signed URLs](#signed-urls-a-file-by-reference) |
+| `drive/send` | `collection`; `path` XOR `resource_id`; `filename` (as `drive/sign`); `cache_control` | answers the web request with the file and halts; see [sending a file](#sending-a-file) |
 
 Every item of `list`, and `stat`'s `resource`, is
 `{resource_id, kind (file | dir), path, name, parent, size, content_type,
@@ -96,13 +97,14 @@ Bytes through the ops are buffered JSON, capped by `--drive-op-max-bytes`
 (32 MiB): a larger file is stored and served by the head but an op reads it
 only up to the cap (`txco_drive_too_large`, or lower with `max_bytes`).
 `put` and `get` pay `FuelCostDrivePerMiB` per MiB moved on top of the
-dispatch fuel (`sign` pays it for the read it authorizes); the head is not
-fuel-metered.
+dispatch fuel (`sign` pays it for the read it authorizes, `send` for the
+file it sends); the head is not fuel-metered.
 
 Error codes: `txco_drive_{no_tenant, disabled, invalid_arg, not_found,
 exists, no_parent, is_directory, not_directory, precondition, quota,
 too_large, cycle, not_empty, username_taken, domain_not_owned,
-sign_unavailable, store}`.
+sign_unavailable, unsupported, store}`. `unsupported` is a `send` with no
+web response to answer.
 
 ## Signed URLs: a file by reference
 
@@ -160,6 +162,67 @@ and `EMIT @delete` the URL once the call that needed it has been made.
 because the token, not the hostname, decides what is read. Empty derives
 from `--continuation-callback-base-url`, then `--fqdn` and the web
 listener, which is right for a single node and rarely right behind a proxy.
+
+## Sending a file
+
+To answer a web request with a drive file, send it. The run carries only a
+reference; the web head opens the bytes and writes them once the run is over.
+
+```txcl
+# scope 100 — /files/<id>, for whoever the stack decided may have it
+WHEN @src == "http" && @web.req.url.path == "/file" && ._may.read == true
+  WITH collection = ._may.collection, resource_id = ._may.resource_id,
+       filename = ._may.name, into = "_sent"
+  EXEC "txco://drive/send"
+
+# scope 200 — only reached when there was nothing to send
+WHEN ._sent.error.code =~ /./
+  EMIT @web.res.status = 404, @web.res.body = "", @halt = true
+```
+
+Three ways to hand over a file, and when each fits:
+
+| | Use it when |
+|---|---|
+| `drive/send` | the request's own client is to receive the file: a download, an image on a page. One request, an `ETag`, a 304 that opens no bytes. |
+| `drive/sign` | something outside the chassis fetches it (a parser, a model that takes a URL), or the file must be fetched without the stack's session. |
+| `drive/get` | an op needs the content itself. As a way to serve a file it is heavier: the bytes ride the envelope as base64 through every later scope, and into the trace. |
+
+- **The answer** is a 200 with the file's content type, an `ETag` (its
+  sha256), and your `cache_control`. A request that already has it
+  (`If-None-Match`) gets a 304, and no bytes are opened. `HEAD` gets the
+  headers.
+- **A range request** (`Range: bytes=…`) for one range gets a 206 with just
+  those bytes, and the run pays for those bytes alone, per MiB. The op
+  decides the range, so what is charged and what is sent are the same. A
+  range outside the file is a 416. Several ranges in one request, a
+  malformed header, or an `If-Range` that names another version get the
+  whole file, which is always a correct answer. A resumed download and a
+  viewer that reads a file in pieces both work.
+- **It is always inert**, as a signed URL's answer is: an attachment
+  (`Content-Disposition`, named after the document or your `filename`),
+  `nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. A
+  drive file is whatever somebody put there, and this answers on your
+  stack's own origin, where an HTML or SVG file shown inline would run as
+  your site. The web head sets these itself, so a rule cannot turn them off.
+  A link to it saves the file; an `<img>` pointing at it still renders.
+- **`cache_control`** defaults to `private, max-age=0, must-revalidate`: the
+  client keeps it and asks each time, so your rules decide access on every
+  view and an unchanged file costs a 304. The node keeps nothing of a drive
+  file, whatever this says.
+- **Who may have it is yours to decide** in the rule's `WHEN`. The op checks
+  only that the collection is the tenant's.
+- **A file that is missing, or a directory,** is `<into>.error` and does not
+  halt, so a later scope can answer instead.
+- **A file rewritten** between the op and the write, or a store that fails
+  then, is a 503 with `Retry-After`, which nothing caches: the answer never
+  carries other bytes under the ETag the run chose. The stack can't answer
+  in its place.
+- **It needs a web response to answer**: from another source, inside a
+  `call://`, or once a streamed response has begun, it is
+  `txco_drive_unsupported`.
+- **An older chassis has no such op**, so the chassis deploys before a stack
+  that uses it.
 
 ## Reserving a subtree for the stack
 

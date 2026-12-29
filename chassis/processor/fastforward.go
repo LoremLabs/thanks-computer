@@ -82,9 +82,10 @@ func (pu *Unit) fastForward(ctx context.Context, raw, stage string, resCh chan e
 
 		// Mirror of the advance-side sync (advanceAfterScope runs
 		// syncBudgetToEnvelope BEFORE recursing): the envelope carries
-		// the budget as of the PREVIOUS frame, so a halt payload never
-		// includes the landing frame's own charges — byte-identical to
-		// the recursive path.
+		// the budget as of the PREVIOUS frame at each hop, byte-identical
+		// to the recursive path. (The landing frame's own charges reach
+		// the final payload where the run ends: every ending syncs once
+		// more, a halt included.)
 		raw = syncBudgetToEnvelope(ctx, raw)
 
 		// Frame-entry charges — exactly what the recursive Run this hop
