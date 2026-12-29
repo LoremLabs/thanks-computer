@@ -244,6 +244,31 @@ func (b *Store) Put(_ context.Context, key string, value []byte, _ *store.WriteO
 	})
 }
 
+// Mutate replaces the value at key with what fn makes of it, in ONE
+// transaction, so no other write comes between the read and the write. fn is
+// given nil when there is no value; an error from it is returned, and nothing
+// is written. Not part of store.Store: chassis/kv discovers it by interface to
+// serve txco://kv/incr.
+func (b *Store) Mutate(_ context.Context, key string, fn func(old []byte) ([]byte, error)) error {
+	return b.update(func(tx *bbolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists(b.boltBucket)
+		if err != nil {
+			return err
+		}
+		var old []byte
+		if v := bucket.Get([]byte(key)); len(v) >= metadataLen {
+			old = append([]byte{}, v[metadataLen:]...)
+		}
+		value, err := fn(old)
+		if err != nil {
+			return err
+		}
+		dbval := make([]byte, metadataLen, metadataLen+len(value))
+		binary.LittleEndian.PutUint64(dbval, atomic.AddUint64(&b.dbIndex, 1))
+		return bucket.Put([]byte(key), append(dbval, value...))
+	})
+}
+
 // PutMulti writes pairs in ONE transaction: every pair lands or, on any
 // error, none does — bbolt rolls the whole transaction back. opts is ignored,
 // as Put ignores it: BoltDB has no native expiry (chassis/kv's value wrapper

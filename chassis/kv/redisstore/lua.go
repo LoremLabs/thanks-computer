@@ -139,3 +139,38 @@ local n = redis.call('hlen', KEYS[1])
 if n > tonumber(ARGV[1]) then return {n, {}} end
 return {n, redis.call('hgetall', KEYS[1])}
 `
+
+// incrScript adds ARGV[1] to the integer that chassis/kv stored at KEYS[1] as
+// {"v":N} or {"v":N,"exp":unix}, and stores the sum the same way, byte for
+// byte as chassis/kv would, so a chassis without this script reads and swaps
+// it as its own. ARGV[2] is now: a value whose exp is not after it counts as
+// 0, as does no value. ARGV[3] is the new exp and ARGV[4] the native expiry in
+// seconds ("0" for both: persistent). It returns the sum as a string, or false,
+// with nothing written, for a value of any other form or where the numbers
+// pass 2^53, beyond which Lua's doubles would round them.
+const incrScript = `
+local limit = 9007199254740992
+local by = tonumber(ARGV[1])
+local n = 0
+local cur = redis.call('get', KEYS[1])
+if cur then
+    local v, rest = string.match(cur, '^{"v":(%-?%d+)(.*)$')
+    if not v then return false end
+    local live = true
+    if rest ~= '}' then
+        local exp = string.match(rest, '^,"exp":(%d+)}$')
+        if not exp then return false end
+        live = tonumber(exp) > tonumber(ARGV[2])
+    end
+    if live then n = tonumber(v) end
+end
+local sum = n + by
+if math.abs(n) >= limit or math.abs(by) >= limit or math.abs(sum) >= limit then return false end
+local s = string.format('%.0f', sum)
+if ARGV[3] == "0" then
+    redis.call('set', KEYS[1], '{"v":' .. s .. '}')
+else
+    redis.call('set', KEYS[1], '{"v":' .. s .. ',"exp":' .. ARGV[3] .. '}', 'ex', ARGV[4])
+end
+return s
+`

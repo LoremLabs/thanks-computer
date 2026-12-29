@@ -112,8 +112,14 @@ clamps down to it).
 ## Atomic counters — `kv/incr`
 
 `kv/incr` adds `by` (default `1`) to an integer key and writes the new value to
-`into`. It's atomic — concurrent requests never lose an update, even across
-chassis sharing one redis. `by` is signed, so a **negative `by` decrements**.
+`into`. The store adds it in one step, so any number of requests at once all
+count, even across chassis sharing one redis. `by` is signed, so a **negative
+`by` decrements**.
+
+**A `ttl` starts again on every increment**, so the counter expires that long after
+the *last* one, not the first. For a rate limit that means the count only
+clears once the caller has been quiet for the whole `ttl`. For a fixed window,
+put the window in the key, e.g. the date.
 
 ```txcl
 WITH key = "page:hits", by = 1, into = ".count"
@@ -344,10 +350,8 @@ WITH key = "event:9:guests", field = .user, value = true, max = 50, into = "_rsv
 EXEC "txco://kv/hadd"
 ```
 
-**`kv/hincr`** is added by the store itself, so any number of callers at once
-all count; prefer it to `kv/incr` for a busy counter, which can fail when
-many requests hit one key at the same moment. It fails on a field that isn't
-an integer.
+**`kv/hincr`** is `kv/incr` for a field: any number of callers at once all count.
+It fails on a field that isn't an integer.
 
 **`kv/hdel`** writes `{removed}`, how many of the fields were there.
 

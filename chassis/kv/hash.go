@@ -158,8 +158,7 @@ func (k *KV) HAddTTL(ctx context.Context, tenant, ns, key, field string, value j
 }
 
 // HIncr adds by to the integer in field of the hash key, 0 if absent, and
-// returns the sum. The backend adds it, so writers at once all count: there
-// is no contention to lose, as Incr has. A ttl is as in HSetTTL. A value that
+// returns the sum. The backend adds it, so writers at once all count. A ttl is as in HSetTTL. A value that
 // is not an integer, or a sum past int64, is ErrNotInteger.
 func (k *KV) HIncr(ctx context.Context, tenant, ns, key, field string, by int64, ttl time.Duration) (int64, error) {
 	h, fk, err := k.opHash(tenant, ns, key)

@@ -101,6 +101,7 @@ type Store struct {
 	client *redis.Client
 	script *redis.Script
 	mset   *redis.Script // msetScript: PutMulti's atomic batch write
+	incr   *redis.Script // incrScript: IncrValue
 	hadd   *redis.Script // hashAddScript: HashAdd
 	hmove  *redis.Script // hashMoveScript: HashMove
 	hincr  *redis.Script // hashIncrScript: HashIncr
@@ -131,6 +132,7 @@ func New(_ context.Context, endpoints []string, options *Config) (*Store, error)
 		client: redis.NewClient(opt),
 		script: redis.NewScript(casScript),
 		mset:   redis.NewScript(msetScript),
+		incr:   redis.NewScript(incrScript),
 		hadd:   redis.NewScript(hashAddScript),
 		hmove:  redis.NewScript(hashMoveScript),
 		hincr:  redis.NewScript(hashIncrScript),
@@ -282,6 +284,22 @@ func (r *Store) PutMulti(ctx context.Context, pairs []*store.KVPair, opts []*sto
 		args = append(args, p.Value, ex)
 	}
 	return r.mset.Run(ctx, r.client, keys, args...).Err()
+}
+
+// IncrValue adds delta to the integer chassis/kv stored at key, in one script
+// round trip (see incrScript). ok is false, with nothing written, for a value
+// the script leaves alone. Not part of store.Store: chassis/kv discovers it by
+// interface to serve txco://kv/incr.
+func (r *Store) IncrValue(ctx context.Context, key string, delta, now, exp int64, ttl time.Duration) (n int64, ok bool, err error) {
+	ex := formatSec(ttl)
+	if ttl > 0 && ex == "0" {
+		ex = "1" // as in PutMulti
+	}
+	n, err = r.incr.Run(ctx, r.client, []string{normalize(key)}, delta, now, exp, ex).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, false, nil
+	}
+	return n, err == nil, err
 }
 
 // DeleteMulti removes keys with one multi-key DEL, which redis applies

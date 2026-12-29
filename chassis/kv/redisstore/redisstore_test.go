@@ -338,11 +338,12 @@ func TestNativeTTLExpires(t *testing.T) {
 // through this store. Every increment must land: with the upstream
 // LastIndex-based lua compare (vacuously true on raw values) concurrent
 // increments silently lost updates; the value-compare script makes losers
-// get ErrKeyModified and retry. Contention errors from the wrapper's bounded
-// retry are re-driven by the test so the expected total stays exact.
+// get ErrKeyModified and retry. Incr now adds in one script; the plain store
+// here (no IncrValue) keeps the retry loop under test. Contention errors from
+// its bounded retry are re-driven so the expected total stays exact.
 func TestWrapperIncrIsAtomic(t *testing.T) {
 	s, prefix := newTestStore(t)
-	k := kv.New(s, 0, 0)
+	k := kv.New(struct{ store.Store }{s}, 0, 0)
 	ctx := context.Background()
 
 	const workers = 4

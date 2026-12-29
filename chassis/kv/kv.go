@@ -517,9 +517,53 @@ func (k *KV) ListPairsPage(ctx context.Context, tenant, ns, after string, limit 
 	return page, next, nil
 }
 
+// mutator is the read-modify-write a backend may offer beyond store.Store, in
+// one transaction (boltstore): fn is given the stored bytes, nil if there are
+// none, and returns the bytes to store. An error from fn writes nothing.
+type mutator interface {
+	Mutate(ctx context.Context, key string, fn func(old []byte) ([]byte, error)) error
+}
+
+// counter is the integer add a backend may do itself (redisstore, one script),
+// on a value in wrapper's format. now and exp are unix seconds: a value whose
+// expiry is at or before now counts as 0, and the sum is stored with exp and
+// the native ttl (0 = persistent). ok=false is a value it leaves alone, for
+// Incr's own loop to judge: not a plain integer, or past what it can add
+// exactly.
+type counter interface {
+	IncrValue(ctx context.Context, key string, delta, now, exp int64, ttl time.Duration) (n int64, ok bool, err error)
+}
+
+// incremented is the sum of delta and the integer stored as old (0 when there
+// is none or it has expired), and the bytes and options to store it with.
+func (k *KV) incremented(key string, old []byte, delta int64, ttl time.Duration) (int64, []byte, *store.WriteOptions, error) {
+	var cur int64
+	if old != nil {
+		var w wrapper
+		if json.Unmarshal(old, &w) != nil {
+			return 0, nil, nil, fmt.Errorf("kv: incr on corrupt value at %q", key)
+		}
+		if !k.expired(w) { // expired → cur stays 0 (reset)
+			if json.Unmarshal(w.V, &cur) != nil {
+				return 0, nil, nil, fmt.Errorf("kv: incr on non-integer value at %q", key)
+			}
+		}
+	}
+	next := cur + delta
+	if (delta > 0 && next < cur) || (delta < 0 && next > cur) {
+		return 0, nil, nil, fmt.Errorf("kv: incr would overflow at %q", key)
+	}
+	blob, wo := k.encode(json.RawMessage(strconv.FormatInt(next, 10)), ttl)
+	return next, blob, wo, nil
+}
+
 // Incr atomically adds delta to an integer value (creating it at delta if
-// absent or expired) using the store's CAS primitive, and returns the new
-// value. A positive ttl (clamped) is (re)applied on each increment.
+// absent or expired) and returns the new value. A positive ttl (clamped) is
+// (re)applied on each increment; without one the value becomes persistent.
+//
+// Both shipped backends add in one step, so callers at once all count. Only a
+// store that can't, or a value the backend left alone (see counter), goes
+// through a compare-and-swap loop, which can end in ErrContention.
 func (k *KV) Incr(ctx context.Context, tenant, ns, key string, delta int64, ttl time.Duration) (int64, error) {
 	if k == nil || k.s == nil {
 		return 0, errors.New("kv: store not configured")
@@ -528,32 +572,43 @@ func (k *KV) Incr(ctx context.Context, tenant, ns, key string, delta int64, ttl 
 	if err != nil {
 		return 0, err
 	}
+	switch s := k.s.(type) {
+	case mutator:
+		var next int64
+		err := s.Mutate(ctx, fk, func(old []byte) (blob []byte, err error) {
+			next, blob, _, err = k.incremented(key, old, delta, ttl)
+			return blob, err
+		})
+		if err != nil {
+			return 0, err
+		}
+		return next, nil
+	case counter:
+		ttl := k.clampTTL(ttl)
+		now, exp := k.now(), int64(0)
+		if ttl > 0 {
+			exp = now.Add(ttl).Unix()
+		}
+		if n, ok, err := s.IncrValue(ctx, fk, delta, now.Unix(), exp, ttl); err != nil || ok {
+			return n, err
+		}
+	}
 	for attempt := 0; attempt < casAttempts; attempt++ {
-		var cur int64
-		var casPrev *store.KVPair
-
+		var old []byte
 		pair, gerr := k.s.Get(ctx, fk, nil)
 		switch {
 		case gerr == nil:
-			casPrev = pair // CAS against the existing pair (replaces expired too)
-			var w wrapper
-			if json.Unmarshal(pair.Value, &w) != nil {
-				return 0, fmt.Errorf("kv: incr on corrupt value at %q", key)
-			}
-			if !k.expired(w) {
-				if json.Unmarshal(w.V, &cur) != nil {
-					return 0, fmt.Errorf("kv: incr on non-integer value at %q", key)
-				}
-			} // expired → cur stays 0 (reset), CAS-replacing the stale pair
+			old = pair.Value // CAS against the existing pair (replaces expired too)
 		case errors.Is(gerr, store.ErrKeyNotFound):
-			casPrev = nil // create
+			pair = nil // create
 		default:
 			return 0, gerr
 		}
-
-		next := cur + delta
-		blob, wo := k.encode(json.RawMessage(strconv.FormatInt(next, 10)), ttl)
-		ok, _, perr := k.s.AtomicPut(ctx, fk, blob, casPrev, wo)
+		next, blob, wo, ierr := k.incremented(key, old, delta, ttl)
+		if ierr != nil {
+			return 0, ierr
+		}
+		ok, _, perr := k.s.AtomicPut(ctx, fk, blob, pair, wo)
 		if perr != nil {
 			if errors.Is(perr, store.ErrKeyExists) || errors.Is(perr, store.ErrKeyModified) {
 				continue // lost the race; re-read and retry
