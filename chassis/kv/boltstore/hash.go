@@ -253,9 +253,9 @@ func (b *Store) HashSetTTL(_ context.Context, key string, fields []string, value
 
 // HashIncr adds by to the integer at field of key (0 if absent), in one
 // transaction, and sets the hash to expire ttl from now (<= 0: leaves its
-// expiry alone). ok is false, and nothing is written, when the value is not
-// an integer or the sum would overflow.
-func (b *Store) HashIncr(_ context.Context, key, field string, by int64, ttl time.Duration) (n int64, ok bool, err error) {
+// expiry alone); with window, only a hash that has no expiry. ok is false, and
+// nothing is written, when the value is not an integer or the sum would overflow.
+func (b *Store) HashIncr(_ context.Context, key, field string, by int64, ttl time.Duration, window bool) (n int64, ok bool, err error) {
 	err = b.update(func(tx *bbolt.Tx) error {
 		var cur int64
 		if h := b.hashOf(tx, key); h != nil {
@@ -277,6 +277,9 @@ func (b *Store) HashIncr(_ context.Context, key, field string, by int64, ttl tim
 		n, ok = cur+by, true
 		if err := putField(h, field, strconv.AppendInt(nil, n, 10)); err != nil {
 			return err
+		}
+		if window && h.Get(expKey) != nil {
+			return nil
 		}
 		return expireHash(h, ttl)
 	})

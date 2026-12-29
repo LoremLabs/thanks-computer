@@ -87,7 +87,7 @@ func (l Limits) withDefaults() Limits {
 	def(&l.Rate, 256<<10)
 	def(&l.Burst, 1<<20)
 	def(&l.Watchers, 128) // as many as pause's key table has lines for
-	def(&l.Shares, 4)
+	def(&l.Shares, 64)
 	def(&l.QueueFrames, 20) // two seconds of a screen changing as fast as one is looked at
 	def(&l.QueueBytes, 1<<20)
 	def(&l.Pending, 4096)

@@ -132,6 +132,89 @@ func TestIncrSameAsLoop(t *testing.T) {
 	}
 }
 
+// TestIncrWindow: a fixed window's clock starts once. The one-step add and the
+// loop store the same, and a clock is started only where none runs.
+func TestIncrWindow(t *testing.T) {
+	const base = 2_000_000_000
+	for name, b := range hashKVs(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			for i, c := range []struct{ before, want string }{
+				{"", `{"v":1,"exp":2000000060}`},
+				{`{"v":5,"exp":2000000007}`, `{"v":6,"exp":2000000007}`}, // running: kept
+				{`{"v":5,"exp":2000009999}`, `{"v":6,"exp":2000009999}`}, // even a longer one
+				{`{"v":5,"exp":2000000000}`, `{"v":1,"exp":2000000060}`}, // run out: starts again
+				{`{"v":5}`, `{"v":6,"exp":2000000060}`},                  // none: started
+				{`{"v":9007199254740993,"exp":2000000007}`, `{"v":9007199254740994,"exp":2000000007}`},
+				{`{"v":"x","exp":2000000007}`, ""},
+			} {
+				for j, s := range []store.Store{b.kv.s, slowStore{b.kv.s}} {
+					k := New(s, 0, 0)
+					k.now = func() time.Time { return time.Unix(base, 0) }
+					key := fmt.Sprintf("w%d-%d", i, j)
+					fk := b.tenant + "/ns/" + key
+					if c.before != "" {
+						if err := s.Put(ctx, fk, []byte(c.before), nil); err != nil {
+							t.Fatal(err)
+						}
+					}
+					want := c.want
+					if want == "" {
+						want = c.before
+					}
+					if _, err := k.IncrWindow(ctx, b.tenant, "ns", key, 1, time.Minute); (err != nil) != (c.want == "") {
+						t.Fatalf("%s (path %d): %v", c.before, j, err)
+					}
+					if p, err := s.Get(ctx, fk, nil); err != nil || string(p.Value) != want {
+						t.Fatalf("%s (path %d) became %s, want %s: %v", c.before, j, p.Value, want, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestIncrWindowRunsOut on the real clock: a counter kept busy clears anyway,
+// natively on redis, where Incr's would not.
+func TestIncrWindowRunsOut(t *testing.T) {
+	for name, b := range hashKVs(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx, k := context.Background(), b.kv
+			const ttl = 2 * time.Second
+			var fixed, sliding, field, slidingField []int64
+			for range 8 { // over 2.8 s
+				f, err1 := k.IncrWindow(ctx, b.tenant, "ns", "fixed", 1, ttl)
+				s, err2 := k.Incr(ctx, b.tenant, "ns", "sliding", 1, ttl)
+				h, err3 := k.HIncrWindow(ctx, b.tenant, "_txc.hash.ns", "fixed", "n", 1, ttl)
+				g, err4 := k.HIncr(ctx, b.tenant, "_txc.hash.ns", "sliding", "n", 1, ttl)
+				if err := errors.Join(err1, err2, err3, err4); err != nil {
+					t.Fatal(err)
+				}
+				fixed, sliding = append(fixed, f), append(sliding, s)
+				field, slidingField = append(field, h), append(slidingField, g)
+				time.Sleep(400 * time.Millisecond)
+			}
+			if fixed[7] >= 8 || field[7] >= 8 {
+				t.Errorf("never cleared: %v, field %v", fixed, field)
+			}
+			if fixed[2] != 3 || field[2] != 3 || sliding[7] != 8 || slidingField[7] != 8 {
+				t.Errorf("fixed %v %v, sliding %v %v", fixed, field, sliding, slidingField)
+			}
+			// A hash with no clock gets one.
+			if err := k.HSetTTL(ctx, b.tenant, "_txc.hash.ns", "late", raws("n", "4"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := k.HIncrWindow(ctx, b.tenant, "_txc.hash.ns", "late", "n", 1, 300*time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(600 * time.Millisecond)
+			if got := allOf(t, k, b.tenant, "_txc.hash.ns", "late"); got != `{}` {
+				t.Errorf("a hash with no clock was not given one: %s", got)
+			}
+		})
+	}
+}
+
 // TestIncrExpires on the real clock, natively on redis.
 func TestIncrExpires(t *testing.T) {
 	for name, b := range hashKVs(t) {

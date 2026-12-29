@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/kvtools/valkeyrie"
 	"github.com/tidwall/gjson"
@@ -107,6 +108,40 @@ func TestKVIncrOp(t *testing.T) {
 	if gjson.Get(pay.Raw, "_kv").Int() != 3 {
 		t.Fatalf("incr2: raw=%s", pay.Raw)
 	}
+}
+
+func TestKVIncrTTLFrom(t *testing.T) {
+	ops := map[string]struct {
+		fn   kvHandler
+		meta string
+	}{
+		"incr":  {kvIncr, `{"key":"w"`},
+		"hincr": {kvHIncr, `{"key":"w","field":"n"`},
+	}
+	eachKV(t, func(t *testing.T, k *kvstore.KV, tenant string) {
+		run := func(op, rest string) (string, error) {
+			pay, err := callKV(t, ops[op].fn, k, tenant, "hello", ops[op].meta+rest+`}`, "")
+			return gjson.Get(pay.Raw, "_kv").Raw, err
+		}
+		for op := range ops {
+			for _, bad := range []string{`,"ttl_from":"first"`, `,"ttl":9,"ttl_from":"start"`, `,"ttl":9,"ttl_from":true`} {
+				if _, err := run(op, bad); err == nil {
+					t.Errorf("%s%s must be refused", op, bad)
+				}
+			}
+			for i, rest := range []string{`,"ttl":1,"ttl_from":"first"`, `,"ttl":60,"ttl_from":"first"`} {
+				if n, err := run(op, rest); err != nil || n != fmt.Sprint(i+1) {
+					t.Fatalf("%s: %s %v", op, n, err)
+				}
+			}
+		}
+		time.Sleep(2100 * time.Millisecond)
+		for op := range ops {
+			if n, err := run(op, `,"ttl":60,"ttl_from":"last"`); err != nil || n != "1" {
+				t.Errorf("%s: the second call moved the clock: %s %v", op, n, err)
+			}
+		}
+	})
 }
 
 func TestKVNamespaceDefaultsToStack(t *testing.T) {

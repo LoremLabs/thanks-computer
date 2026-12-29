@@ -527,17 +527,18 @@ type mutator interface {
 // counter is the integer add a backend may do itself (redisstore, one script),
 // on a value in wrapper's format. now and exp are unix seconds: a value whose
 // expiry is at or before now counts as 0, and the sum is stored with exp and
-// the native ttl (0 = persistent). ok=false is a value it leaves alone, for
-// Incr's own loop to judge: not a plain integer, or past what it can add
-// exactly.
+// the native ttl (0 = persistent); with window, a live value that has an expiry
+// keeps that one instead. ok=false is a value it leaves alone, for Incr's own
+// loop to judge: not a plain integer, or past what it can add exactly.
 type counter interface {
-	IncrValue(ctx context.Context, key string, delta, now, exp int64, ttl time.Duration) (n int64, ok bool, err error)
+	IncrValue(ctx context.Context, key string, delta, now, exp int64, ttl time.Duration, window bool) (n int64, ok bool, err error)
 }
 
 // incremented is the sum of delta and the integer stored as old (0 when there
-// is none or it has expired), and the bytes and options to store it with.
-func (k *KV) incremented(key string, old []byte, delta int64, ttl time.Duration) (int64, []byte, *store.WriteOptions, error) {
-	var cur int64
+// is none or it has expired), and the bytes and options to store it with. With
+// window, a live value that has an expiry keeps it.
+func (k *KV) incremented(key string, old []byte, delta int64, ttl time.Duration, window bool) (int64, []byte, *store.WriteOptions, error) {
+	var cur, exp int64
 	if old != nil {
 		var w wrapper
 		if json.Unmarshal(old, &w) != nil {
@@ -547,13 +548,21 @@ func (k *KV) incremented(key string, old []byte, delta int64, ttl time.Duration)
 			if json.Unmarshal(w.V, &cur) != nil {
 				return 0, nil, nil, fmt.Errorf("kv: incr on non-integer value at %q", key)
 			}
+			if window {
+				exp = w.Exp
+			}
 		}
 	}
 	next := cur + delta
 	if (delta > 0 && next < cur) || (delta < 0 && next > cur) {
 		return 0, nil, nil, fmt.Errorf("kv: incr would overflow at %q", key)
 	}
-	blob, wo := k.encode(json.RawMessage(strconv.FormatInt(next, 10)), ttl)
+	sum := json.RawMessage(strconv.FormatInt(next, 10))
+	if exp != 0 {
+		blob, _ := json.Marshal(wrapper{V: sum, Exp: exp})
+		return next, blob, &store.WriteOptions{TTL: time.Duration(exp-k.now().Unix()) * time.Second}, nil
+	}
+	blob, wo := k.encode(sum, ttl)
 	return next, blob, wo, nil
 }
 
@@ -565,6 +574,17 @@ func (k *KV) incremented(key string, old []byte, delta int64, ttl time.Duration)
 // store that can't, or a value the backend left alone (see counter), goes
 // through a compare-and-swap loop, which can end in ErrContention.
 func (k *KV) Incr(ctx context.Context, tenant, ns, key string, delta int64, ttl time.Duration) (int64, error) {
+	return k.incr(ctx, tenant, ns, key, delta, ttl, false)
+}
+
+// IncrWindow is Incr for a fixed window: ttl starts a clock only when the
+// counter has none running, so the first increment sets when it expires and
+// later ones leave that alone.
+func (k *KV) IncrWindow(ctx context.Context, tenant, ns, key string, delta int64, ttl time.Duration) (int64, error) {
+	return k.incr(ctx, tenant, ns, key, delta, ttl, true)
+}
+
+func (k *KV) incr(ctx context.Context, tenant, ns, key string, delta int64, ttl time.Duration, window bool) (int64, error) {
 	if k == nil || k.s == nil {
 		return 0, errors.New("kv: store not configured")
 	}
@@ -576,7 +596,7 @@ func (k *KV) Incr(ctx context.Context, tenant, ns, key string, delta int64, ttl 
 	case mutator:
 		var next int64
 		err := s.Mutate(ctx, fk, func(old []byte) (blob []byte, err error) {
-			next, blob, _, err = k.incremented(key, old, delta, ttl)
+			next, blob, _, err = k.incremented(key, old, delta, ttl, window)
 			return blob, err
 		})
 		if err != nil {
@@ -589,7 +609,7 @@ func (k *KV) Incr(ctx context.Context, tenant, ns, key string, delta int64, ttl 
 		if ttl > 0 {
 			exp = now.Add(ttl).Unix()
 		}
-		if n, ok, err := s.IncrValue(ctx, fk, delta, now.Unix(), exp, ttl); err != nil || ok {
+		if n, ok, err := s.IncrValue(ctx, fk, delta, now.Unix(), exp, ttl, window); err != nil || ok {
 			return n, err
 		}
 	}
@@ -604,7 +624,7 @@ func (k *KV) Incr(ctx context.Context, tenant, ns, key string, delta int64, ttl 
 		default:
 			return 0, gerr
 		}
-		next, blob, wo, ierr := k.incremented(key, old, delta, ttl)
+		next, blob, wo, ierr := k.incremented(key, old, delta, ttl, window)
 		if ierr != nil {
 			return 0, ierr
 		}

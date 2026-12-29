@@ -91,8 +91,9 @@ type opHasher interface {
 	// HashAddTTL touches the expiry only when it sets the field.
 	HashAddTTL(ctx context.Context, key, field string, value []byte, max int, counted []string, ttl time.Duration) (int, error)
 	// HashIncr is ok=false, with nothing written, when the value is not an
-	// integer or the sum would overflow.
-	HashIncr(ctx context.Context, key, field string, by int64, ttl time.Duration) (n int64, ok bool, err error)
+	// integer or the sum would overflow. With window, ttl counts only for a
+	// hash that has no expiry.
+	HashIncr(ctx context.Context, key, field string, by int64, ttl time.Duration, window bool) (n int64, ok bool, err error)
 	// HashAll returns the hash's length too; past max, only that.
 	HashAll(ctx context.Context, key string, max int) (fields []string, values [][]byte, n int, err error)
 }
@@ -158,9 +159,20 @@ func (k *KV) HAddTTL(ctx context.Context, tenant, ns, key, field string, value j
 }
 
 // HIncr adds by to the integer in field of the hash key, 0 if absent, and
-// returns the sum. The backend adds it, so writers at once all count. A ttl is as in HSetTTL. A value that
-// is not an integer, or a sum past int64, is ErrNotInteger.
+// returns the sum. The backend adds it, so writers at once all count. A ttl is
+// as in HSetTTL. A value that is not an integer, or a sum past int64, is
+// ErrNotInteger.
 func (k *KV) HIncr(ctx context.Context, tenant, ns, key, field string, by int64, ttl time.Duration) (int64, error) {
+	return k.hincr(ctx, tenant, ns, key, field, by, ttl, false)
+}
+
+// HIncrWindow is HIncr with IncrWindow's ttl: it counts only for a hash that
+// has no expiry.
+func (k *KV) HIncrWindow(ctx context.Context, tenant, ns, key, field string, by int64, ttl time.Duration) (int64, error) {
+	return k.hincr(ctx, tenant, ns, key, field, by, ttl, true)
+}
+
+func (k *KV) hincr(ctx context.Context, tenant, ns, key, field string, by int64, ttl time.Duration, window bool) (int64, error) {
 	h, fk, err := k.opHash(tenant, ns, key)
 	if err != nil {
 		return 0, err
@@ -168,7 +180,7 @@ func (k *KV) HIncr(ctx context.Context, tenant, ns, key, field string, by int64,
 	if !segOK(field) {
 		return 0, fmt.Errorf("kv: invalid field %q", field)
 	}
-	n, ok, err := h.HashIncr(ctx, fk, field, by, k.clampTTL(ttl))
+	n, ok, err := h.HashIncr(ctx, fk, field, by, k.clampTTL(ttl), window)
 	if err != nil {
 		return 0, err
 	}

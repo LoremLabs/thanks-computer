@@ -123,12 +123,14 @@ return 1
 
 // hashIncrScript adds ARGV[2] to the integer in field ARGV[1] of the hash
 // KEYS[1], which then expires in ARGV[3] milliseconds ("0": its expiry is left
-// alone). HINCRBY raising an error ends the script before the expiry moves.
+// alone); ARGV[4] "1" sets that only on a hash with no expiry. HINCRBY raising an error ends the script before the expiry moves.
 // The result is read back as a string: Lua numbers are doubles, and would
 // round an integer past 2^53.
 const hashIncrScript = `
 redis.call('hincrby', KEYS[1], ARGV[1], ARGV[2])
-if ARGV[3] ~= "0" then redis.call('pexpire', KEYS[1], ARGV[3]) end
+if ARGV[3] ~= "0" and (ARGV[4] ~= "1" or redis.call('pttl', KEYS[1]) < 0) then
+    redis.call('pexpire', KEYS[1], ARGV[3])
+end
 return redis.call('hget', KEYS[1], ARGV[1])
 `
 
@@ -145,32 +147,36 @@ return {n, redis.call('hgetall', KEYS[1])}
 // byte as chassis/kv would, so a chassis without this script reads and swaps
 // it as its own. ARGV[2] is now: a value whose exp is not after it counts as
 // 0, as does no value. ARGV[3] is the new exp and ARGV[4] the native expiry in
-// seconds ("0" for both: persistent). It returns the sum as a string, or false,
+// seconds ("0" for both: persistent). ARGV[5] "1" keeps the exp of a value that
+// counts and has one, with what is left of it as the native expiry. It returns the sum as a string, or false,
 // with nothing written, for a value of any other form or where the numbers
 // pass 2^53, beyond which Lua's doubles would round them.
 const incrScript = `
 local limit = 9007199254740992
 local by = tonumber(ARGV[1])
 local n = 0
+local exp, ex = ARGV[3], ARGV[4]
 local cur = redis.call('get', KEYS[1])
 if cur then
     local v, rest = string.match(cur, '^{"v":(%-?%d+)(.*)$')
     if not v then return false end
     local live = true
     if rest ~= '}' then
-        local exp = string.match(rest, '^,"exp":(%d+)}$')
-        if not exp then return false end
-        live = tonumber(exp) > tonumber(ARGV[2])
+        local old = string.match(rest, '^,"exp":(%d+)}$')
+        if not old then return false end
+        local left = tonumber(old) - tonumber(ARGV[2])
+        live = left > 0
+        if live and ARGV[5] == "1" then exp, ex = old, string.format('%.0f', left) end
     end
     if live then n = tonumber(v) end
 end
 local sum = n + by
 if math.abs(n) >= limit or math.abs(by) >= limit or math.abs(sum) >= limit then return false end
 local s = string.format('%.0f', sum)
-if ARGV[3] == "0" then
+if exp == "0" then
     redis.call('set', KEYS[1], '{"v":' .. s .. '}')
 else
-    redis.call('set', KEYS[1], '{"v":' .. s .. ',"exp":' .. ARGV[3] .. '}', 'ex', ARGV[4])
+    redis.call('set', KEYS[1], '{"v":' .. s .. ',"exp":' .. exp .. '}', 'ex', ex)
 end
 return s
 `

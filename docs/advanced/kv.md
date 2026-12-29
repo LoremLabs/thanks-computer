@@ -23,7 +23,7 @@ The ops are identical either way.
 | `txco://kv/get` | `key`, `into?`, `fallback?` | Read a value into the envelope. |
 | `txco://kv/set` | `key`, `value?` / `from?`, `ttl?` | Write a value. |
 | `txco://kv/delete` | `key` | Remove a value. |
-| `txco://kv/incr` | `key`, `by?`, `ttl?`, `into?` | Atomically add to an integer. |
+| `txco://kv/incr` | `key`, `by?`, `ttl?`, `ttl_from?`, `into?` | Atomically add to an integer. |
 | `txco://kv/cas` | `key`, `value?` / `from?`, `expected?`, `ttl?`, `into?` | Check-and-set. |
 | `txco://kv/mget` | `items`, `into?` | Read many keys — each in its own namespace, if you like — in one dispatch. |
 | `txco://kv/mset` | `items`, `ttl?` | Write many keys in one atomic step: all or none. |
@@ -39,7 +39,7 @@ And for a key that holds many [fields](#hashes--many-fields-under-one-key):
 | `txco://kv/hget` | `key`, `field` or `fields`, `fallback?`, `into?` | Read the fields you name. |
 | `txco://kv/hgetall` | `key`, `into?` | Read a whole hash of up to 200 fields. |
 | `txco://kv/hscan` | `key`, `after?`, `limit?`, `into?` | Read a hash of any size, a page at a time. |
-| `txco://kv/hincr` | `key`, `field`, `by?`, `ttl?`, `into?` | Atomically add to an integer field. |
+| `txco://kv/hincr` | `key`, `field`, `by?`, `ttl?`, `ttl_from?`, `into?` | Atomically add to an integer field. |
 | `txco://kv/hlen` | `key`, `into?` | Count the fields. |
 | `txco://kv/hdel` | `key`, `field` or `fields`, `into?` | Remove fields. |
 | `txco://kv/hdrop` | `key` | Remove the whole hash. |
@@ -117,15 +117,20 @@ count, even across chassis sharing one redis. `by` is signed, so a **negative
 `by` decrements**.
 
 **A `ttl` starts again on every increment**, so the counter expires that long after
-the *last* one, not the first. For a rate limit that means the count only
-clears once the caller has been quiet for the whole `ttl`. For a fixed window,
-put the window in the key, e.g. the date.
+the *last* one. For a rate limit that means the count only clears once the caller
+has been quiet for the whole `ttl`. **`ttl_from = "first"`** counts it from the
+first increment instead, a fixed window: later ones leave the clock alone, and
+the count starts again when it runs out.
 
 ```txcl
 WITH key = "page:hits", by = 1, into = ".count"
 EXEC "txco://kv/incr"
 
 WITH key = "inventory", by = -1, into = ".left"
+EXEC "txco://kv/incr"
+
+# at most so many an hour: the hour starts at the first
+WITH key = &concat("ip:", ._ip), ttl = 3600, ttl_from = "first", into = "._count"
 EXEC "txco://kv/incr"
 ```
 
@@ -351,7 +356,8 @@ EXEC "txco://kv/hadd"
 ```
 
 **`kv/hincr`** is `kv/incr` for a field: any number of callers at once all count.
-It fails on a field that isn't an integer.
+It fails on a field that isn't an integer. `ttl_from = "first"` sets the hash's
+expiry only if it has none yet.
 
 **`kv/hdel`** writes `{removed}`, how many of the fields were there.
 

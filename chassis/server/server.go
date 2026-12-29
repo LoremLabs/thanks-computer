@@ -2975,7 +2975,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 	// into: the ops refuse in-band until a personality that grants shares
 	// (irc) installs itself in the hub. See chassis/server/surface_ops.go.
 	surfaceLim := surface.Limits{
-		Asks: conf.SurfaceAsks, PerAccount: conf.SurfaceWatchConns, DayBytes: int64(conf.SurfaceDayBytes), Rate: conf.SurfaceRate,
+		Asks: conf.SurfaceAsks, PerAccount: conf.SurfaceWatchConns, Shares: conf.SurfaceShares, DayBytes: int64(conf.SurfaceDayBytes), Rate: conf.SurfaceRate,
 		Input:   conf.SurfaceInput,
 		Self:    conf.SurfaceSelf,
 		DropMax: int64(conf.SurfaceDropMax), DropsDay: conf.SurfaceDropsDay, DropDayBytes: int64(conf.SurfaceDropDayBytes),

@@ -290,12 +290,12 @@ func (r *Store) PutMulti(ctx context.Context, pairs []*store.KVPair, opts []*sto
 // round trip (see incrScript). ok is false, with nothing written, for a value
 // the script leaves alone. Not part of store.Store: chassis/kv discovers it by
 // interface to serve txco://kv/incr.
-func (r *Store) IncrValue(ctx context.Context, key string, delta, now, exp int64, ttl time.Duration) (n int64, ok bool, err error) {
+func (r *Store) IncrValue(ctx context.Context, key string, delta, now, exp int64, ttl time.Duration, window bool) (n int64, ok bool, err error) {
 	ex := formatSec(ttl)
 	if ttl > 0 && ex == "0" {
 		ex = "1" // as in PutMulti
 	}
-	n, err = r.incr.Run(ctx, r.client, []string{normalize(key)}, delta, now, exp, ex).Int64()
+	n, err = r.incr.Run(ctx, r.client, []string{normalize(key)}, delta, now, exp, ex, formatFlag(window)).Int64()
 	if errors.Is(err, redis.Nil) {
 		return 0, false, nil
 	}

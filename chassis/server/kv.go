@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -237,7 +238,8 @@ func kvDelete(ctx context.Context, k *kvstore.KV, in []byte) (event.Payload, err
 }
 
 // kvIncr atomically adds `by` (default 1) to an integer key and writes the
-// new value into the envelope at `into` (default `_kv`), with optional `ttl`.
+// new value into the envelope at `into` (default `_kv`), with optional `ttl`,
+// which starts again on each call unless `ttl_from` is "first".
 func kvIncr(ctx context.Context, k *kvstore.KV, in []byte) (event.Payload, error) {
 	key, err := kvKey(ctx, "kv/incr")
 	if err != nil {
@@ -253,14 +255,38 @@ func kvIncr(ctx context.Context, k *kvstore.KV, in []byte) (event.Payload, error
 	if b := gjson.GetBytes(meta, "by"); b.Exists() {
 		by = b.Int()
 	}
-	ttl := kvstore.ParseTTLSeconds(gjson.GetBytes(meta, "ttl").Int())
-	n, ierr := k.Incr(ctx, tenant, ns, key, by, ttl)
+	ttl, window, err := kvWindow("kv/incr", meta)
+	if err != nil {
+		return kvErr(err.Error()), err
+	}
+	add := k.Incr
+	if window {
+		add = k.IncrWindow
+	}
+	n, ierr := add(ctx, tenant, ns, key, by, ttl)
 	if ierr != nil {
 		return kvErr(ierr.Error()), ierr
 	}
 	into := intoPath(meta, "_kv")
 	resp, _ := sjson.Set(`{}`, into, n)
 	return event.Payload{Raw: resp, Type: event.JSON}, nil
+}
+
+// kvWindow reads `ttl` and `ttl_from`: which increment the ttl counts from,
+// "last" (the default) or "first", a fixed window. "first" with no ttl is
+// refused: the counter would never clear.
+func kvWindow(op string, meta []byte) (ttl time.Duration, window bool, err error) {
+	ttl = kvstore.ParseTTLSeconds(gjson.GetBytes(meta, "ttl").Int())
+	from := gjson.GetBytes(meta, "ttl_from")
+	switch {
+	case !from.Exists() || from.String() == "last":
+		return ttl, false, nil
+	case from.String() != "first":
+		return 0, false, fmt.Errorf("%s: `ttl_from` must be \"first\" or \"last\"", op)
+	case ttl == 0:
+		return 0, false, fmt.Errorf("%s: `ttl_from` needs a `ttl`", op)
+	}
+	return ttl, true, nil
 }
 
 // kvList writes the user keys under (tenant, namespace) into the envelope at

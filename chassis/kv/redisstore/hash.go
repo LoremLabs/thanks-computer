@@ -146,10 +146,18 @@ func formatMilli(ttl time.Duration) string {
 	return strconv.FormatInt(max(ttl.Milliseconds(), 1), 10)
 }
 
+// formatFlag is b for a script: "1" or "0".
+func formatFlag(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
 // HashIncr runs hashIncrScript. ok is false, and nothing is written, when the
 // value is not an integer or the sum would overflow.
-func (r *Store) HashIncr(ctx context.Context, key, field string, by int64, ttl time.Duration) (n int64, ok bool, err error) {
-	n, err = r.hincr.Run(ctx, r.client, []string{normalize(key)}, field, by, formatMilli(ttl)).Int64()
+func (r *Store) HashIncr(ctx context.Context, key, field string, by int64, ttl time.Duration, window bool) (n int64, ok bool, err error) {
+	n, err = r.hincr.Run(ctx, r.client, []string{normalize(key)}, field, by, formatMilli(ttl), formatFlag(window)).Int64()
 	if err != nil {
 		if m := err.Error(); strings.Contains(m, "not an integer") || strings.Contains(m, "overflow") {
 			return 0, false, nil

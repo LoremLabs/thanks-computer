@@ -319,9 +319,9 @@ as it may today).
 
 **Nobody waits for a watcher.** Each has a queue of 20 frames or 1 MiB;
 past it the queue is dropped and the watcher told to resync. A publisher
-may send 256 KiB a second on average (1 MiB at once), a share has at most
-128 watchers, and an account at most 4 shares on a node. A publisher is
-told who is watching, so it can send nothing while nobody is.
+may send 256 KiB a second on average (1 MiB at once), and a share has at
+most 128 watchers. A publisher is told who is watching, so it can send
+nothing while nobody is.
 
 **What one account may do** is counted on each node, in memory:
 
@@ -329,6 +329,7 @@ told who is watching, so it can send nothing while nobody is.
 |---|---|---|
 | Tickets asked for (`SURFACE SHARE`, `WATCH`, `LIST`) | 60 in 5 minutes; then `FAIL SURFACE TOO_MANY` | `--surface-asks` |
 | Connections watching one share | 2; one more ends the oldest as `replaced` | `--surface-watch-conns` |
+| Screens shared at once, with rooms and with itself together | 64; one more is refused by `txco://surface/attach` as `txco_surface_too_many` | `--surface-shares` |
 | Bytes published in a day (UTC), over all its shares | 1 GiB; then the share ends as `allowance`, and `SURFACE SHARE` answers `FAIL SURFACE ALLOWANCE` | `--surface-day-bytes` |
 
 **A grant runs out.** It lasts `--surface-max-age` (8 hours), and then

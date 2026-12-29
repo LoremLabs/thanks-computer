@@ -293,6 +293,7 @@ func kvHScan(ctx context.Context, k *kvstore.KV, in []byte) (event.Payload, erro
 
 // kvHIncr adds `by` (default 1) to the integer in `field`, 0 if absent, and
 // writes the sum at `into`. The store adds it, so calls at once all count.
+// `ttl` and `ttl_from` are kv/incr's, for the whole hash.
 func kvHIncr(ctx context.Context, k *kvstore.KV, in []byte) (event.Payload, error) {
 	const op = "kv/hincr"
 	c, err := kvHash(ctx, op, in)
@@ -309,8 +310,15 @@ func kvHIncr(ctx context.Context, k *kvstore.KV, in []byte) (event.Payload, erro
 			return kvFail(fmt.Errorf("%s: `by` must be a whole number", op))
 		}
 	}
-	ttl := kvstore.ParseTTLSeconds(gjson.GetBytes(c.meta, "ttl").Int())
-	n, err := k.HIncr(ctx, c.tenant, c.ns, c.key, f, by, ttl)
+	ttl, window, err := kvWindow(op, c.meta)
+	if err != nil {
+		return kvFail(err)
+	}
+	add := k.HIncr
+	if window {
+		add = k.HIncrWindow
+	}
+	n, err := add(ctx, c.tenant, c.ns, c.key, f, by, ttl)
 	if err != nil {
 		return kvFail(err)
 	}
