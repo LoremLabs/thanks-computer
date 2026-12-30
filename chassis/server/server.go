@@ -133,6 +133,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/usage"
 	"github.com/loremlabs/thanks-computer/chassis/vector"
 	_ "github.com/loremlabs/thanks-computer/chassis/vector/sqlitevec" // registers the bundled "sqlite" vector backend
+	"github.com/loremlabs/thanks-computer/chassis/webbody"
 	"github.com/loremlabs/thanks-computer/chassis/workspace"
 	_ "github.com/loremlabs/thanks-computer/chassis/workspace/local" // registers the "local" workspace provider
 )
@@ -3638,9 +3639,20 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 						continue
 					}
 
+					// A spooled request body (chassis/webbody) is held by the
+					// run for as long as it runs: the handler that spooled it
+					// may give up first (a deadline, a client gone) while a
+					// scope is still reading the file.
+					reqBody := webbody.From(envelope.Ctx)
+					if reqBody != nil {
+						reqBody.Retain()
+					}
 					endInflight := inflight.Begin()
 					go func() {
 						defer endInflight()
+						if reqBody != nil {
+							defer reqBody.Release()
+						}
 						// Per-request admission lease: the concurrency gate
 						// (processor) registers its slot-release on this lease;
 						// the defer frees it when the request goroutine returns
@@ -3755,7 +3767,7 @@ func Start(ctx context.Context, conf config.Config, logger *zap.Logger, deps Dep
 								Stack:      stack,
 								DurationMS: resTime,
 								Status:     status,
-								BytesIn:    len(eventRaw),
+								BytesIn:    len(eventRaw) + int(requestBodyBytes(reqBody)),
 								BytesOut:   len(finalPayload) + sentBytes(string(finalPayload)),
 								// From eventRaw (what ingress built), not
 								// finalPayload (what the stack returned).

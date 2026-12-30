@@ -549,10 +549,22 @@ func (r *Runs) ReadOpstackSnapshot(ctx context.Context, runID string) ([]byte, e
 // the distinct runID segment. Object-store walk, no index — the dumb
 // chassis keeps run truth in the store, not a DB table.
 func (r *Runs) ListRunIDs(ctx context.Context) ([]string, error) {
+	ids, _, err := r.ListRuns(ctx)
+	return ids, err
+}
+
+// ListRuns is ListRunIDs plus, from the same walk, which of those runs hold
+// a stored request body (body.go): what the sweeper needs to drop one whose
+// run can no longer use it.
+func (r *Runs) ListRuns(ctx context.Context) (ids []string, withBody map[string]bool, err error) {
 	keys, err := r.s.List(ctx, "runs")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	return runIDs(keys), runBodies(keys), nil
+}
+
+func runIDs(keys []string) []string {
 	seen := map[string]struct{}{}
 	var ids []string
 	for _, k := range keys {
@@ -567,7 +579,7 @@ func (r *Runs) ListRunIDs(ctx context.Context) ([]string, error) {
 		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids
 }
 
 // ReadResumeClaim reports when a stage's resume was claimed. exists=false

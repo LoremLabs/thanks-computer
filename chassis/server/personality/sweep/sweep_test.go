@@ -2,6 +2,7 @@ package sweep
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,4 +114,66 @@ func TestDisabledSweeperStartStopNoop(t *testing.T) {
 	// Must not block or panic when disabled.
 	sc.Start()
 	sc.Stop()
+}
+
+// A stored request body (continuation/body.go) is dropped once its run can
+// no longer use it, and never while the run could still resume and read it.
+func TestSweepDropsASpentBody(t *testing.T) {
+	ctx := context.Background()
+	waiting := []continuation.OpManifestEntry{{Ordinal: 0, Op: "x", Async: true}}
+	hasBody := func(r *continuation.Runs, id string) bool {
+		rc, _, err := r.OpenBody(ctx, id)
+		if err != nil {
+			return false
+		}
+		rc.Close()
+		return true
+	}
+	week := config.Config{ContinuationSweepPeriod: 1, ContinuationRetention: 604800, ContinuationStaleResumeAfter: 600}
+	none := config.Config{ContinuationSweepPeriod: 1, ContinuationRetention: 0, ContinuationStaleResumeAfter: 600}
+
+	for _, c := range []struct {
+		name      string
+		cfg       config.Config
+		expires   time.Time // zero: a run with no expiry (a promoted continuable)
+		finish    bool
+		wantBody  bool
+		wantState string
+	}{
+		{"a run that can still resume keeps it", week, time.Now().Add(time.Hour), false, true, continuation.StateWaiting},
+		{"a run with no expiry keeps it through the retention", week, time.Time{}, false, true, continuation.StateWaiting},
+		{"a finished run", week, time.Now().Add(time.Hour), true, false, continuation.StateCompleted},
+		{"a finished run with no expiry, which nothing purges", week, time.Time{}, true, false, continuation.StateCompleted},
+		{"a run past its expiry", week, time.Now().Add(-time.Minute), false, false, continuation.StateFailed},
+		{"a run with no expiry, kept past the retention", none, time.Time{}, false, false, continuation.StateWaiting},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sc, r := harness(t, c.cfg)
+			id, _, err := r.CreateRun(ctx, "acme", "site", "", "site/100", "", c.expires)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.StoreBody(ctx, id, strings.NewReader("an upload"), "abc", 9); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.SuspendStage(ctx, id, "site/100", "{}", "", waiting); err != nil {
+				t.Fatal(err)
+			}
+			if c.finish {
+				if err := r.WriteResult(ctx, id, []byte(`{}`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(2 * time.Millisecond) // now is after stored_at
+			sc.sweep(ctx)
+			sc.sweep(ctx) // and again: nothing more to do
+			if got := hasBody(r, id); got != c.wantBody {
+				t.Errorf("body held = %v, want %v", got, c.wantBody)
+			}
+			mustState(t, r, id, c.wantState)
+			if _, with, _ := r.ListRuns(ctx); with[id] != c.wantBody {
+				t.Errorf("ListRuns says body = %v, want %v", with[id], c.wantBody)
+			}
+		})
+	}
 }

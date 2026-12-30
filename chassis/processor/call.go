@@ -22,6 +22,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/opname"
 	"github.com/loremlabs/thanks-computer/chassis/trace"
 	"github.com/loremlabs/thanks-computer/chassis/txcguard"
+	"github.com/loremlabs/thanks-computer/chassis/webbody"
 )
 
 // `EXEC "call://<stack>[/<scope>]"` runs another stack IN PROCESS, inside
@@ -347,6 +348,9 @@ func (pu *Unit) runFrame(ctx context.Context, op operation.Operation, spec frame
 	}
 	cctx = context.WithValue(cctx, ctxKeyParentStage, "")
 	cctx = withStreamSink(cctx, nil)
+	// A request's body belongs to the request, not to a call it makes: the
+	// callee's envelope names none, and its context reaches none.
+	cctx = webbody.With(cctx, nil)
 	cctx = withResumeRun(cctx, resumeIdent{})
 	cctx = context.WithValue(cctx, ctxKeyDeferredRun, deferredIdent{})
 

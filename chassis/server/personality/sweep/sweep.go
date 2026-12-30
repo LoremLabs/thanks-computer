@@ -153,7 +153,7 @@ func (sc *SweeperController) sweepDrive(ctx context.Context) {
 // whole-run delete, so the pass is idempotent and safe to repeat.
 func (sc *SweeperController) sweep(ctx context.Context) {
 	runs := sc.pu.Runs
-	ids, err := runs.ListRunIDs(ctx)
+	ids, withBody, err := runs.ListRuns(ctx)
 	if err != nil {
 		sc.pu.Logger.Warn("continuation sweep list error", zap.Error(err))
 		return
@@ -163,7 +163,7 @@ func (sc *SweeperController) sweep(ctx context.Context) {
 	retention := time.Duration(sc.pu.Conf.ContinuationRetention) * time.Second
 	staleAfter := time.Duration(sc.pu.Conf.ContinuationStaleResumeAfter) * time.Second
 
-	var scanned, expired, staled, purged int
+	var scanned, expired, staled, purged, bodies int
 	for _, id := range ids {
 		select {
 		case <-ctx.Done():
@@ -184,6 +184,19 @@ func (sc *SweeperController) sweep(ctx context.Context) {
 			continue
 		}
 		terminal := state == continuation.StateCompleted || state == continuation.StateFailed
+
+		// 0. A stored request body its run can no longer use. The run drops
+		// it itself when it ends; this is for the ones that could not (a
+		// node that died, a run that never ends).
+		if withBody[id] && bodySpent(ctx, runs, id, rc, terminal, now, retention) {
+			if err := runs.DropBody(ctx, id); err != nil {
+				sc.pu.Logger.Warn("continuation body drop error",
+					zap.String("run", id), zap.Error(err))
+			} else {
+				_ = runs.AppendEvent(ctx, id, "body.dropped", map[string]any{"by": "sweep"})
+				bodies++
+			}
+		}
 
 		// 3. Purge: terminal and well past expiry.
 		if terminal {
@@ -236,10 +249,29 @@ func (sc *SweeperController) sweep(ctx context.Context) {
 		zap.Int("expired", expired),
 		zap.Int("resumer_stale", staled),
 		zap.Int("purged", purged),
+		zap.Int("bodies_dropped", bodies),
 	}
-	if expired+staled+purged > 0 {
+	if expired+staled+purged+bodies > 0 {
 		sc.pu.Logger.Info("continuation sweep", fields...)
 	} else {
 		sc.pu.Logger.Debug("continuation sweep", fields...)
 	}
+}
+
+// bodySpent reports whether a run's stored request body (continuation/body.go)
+// can be dropped: the run is over, or past its expiry, or — for a run with no
+// expiry, which nothing ever purges — the body has been kept for the whole
+// retention period. A run that can still resume keeps its body.
+func bodySpent(ctx context.Context, runs *continuation.Runs, id string, rc continuation.RunCreated, terminal bool, now time.Time, retention time.Duration) bool {
+	if terminal {
+		return true
+	}
+	if !rc.ExpiresAt.IsZero() {
+		return now.After(rc.ExpiresAt)
+	}
+	since := rc.CreatedAt
+	if info, ok, err := runs.ReadBodyInfo(ctx, id); err == nil && ok {
+		since = info.StoredAt
+	}
+	return now.After(since.Add(retention))
 }

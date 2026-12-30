@@ -66,6 +66,7 @@ var authorWritable = []string{
 // the write allowlist but still explicit.
 var authorDeletable = []string{
 	"web.req.body",       // the inbound HTTP body, consumed by blob/put / parsers
+	"web.req.body_ref",   // a spooled body's reference: deleted, a suspend stores nothing
 	"imap.msg.text",      // an appended message's bodies + headers: consumed by the
 	"imap.msg.html",      // _imap stack, then omitted from the trace/continuation
 	"imap.msg.headers",   // payload (the record is in the store already)

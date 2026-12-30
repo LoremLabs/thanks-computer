@@ -38,7 +38,7 @@ is a shorthand for `_txc.` Note that this shorthand is for chassis `txcl`, opera
 
 | Head | Namespace highlights |
 |---|---|
-| web | `@web.req.method`, `@web.req.url.{path,hostname,port,full,query.<k>.0,query.raw}`, `@web.req.headers.<name>.0` (arrays), `@web.req.cookies.*`, `@web.req.body` (base64), `@web.req.host`, `@web.req.proto` |
+| web | `@web.req.method`, `@web.req.url.{path,hostname,port,full,query.<k>.0,query.raw}`, `@web.req.headers.<name>.0` (arrays), `@web.req.cookies.*`, `@web.req.body` (base64), `@web.req.body_size`, `@web.req.body_ref` (a body [kept by reference](./protocols/web.md#a-large-body-by-reference)), `@web.req.host`, `@web.req.proto` |
 | lmtp | `@lmtp.rcpt[]`, `@lmtp.msg.{subject,text,html,from[].addr,to[],headers.*,attachments[],raw}` (`text`/`html` are the parsed bodies; `attachments[]` entries are `{name,type,size,sha256,content,inline}`, attached parts first; `raw` is the b64 original), `@lmtp.listener`; spam verdict under `@mail.spam.{score,verdict}` when an upstream Rspamd stamped it |
 | cron | `@cron.job`, `@cron.tenant` |
 | scheduled | `@scheduled.payload.*`, `@scheduled.idempotency_key`, `@scheduled.event_id`, `@scheduled.fired_at` — a due event from `txco://schedule` |

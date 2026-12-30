@@ -35,7 +35,7 @@ WHEN ._upload.ok == true
 
 | op | WITH | result |
 |---|---|---|
-| `blob/put` | address (see below); `from` XOR `value`; `encoding` `base64` (default) \| `utf8`; `content_type`; `filename`; `permissions` | `{name?, sha256, size, existed, replaced?}` |
+| `blob/put` | address (see below); `from` XOR `value` XOR `from_body = true` (the web request's body, inline or [kept by reference](./protocols/web.md#a-large-body-by-reference)); `encoding` `base64` (default) \| `utf8`; `content_type`; `filename`; `permissions` | `{name?, sha256, size, existed, replaced?}` |
 | `blob/get` | `name` XOR `sha256`; `encoding` `base64` (default) \| `utf8` \| `auto`; `max_bytes` | `{name?, sha256, size, content_type, filename?, content, encoding}` |
 | `blob/send` | `name` XOR `sha256`; `cache_control` | answers the web request with the blob and halts; see [Sending a blob](#sending-a-blob) |
 | `blob/stat` | `name` XOR `sha256` | `{exists, sha256?, size?, content_type?, filename?, permissions?, updated_at?}` — a miss is a result |
@@ -219,5 +219,11 @@ A put, a get and a send charge fuel per MiB moved on top of the flat per-operati
 cost. A 30 MiB upload body stays in the envelope after `blob/put` until
 you drop it: `EMIT @delete = &array("@web.req.body")` is allowed for exactly
 this (the inbound body is delete-only; it can never be written).
+
+Better, keep a large upload out of the envelope altogether: with
+`--web-body-inline-max` set, the web head spools it and
+`blob/put WITH from_body = true` streams it into the store under the hash
+it was given as it arrived. `--blob-max-bytes` does not apply to a body
+read that way. See [a large body, by reference](./protocols/web.md#a-large-body-by-reference).
 
 A worked example lives at `examples/blob-store/`.

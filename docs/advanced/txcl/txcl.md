@@ -647,6 +647,7 @@ EMIT @delete = ["@web.req.body"]
 
 **What you may delete.** Anything you may write, plus the inbound facts
 the chassis stamped that an op has consumed: `@web.req.body`,
+`@web.req.body_ref`,
 `@imap.msg.{text,html,headers}`, `@calendar.{ical,event,prior}`,
 `@contacts.{vcard,card,prior}`, `@websocket.msg.{text,data}`. Any other
 reserved `_txc.*` target is refused (logged, not fatal) — deleting a

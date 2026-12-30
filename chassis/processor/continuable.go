@@ -222,6 +222,9 @@ func (pu *Unit) detachedOpContext(ctx context.Context, raw string, timeout time.
 	}
 	dctx = WithClientRequestID(dctx, ClientRequestID(ctx))
 	dctx = carryIssued(dctx, ctx)
+	// The request's body, and a hold on its file for as long as this work
+	// runs: the handler lets go of it when it answers (body.go).
+	dctx, releaseBody := carryBody(dctx, ctx)
 	// The detached frame (frame.go): the request's policies, with no client
 	// to stream to. A call made from detached work pushes its own frame on
 	// top and keeps it — a nested Run installs the root frame only on a
@@ -237,7 +240,7 @@ func (pu *Unit) detachedOpContext(ctx context.Context, raw string, timeout time.
 	// the request has answered its client and left the registry. Released
 	// with the work's cancel, which every path calls when the op is done.
 	dctx, release := pu.Live.Attach(dctx, rid, sourceScope(ctx))
-	return dctx, fuelStart, func() { cancel(); unhold(); release() }
+	return dctx, fuelStart, func() { cancel(); unhold(); release(); releaseBody() }
 }
 
 // continuableResult is the inner channel payload — keeps the select
@@ -434,7 +437,7 @@ func (pu *Unit) promoteContinuable(
 	specs := []continuation.OpRecordSpec{{
 		Ordinal: 0, Op: name, Async: true, Input: []byte(in),
 	}}
-	if err := pu.Runs.SuspendStage(ctx, runID, cstage, raw, snapHash, manifest); err != nil {
+	if err := pu.suspendStage(ctx, runID, cstage, raw, snapHash, manifest); err != nil {
 		return abandon(err)
 	}
 	if err := pu.Runs.CreateOpRecords(ctx, runID, cstage, specs); err != nil {

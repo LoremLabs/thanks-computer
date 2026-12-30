@@ -369,7 +369,7 @@ func (pu *Unit) suspendForDeferredJoins(ctx context.Context, di deferredIdent, j
 
 	// StackVersion "" — the opstack snapshot was frozen at run creation
 	// (dispatch); resume loads it by runID, not from this doc.
-	if err := pu.Runs.SuspendStage(ctx, di.runID, joinStage, merged, "", manifest); err != nil {
+	if err := pu.suspendStage(ctx, di.runID, joinStage, merged, "", manifest); err != nil {
 		return err
 	}
 	for _, pj := range waiting {
@@ -595,6 +595,7 @@ func (pu *Unit) resumeDeferredJoin(ctx context.Context, runID, stage string, ss 
 				Status: "error", Error: "deferred op failed",
 			})
 			_ = pu.Runs.FailStage(ctx, runID, stage, "deferred-op-failed:"+e.Op)
+			pu.dropBody(ctx, runID, ss.ScopeEnvelope)
 			_ = pu.Runs.AppendEvent(ctx, runID, "stage.failed",
 				map[string]any{"stage": stage, "op": e.Op})
 			return nil
@@ -667,6 +668,7 @@ func (pu *Unit) resumeDeferredJoin(ctx context.Context, runID, stage string, ss 
 			return werr
 		}
 		_ = pu.Runs.AppendEvent(ctx, runID, "run.completed", map[string]any{"stage": stage})
+		pu.dropBody(ctx, runID, ss.ScopeEnvelope)
 		pu.emitResumeUsage(ss, []byte(p.Raw), runID, stage, time.Since(start))
 	default:
 		// Re-suspended at a later barrier/join; its callbacks drive the run.

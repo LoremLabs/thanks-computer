@@ -11,7 +11,9 @@ envelopes and the merged flow back into responses._
 | `@web.req.url.{full,scheme,path,hostname,port,query.<k>.0,query.raw}` | URL parts; query values are arrays |
 | `@web.req.headers.<name>` | Headers (arrays) |
 | `@web.req.cookies.<name>` | Parsed cookies |
-| `@web.req.body` | Body, base64-encoded; absent when empty. Capped by `--web-max-body-bytes` (30 MiB by default): a larger body is refused with 413 before it is read |
+| `@web.req.body` | Body, base64-encoded; absent when empty, and absent for a body kept [by reference](#a-large-body-by-reference). Capped by `--web-max-body-bytes` (30 MiB by default): a larger body is refused with 413 before it is read |
+| `@web.req.body_size` | The body's size in bytes (the real bytes, not the base64), whichever way it arrived; absent when empty |
+| `@web.req.body_ref` | `{size, sha256}` of a body kept by reference, in place of `@web.req.body` |
 | `@web.req.host` / `@web.req.proto` | Host header / protocol |
 | `@client.ip` | The client's address: the socket peer, or behind [`--web-trusted-proxies`](../serve.md#behind-a-reverse-proxy-whose-address-is-it) the client your proxies recorded. **Key rate limits on this.** `@web.req.headers.X-Forwarded-For` is a request header like any other — a client can send whatever it likes in it |
 | `@rid` | The run's request id, which the chassis makes and returns in the answer's `X-Request-ID`. A client's own `X-Request-ID` is only a header (`@web.req.headers.X-Request-Id`); `txco abort` accepts it too ([aborting a run](../../abort.md#naming-a-run)) |
@@ -56,6 +58,58 @@ envelopes and the merged flow back into responses._
 }
 ```
 
+
+## A large body, by reference
+
+A body in the envelope is carried by every scope the request passes, and
+costs about 8 ms per MiB for each of them: a 25 MiB upload through 200
+scopes takes a minute and gigabytes of memory. `--web-body-inline-max`
+keeps a large one out.
+
+- **Off by default** (`0`): every body rides the envelope as
+  `@web.req.body`.
+- **Set to a size in bytes:** a body up to that size still rides the
+  envelope. A larger one is written to a file on the node as it arrives and
+  hashed, and the envelope carries `@web.req.body_ref = {size, sha256}`
+  and no `@web.req.body`.
+- **`@web.req.body_size` is there either way,** so a rule checks one size.
+
+A rule stores the body with `from_body = true` on
+[`drive/put`](../drive.md) or [`blob/put`](../blobs.md). It reads the
+body wherever it is, so the same rule works with the flag on or off, and
+for a small body and a large one:
+
+```txcl
+WHEN @src == "http" && @web.req.method == "POST" && @web.req.body_size <= 26214400
+  WITH collection = "docs",
+       path       = &concat("Inbox/", @web.req.url.query.name.0),
+       from_body  = true,
+       parents    = true,
+       timeout    = "60s",
+       into       = "_put"
+  EXEC "txco://drive/put"
+```
+
+What to know:
+
+- **Nothing else reads a referenced body.** A rule that parses
+  `@web.req.body` sees nothing for a body over the threshold, so set the
+  threshold above the largest body your stacks read inline.
+- **The reference cannot be written,** only deleted
+  (`EMIT @delete = "@web.req.body_ref"`): a run that will not use the
+  body says so, and `from_body` then finds none.
+- **A run that suspends keeps its body.** Before a stage is suspended the
+  body is copied into the continuation store beside the run, and the run
+  reads it from there on whichever node resumes it. If it cannot be copied
+  the suspend fails and the request answers an error. The copy is removed
+  when the run ends, when the run is purged, or — for a run that never
+  ends and has no expiry — after `--continuation-retention`.
+- **A `call://` callee does not get it.** The body belongs to the
+  request; pass a callee the stored file's id instead.
+- **The read deadline grows with the body.** `--web-read-timeout` (15 s)
+  covers a whole inline request, so an upload slower than that is cut off.
+  A referenced body gets one minute plus a second per MiB.
+- **The usage record** counts a referenced body's bytes as bytes in.
 
 ## Envelope → response
 
@@ -157,6 +211,10 @@ processor blocks until the flush completes). HEAD requests and
   deliberately separate from `--web-write-timeout` (15s), which guards
   header reads (slowloris), so long-running ops aren't cut off by the
   socket timeout.
+- A request body is capped by `--web-max-body-bytes` (30 MiB) and must
+  arrive within `--web-read-timeout` (15s), unless it is kept
+  [by reference](#a-large-body-by-reference), which gives it a deadline
+  that grows with its size.
 
 ## TLS
 

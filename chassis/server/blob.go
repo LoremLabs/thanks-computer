@@ -256,7 +256,46 @@ func blobPut(ctx context.Context, d blobDeps, in []byte) (event.Payload, error) 
 		sha     string
 		existed bool
 	)
-	if fs := strings.ToLower(strings.TrimSpace(gjson.GetBytes(meta, "from_sha").String())); fs != "" {
+	asked, ferr := fromBody(meta)
+	if ferr != nil {
+		return blobErr("txco_blob_invalid_arg", ferr.Error()), nil
+	}
+	var rb requestBody
+	if asked {
+		// `from_body`: the web request's body, inline or spooled (body_ops.go).
+		var err error
+		rb, err = openRequestBody(ctx, in)
+		switch {
+		case errors.Is(err, errNoRequestBody):
+			return blobErr("txco_blob_invalid_arg", err.Error()), nil
+		case errors.Is(err, errRequestBodyGone):
+			return blobErr("txco_blob_not_found", err.Error()), nil
+		case err != nil:
+			return blobStoreErr(err), nil
+		}
+	}
+	if rb.stream != nil {
+		// Spooled: the web head hashed it as it arrived, so the bytes go to
+		// the CAS as a stream under the hash it found (the backend checks it
+		// again before they become visible). The envelope cap does not
+		// apply; --web-max-body-bytes already bounded it.
+		defer rb.stream.Close()
+		sha, size = rb.sha256, rb.size
+		blobChargeBytes(ctx, size, in)
+		present, err := d.fcas.Exists(ctx, sha)
+		if err != nil {
+			return blobStoreErr(err), nil
+		}
+		if !present {
+			if err := filecas.PutReader(ctx, d.fcas, sha, rb.stream, size); err != nil {
+				return blobStoreErr(err), nil
+			}
+		}
+		// CAS first, then ownership, as every other door does.
+		if _, existed, err = d.ix.GetSha(ctx, tenant, sha); err != nil {
+			return blobStoreErr(err), nil
+		}
+	} else if fs := strings.ToLower(strings.TrimSpace(gjson.GetBytes(meta, "from_sha").String())); fs != "" {
 		if gjson.GetBytes(meta, "from").Exists() || gjson.GetBytes(meta, "value").Exists() {
 			return blobErr("txco_blob_invalid_arg", "give `from_sha` or bytes (`from`/`value`), not both"), nil
 		}
@@ -276,8 +315,9 @@ func blobPut(ctx context.Context, d blobDeps, in []byte) (event.Payload, error) 
 		sha, size, existed = fs, srow.Size, true
 	} else {
 		var err error
-		data, err = blobBytes(meta, in)
-		if err != nil {
+		if asked {
+			data = rb.data // an inline request body
+		} else if data, err = blobBytes(meta, in); err != nil {
 			return blobErr("txco_blob_invalid_arg", "blob/put: "+err.Error()), nil
 		}
 		size = int64(len(data))

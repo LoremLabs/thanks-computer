@@ -176,3 +176,23 @@ func (fs *FileStore) Delete(ctx context.Context, key string) error {
 
 // Compile-time interface check.
 var _ continuation.Store = (*FileStore)(nil)
+
+// Open returns the object as a stream (continuation.Opener): a run's request
+// body is read without being held.
+func (fs *FileStore) Open(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	f, err := os.Open(fs.keyPath(key))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, continuation.ErrNotFound
+		}
+		return nil, 0, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	return f, st.Size(), nil
+}
+
+var _ continuation.Opener = (*FileStore)(nil)

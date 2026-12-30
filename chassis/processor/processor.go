@@ -2452,7 +2452,7 @@ func (pu *Unit) suspendBarrierScope(ctx context.Context, raw string, ops []opera
 		specs = append(specs, sp)
 	}
 
-	if err := pu.Runs.SuspendStage(ctx, runID, cstage, raw, snapHash, manifest); err != nil {
+	if err := pu.suspendStage(ctx, runID, cstage, raw, snapHash, manifest); err != nil {
 		return err
 	}
 	if err := pu.Runs.CreateOpRecords(ctx, runID, cstage, specs); err != nil {
@@ -2826,6 +2826,7 @@ func (pu *Unit) Resume(ctx context.Context, runID, stage string) error {
 				Status: "error", Error: "op failed", StackVersion: term.StackVersion,
 			})
 			_ = pu.Runs.FailStage(ctx, runID, stage, "op-failed:"+e.Op)
+			pu.dropBody(ctx, runID, ss.ScopeEnvelope)
 			_ = pu.Runs.AppendEvent(ctx, runID, "stage.failed",
 				map[string]any{"stage": stage, "op": e.Op})
 			return nil
@@ -2935,6 +2936,7 @@ func (pu *Unit) Resume(ctx context.Context, runID, stage string) error {
 			return werr
 		}
 		_ = pu.Runs.AppendEvent(ctx, runID, "run.completed", map[string]any{"stage": stage})
+		pu.dropBody(ctx, runID, ss.ScopeEnvelope)
 		pu.emitResumeUsage(ss, []byte(p.Raw), runID, stage, time.Since(start))
 	default:
 		// Re-suspended at a later async barrier; the new stage's docs

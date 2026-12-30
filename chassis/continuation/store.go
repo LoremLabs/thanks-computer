@@ -68,3 +68,13 @@ type Store interface {
 	// Name is the backend identity recorded in Ref.Store.
 	Name() string
 }
+
+// Opener is an OPTIONAL capability: a store that can hand an object back as
+// a stream. Every document the run model keeps is small and read whole with
+// Get; a run's request body (body.go) is not, and must not be held in
+// memory to be read. A store without it is read through Get.
+type Opener interface {
+	// Open returns the object's bytes and size. ErrNotFound if absent. The
+	// caller closes the reader.
+	Open(ctx context.Context, key string) (io.ReadCloser, int64, error)
+}

@@ -34,6 +34,7 @@ import (
 	"github.com/loremlabs/thanks-computer/chassis/surface"
 	"github.com/loremlabs/thanks-computer/chassis/trace"
 	"github.com/loremlabs/thanks-computer/chassis/uploads"
+	"github.com/loremlabs/thanks-computer/chassis/webbody"
 )
 
 type WebController struct {
@@ -573,19 +574,40 @@ func (web *WebController) Start() {
 				// rate-limiting, so an unbounded body is a memory-exhaustion
 				// vector. readCappedRequestBody writes the 413/500 itself; we
 				// just tear the request down when it says so.
-				body, ok := readCappedRequestBody(w, r, web.pu.Conf.WebMaxBodyBytes, web.pu.Logger)
-				if !ok {
-					cancel() // shut down the request
-					return
-				}
+				// A body over --web-body-inline-max does not enter the
+				// envelope at all: it is spooled, and the run carries its
+				// size and hash (chassis/webbody).
 				if connection.IsPastedKey(r.Header) {
+					body, ok := readCappedRequestBody(w, r, web.pu.Conf.WebMaxBodyBytes, web.pu.Logger)
+					if !ok {
+						cancel() // shut down the request
+						return
+					}
 					// A pasted key goes into the request's CONTEXT and nowhere
 					// else, as a run grant's token does: no rule and no trace
 					// sees it. txco://connection/put reads it from there.
 					ctx = connection.WithPastedKey(ctx, []byte(body))
-				} else if len(body) > 0 {
-					body := base64.StdEncoding.EncodeToString([]byte(body))
-					pb.Set("_txc.web.req.body", body)
+				} else {
+					body, spooled, ok := web.readRequestBody(w, r)
+					if !ok {
+						cancel() // shut down the request
+						return
+					}
+					switch {
+					case spooled != nil:
+						// This handler's reference. The run takes its own, and
+						// so does any op that outlives the request, so the file
+						// goes with the last of them.
+						defer spooled.Release()
+						ctx = webbody.With(ctx, spooled)
+						ref := spooled.Ref()
+						pb.Set(webbody.RefPath+".size", ref.Size)
+						pb.Set(webbody.RefPath+".sha256", ref.SHA256)
+						pb.Set(webbody.SizePath, ref.Size)
+					case len(body) > 0:
+						pb.Set(webbody.InlinePath, base64.StdEncoding.EncodeToString(body))
+						pb.Set(webbody.SizePath, len(body))
+					}
 				}
 
 				pb.Set("_ts", now.Format(time.RFC3339))

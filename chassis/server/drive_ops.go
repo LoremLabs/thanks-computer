@@ -305,7 +305,8 @@ func driveStatFor(ctx context.Context, d driveDeps, collID, path, id string) (ch
 // `from_sha`, an object the tenant already holds in the content store
 // (the imap/append door: ownership is checked in the blob index, the bytes
 // stream straight from the CAS and the envelope cap does not apply).
-// `parents` creates missing ancestors. `content_type`, `if_match`,
+// `from_body = true` takes the web request's body instead, inline or spooled
+// (body_ops.go). `parents` creates missing ancestors. `content_type`, `if_match`,
 // `if_none_match` as the store's PutOpts. Result at `into`: {resource_id,
 // path, etag, size, created, noop, modseq}.
 func drivePut(ctx context.Context, d driveDeps, in []byte) (event.Payload, error) {
@@ -323,7 +324,34 @@ func drivePut(ctx context.Context, d driveDeps, in []byte) (event.Payload, error
 	}
 	var body io.Reader
 	var size int64
-	if sha := strings.ToLower(strings.TrimSpace(gjson.GetBytes(meta, "from_sha").String())); sha != "" {
+	asked, ferr := fromBody(meta)
+	if ferr != nil {
+		return driveErr(into, "txco_drive_invalid_arg", ferr.Error()), nil
+	}
+	if asked {
+		rb, err := openRequestBody(ctx, in)
+		switch {
+		case errors.Is(err, errNoRequestBody):
+			return driveErr(into, "txco_drive_invalid_arg", err.Error()), nil
+		case errors.Is(err, errRequestBodyGone):
+			return driveErr(into, "txco_drive_not_found", err.Error()), nil
+		case err != nil:
+			return driveErr(into, "txco_drive_store", err.Error()), nil
+		}
+		size = rb.size
+		if rb.stream != nil {
+			// Spooled: streamed, so the envelope cap does not apply (as for
+			// `from_sha`); --web-max-body-bytes already bounded it.
+			defer rb.stream.Close()
+			body = rb.stream
+		} else {
+			if d.maxBytes > 0 && size > d.maxBytes {
+				return driveErr(into, "txco_drive_too_large",
+					fmt.Sprintf("%d bytes exceeds drive-op-max-bytes %d", size, d.maxBytes)), nil
+			}
+			body = bytes.NewReader(rb.data)
+		}
+	} else if sha := strings.ToLower(strings.TrimSpace(gjson.GetBytes(meta, "from_sha").String())); sha != "" {
 		if gjson.GetBytes(meta, "from").Exists() || gjson.GetBytes(meta, "value").Exists() {
 			return driveErr(into, "txco_drive_invalid_arg", "give `from_sha` or `from`/`value`, not both"), nil
 		}

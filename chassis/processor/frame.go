@@ -269,6 +269,9 @@ func (pu *Unit) resumeContext(ctx context.Context, scopeEnvelope string, ident r
 	src := gjson.Get(scopeEnvelope, "_txc.src").String()
 	rctx = WithSource(rctx, src)
 	rctx = withPrincipalFrom(rctx, scopeEnvelope)
+	// The request's body, when the run suspended holding one: read from the
+	// copy the suspend stored, on whichever node this is (body.go).
+	rctx = pu.withStoredBody(rctx, scopeEnvelope, ident.runID)
 	return withFrame(rctx, resumeFrame(src))
 }
 
