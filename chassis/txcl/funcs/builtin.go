@@ -473,8 +473,45 @@ func arrayFn(args []any) (any, error) {
 
 // --- string / hash utilities -----------------------------------
 
+// textOf is how &concat and &join write a value that is not a string. A
+// number is written as JSON writes it, so it reads back as the number it
+// was: 1158519, never 1.158519e+06. Envelope numbers are float64, and Go's
+// %v switches a float64 to scientific notation at 1,000,000, which made
+// `&concat("", size)` a text no database would take as an integer and
+// `&concat("id-", n)` an id nobody wrote. Everything else is %v, as before.
+func textOf(v any) string {
+	switch n := v.(type) {
+	case float64:
+		return floatText(n, 64)
+	case float32:
+		return floatText(float64(n), 32)
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+// floatText writes f as encoding/json does: plain decimal, and an exponent
+// only below 1e-6 or from 1e21 up.
+func floatText(f float64, bits int) string {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Sprintf("%v", f)
+	}
+	format := byte('f')
+	if abs := math.Abs(f); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	s := strconv.FormatFloat(f, format, -1, bits)
+	if format == 'e' {
+		// e-07 is written e-7, as encoding/json writes it.
+		if n := len(s); n >= 4 && s[n-4] == 'e' && s[n-3] == '-' && s[n-2] == '0' {
+			s = s[:n-2] + s[n-1:]
+		}
+	}
+	return s
+}
+
 // concatFn joins its args into a single string. Strings pass
-// through; other scalar values are coerced via fmt.Sprintf("%v").
+// through; other scalar values are coerced (textOf: a number as JSON
+// writes it, anything else via fmt.Sprintf("%v")).
 // The coerce vs strict tradeoff: strict is more honest but forces
 // authors to write `&concat(@a, "-", &to_json(@n))` when they just
 // want "@a-3"; coercion is the ergonomic default.
@@ -488,7 +525,7 @@ func concatFn(args []any) (any, error) {
 			// Treat nil as empty — natural for "concat these fields
 			// even if some are missing" idioms.
 		default:
-			b.WriteString(fmt.Sprintf("%v", v))
+			b.WriteString(textOf(v))
 		}
 	}
 	return b.String(), nil
@@ -563,7 +600,7 @@ func joinFn(args []any) (any, error) {
 		case nil:
 			parts[i] = ""
 		default:
-			parts[i] = fmt.Sprintf("%v", v)
+			parts[i] = textOf(v)
 		}
 	}
 	return strings.Join(parts, sep), nil

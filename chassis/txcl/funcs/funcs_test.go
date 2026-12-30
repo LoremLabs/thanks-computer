@@ -638,6 +638,21 @@ func TestConcat(t *testing.T) {
 		{"with-int", []any{"v", int64(42)}, "v42"},
 		{"with-nil", []any{"a", nil, "b"}, "ab"},
 		{"empty", nil, ""},
+		// An envelope number is a float64. It is written as the number it
+		// is, at every size: %v would give "1.158519e+06" from 1,000,000 up.
+		{"a small number", []any{"n=", float64(42)}, "n=42"},
+		{"just under a million", []any{float64(999999)}, "999999"},
+		{"a million", []any{float64(1000000)}, "1000000"},
+		{"a file's size", []any{"", float64(1158519)}, "1158519"},
+		{"25 MiB", []any{float64(26214400)}, "26214400"},
+		{"an epoch in ms", []any{"t", float64(1798639265123)}, "t1798639265123"},
+		{"the largest exact integer", []any{float64(9007199254740992)}, "9007199254740992"},
+		{"negative", []any{float64(-2500000)}, "-2500000"},
+		{"a fraction", []any{float64(1234567.25)}, "1234567.25"},
+		{"a small fraction", []any{float64(0.00025)}, "0.00025"},
+		{"zero", []any{float64(0)}, "0"},
+		{"as JSON, an exponent only at the far ends", []any{float64(1e21), " ", float64(1e-7)}, "1e+21 1e-7"},
+		{"a bool", []any{"ok=", true}, "ok=true"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -724,6 +739,35 @@ func TestJoin_CoercesAndNil(t *testing.T) {
 	}
 	if v != "a-2--true" {
 		t.Errorf("got %q, want %q", v, "a-2--true")
+	}
+}
+
+// &join writes a number as &concat does.
+func TestJoin_WritesNumbersPlainly(t *testing.T) {
+	v, err := Call("join", []any{[]any{float64(1158519), float64(2.5), int64(7)}, ","})
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	if v != "1158519,2.5,7" {
+		t.Errorf("got %q, want %q", v, "1158519,2.5,7")
+	}
+}
+
+// What &concat writes for a number is what &to_json writes: one reading of
+// a number as text, whichever function a rule reaches for.
+func TestConcatWritesNumbersAsToJSONDoes(t *testing.T) {
+	for _, f := range []float64{0, 1, 42, 999999, 1000000, 1158519, 26214400, 1798639265123, -2500000, 0.5, 1234567.25, 0.00025, 1e20, 1e21, 1e-6, 1e-7, 123456789012345680000} {
+		c, err := Call("concat", []any{f})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := Call("to_json", []any{f})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c != j {
+			t.Errorf("%v: &concat %q, &to_json %q", f, c, j)
+		}
 	}
 }
 

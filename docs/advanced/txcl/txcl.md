@@ -413,7 +413,7 @@ The path argument is a string literal (or any value that evaluates to a string),
 
 | Function                 | Signature                        | Notes                                                               |
 | ------------------------ | -------------------------------- | ------------------------------------------------------------------- |
-| `&concat(...)`           | strings → string                 | variadic; non-string args are coerced via `%v`, `nil` becomes empty |
+| `&concat(...)`           | strings → string                 | variadic; a number is written as JSON writes it (`1158519`, never `1.158519e+06`), other non-string args are coerced via `%v`, `nil` becomes empty |
 | `&len(s)`                | string\|array\|object\|nil → int | length of string, array, or map; `nil` is 0                         |
 | `&split(s, sep)`         | string, string → array           | mirrors `strings.Split`; empty sep splits into individual bytes     |
 | `&join(arr, sep)`        | array, string → string           | inverse of `&split`; elements coerced like `&concat` (nil → empty); halts if `arr` isn't an array |
