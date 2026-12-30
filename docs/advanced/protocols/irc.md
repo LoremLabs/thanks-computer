@@ -618,8 +618,8 @@ removed first.
 
 **The revoke** is a `POST` to `--irc-oidc-device-revoke-url`, with
 `Authorization: Bearer` and `--irc-oidc-device-revoke-secret`, and the body
-`{"client_id": <the token's audience>, "sub": <its subject>, "device_id":
-<the device>}`, answered `2xx`. It is asked only for a device that signed in
+`{"client_id": <the token's audience>, "sub": <its subject>, "device_id": <the device>}`,
+answered `2xx`. It is asked only for a device that signed in
 with an issuer at the URL's scheme and host, up to four times in about a
 minute. Neither the secret nor any token is logged.
 
@@ -697,9 +697,9 @@ that each need `allow` (see [Events](#events)).
   public one, it can, unless banned. Kicking someone only invited withdraws
   the invitation (`NOTE KICK INVITATION_WITHDRAWN`). The owner can't be
   removed, nor anyone by themselves.
-- **`MODE <room> +i`** makes a room private, and **`-i`** public; **`+b
-  <nick>`** bans an account, removing it if it is in the room, and **`-b
-  <nick>`** lifts the ban. Each needs the stack's allow, and everyone in the
+- **`MODE <room> +i`** makes a room private, and **`-i`** public;
+  **`+b <nick>`** bans an account, removing it if it is in the room, and
+  **`-b <nick>`** lifts the ban. Each needs the stack's allow, and everyone in the
   room hears it as `MODE`. `MODE <room>` says `+int` for a private room and
   `+nt` for a public one, and `MODE <room> b` lists the bans.
 - **`ROOM LEAVE <room>`** leaves for good (a `PART`, to the others); an

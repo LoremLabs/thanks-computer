@@ -399,8 +399,8 @@ If the master-key file is irretrievably lost:
    dashboard, re-mint OAuth secrets, regenerate webhook signing
    keys with each vendor, etc. This is the same exercise as any
    credential-compromise incident.
-3. **Mint a new master key** with `txco auth secrets init --path
-   <path>`. Restart the chassis.
+3. **Mint a new master key** with
+   `txco auth secrets init --path <path>`. Restart the chassis.
 4. **Truncate the abandoned ciphertexts** (or leave them — they're
    inert without the old MK; the unique-index WHERE clause
    excludes revoked rows, so re-creating with the same names just
