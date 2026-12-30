@@ -211,6 +211,13 @@ func endpointError(what, status string, body []byte) error {
 	return fmt.Errorf("%s returned %s", what, status)
 }
 
+// idTokenSkew is the leeway on an id_token's exp, nbf and iat. The token is
+// checked moments after it is issued, so with none, a machine whose clock is a
+// fraction of a second behind the issuer's can see an iat still to come and
+// refuse a good sign-in. The chassis's own verifier (chassis/oidc) allows the
+// same.
+const idTokenSkew = 30 * time.Second
+
 // verifyIDToken fetches the cloud-advertised JWKS and verifies the id_token's
 // signature against it (matching the token's kid), also validating temporal
 // claims (exp/nbf/iat). The keys mirror the upstream identity provider that
@@ -222,7 +229,7 @@ func verifyIDToken(ctx context.Context, hc *http.Client, jwksURI, idToken string
 	if err != nil {
 		return "", "", fmt.Errorf("fetch jwks: %w", err)
 	}
-	tok, err := jwt.Parse([]byte(idToken), jwt.WithKeySet(set))
+	tok, err := jwt.Parse([]byte(idToken), jwt.WithKeySet(set), jwt.WithAcceptableSkew(idTokenSkew))
 	if err != nil {
 		return "", "", fmt.Errorf("verify id_token: %w", err)
 	}
