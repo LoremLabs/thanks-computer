@@ -56,6 +56,7 @@ txco trace <rid> --verbose  # include payloads (full mode only)
 txco trace --since 15m      # the traces that started in the last 15 minutes
 txco trace --since 2026-12-07 --before 2026-12-07T12:00 --grep irc
 txco trace --before <rid>   # the ones that started before that request: the next page
+txco trace -f               # print each request as it finishes, like tail -f
 ```
 
 `--since` and `--before` take a duration back from now (`90s`, `15m`, `3d`), a
@@ -90,6 +91,35 @@ characters, and a stack's own tag of the same name replaces it (see
 
 A super-admin's `txco trace` lists every tenant's traces; anyone else's lists
 their tenant's. The columns are the same for both.
+
+### Following live traffic
+
+`txco trace -f` (`--follow`) prints a line for each request as it finishes, from
+every node, until Ctrl-C:
+
+```sh
+txco trace -f --tenant acme                    # all of one tenant's traffic
+txco trace -f --grep /pricing                  # only requests whose trace holds this text
+txco trace -f --since 5m                       # start with the last 5 minutes
+txco trace -f --json | jq -r '.rid + " " + .status'   # one JSON object a line
+```
+
+It starts with the last 10 requests; `--limit N` changes that, and `--limit 0`
+starts with none. How far back it can go is what the chassis still holds in
+memory. A super-admin follows every tenant unless `--tenant` names one.
+
+The column before `about` is the client: the hostname of the address the chassis
+recorded (`_txc.client.ip`), or the address where it has none. It is `-` for a
+request with no client, such as a cron run, and for a trace without its input:
+summary mode, a sampled source, or a store with no live stream. The hostname is
+looked up from your computer, so your DNS resolver sees the addresses, and
+whoever holds an address chooses its name: read it as a hint. `--no-resolve`
+looks nothing up and shows the addresses. `--json` never looks them up.
+
+A request appears when it ends, not while it runs. The feed is best effort: a
+burst can outrun it, and the archive (`txco trace --since`) is the record. With
+a trace store that has no live stream, such as the default file store, it lists
+the traces every 2 seconds instead, and `--json` then has no steps or bodies.
 
 Other flags: `--step`, `--json`, `--plain`, `--grep`, `--limit`, `--watch`.
 

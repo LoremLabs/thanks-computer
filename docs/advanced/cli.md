@@ -156,6 +156,19 @@ The chassis enforces the same rule under its lock (the activate carries the
 version the client expects; a mismatch is `409 stack_moved`), so two applies
 racing can't both win. `data apply` keeps the plain version check.
 
+With `--json`, a stack that was not deployed is still in the output, so a
+script can tell the two cases apart without reading the message:
+
+```json
+{ "stack": "web", "version": 9, "files": 4, "activated": false, "refused": true, "reason": "stack_moved" }
+```
+
+`reason` is `not_fast_forward` for the workspace's own check (nothing was sent)
+and `stack_moved` for the chassis's (the draft is left behind). Any other stack
+that did not deploy has `"failed": true`. A deployed stack carries its `url`
+when the chassis mints one. The exit code is 1 if any stack was refused or
+failed.
+
 A workspace with no baseline — a fresh checkout, CI — records one the first
 time a push finds its tree is the active version, and refuses a tree that is
 exactly an *older* version (pushing it would undo the newer one). A tree with
@@ -220,7 +233,7 @@ is a package on the default registry ([sharing stacks](../packages.md)).
 
 | Command | What it does |
 |---|---|
-| `txco trace [rid\|last]` | Step-by-step trace explorer ([trace](./trace.md)); bare `txco trace` is interactive |
+| `txco trace [rid\|last]` | Step-by-step trace explorer ([trace](./trace.md)); bare `txco trace` is interactive; `-f` prints requests as they finish, like `tail -f` |
 | `txco inspect <stack> [noun] [id]` | Ask a stack what its current state is: the request becomes an `@src == "inspect"` event routed to the tenant's `_inspect` stack, and the matching inspector op answers with a card this renders. Where `trace` says what just happened, `inspect` says what is true now ([inspect](./inspect.md)) |
 | `txco cat <stack> <path>` | Print a deployed stack's `FILES/` asset (active version), resolved the way `txco://read-file` resolves it, and say where resolution failed if it did |
 | `txco source status` | Each declared remote source (`SOURCES/`) and its poll state; read-only |

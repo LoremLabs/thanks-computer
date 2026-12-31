@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -48,6 +51,8 @@ func runTrace(args []string, stdout, stderr io.Writer) int {
 	since := fs.String("since", "", "list mode only: traces that started since then: 15m, 3d, 2026-12-07 16:00 (local), an RFC 3339 time, or a request id")
 	before := fs.String("before", "", "list mode only: traces that started before then (same forms as --since); a request id lists the ones before it")
 	watch := fs.Int("watch", 0, "list mode only: auto-reload every N seconds (TUI only; uses ETags for cheap polling)")
+	follow := fs.BoolP("follow", "f", false, "print each request as it finishes, a line each, until Ctrl-C; starts with the last 10 (--limit N, or --since); with --json, a JSON object a line; --tenant keeps to one tenant")
+	noResolve := fs.Bool("no-resolve", false, "with --follow: show each client's address, not its hostname (reverse DNS, asked from this computer)")
 	fs.Usage = func() {
 		banner.PrintLogo(stderr)
 		fmt.Fprint(stderr, `
@@ -56,6 +61,7 @@ Usage: txco trace [flags] [<rid>]
 With <rid>: fetch and render the execution trace for that request id.
 Without <rid>: launch the interactive trace browser (TTY required) —
 arrow keys navigate recent traces, Enter inspects one, Esc returns.
+With -f: print each request as it finishes, like tail -f.
 
 Flags:
 `)
@@ -67,6 +73,23 @@ Flags:
 	if fs.NArg() > 1 {
 		fs.Usage()
 		return 2
+	}
+
+	if *noResolve && !*follow {
+		fmt.Fprintln(stderr, "trace: --no-resolve goes with --follow")
+		return 2
+	}
+	if *follow {
+		if fs.NArg() > 0 {
+			fmt.Fprintln(stderr, "trace: --follow prints every request; it takes no <rid>")
+			return 2
+		}
+		for _, name := range []string{"before", "watch", "step", "verbose"} {
+			if fs.Changed(name) {
+				fmt.Fprintf(stderr, "trace: --%s doesn't apply with --follow\n", name)
+				return 2
+			}
+		}
 	}
 
 	// Workspace dir for txco.yaml lookup — walk up to the OPS/ root so trace
@@ -91,8 +114,13 @@ Flags:
 	// tenant, so auto-detect via whoami and switch to the chassis-wide view —
 	// no flag. A whoami failure (unsigned/basic-auth target, older chassis)
 	// leaves the safe tenant-scoped default.
-	if who, werr := c.Whoami(context.Background()); werr == nil && who.SuperAdmin {
-		c.SetTraceAllTenants(true)
+	allTenants := false
+	// Following one tenant's traffic is asked for by naming it.
+	if !*follow || *tenant == "" {
+		if who, werr := c.Whoami(context.Background()); werr == nil && who.SuperAdmin {
+			allTenants = true
+			c.SetTraceAllTenants(true)
+		}
 	}
 
 	// No-rid mode: list the recent traces and let the user pick one.
@@ -113,6 +141,19 @@ Flags:
 		if !q.Since.IsZero() && !q.Until.IsZero() && !q.Since.Before(q.Until) {
 			fmt.Fprintln(stderr, "trace: --since must be before --before")
 			return 2
+		}
+		if *follow {
+			f := &traceFollower{c: c, stdout: stdout, stderr: stderr, asJSON: *asJSON,
+				showTenant: allTenants, grep: *grep, resolve: !*noResolve, since: q.Since, backlog: followBacklog}
+			switch {
+			case fs.Changed("limit"):
+				f.backlog = max(*limit, 0)
+			case !q.Since.IsZero():
+				f.backlog = -1
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return f.run(ctx)
 		}
 		return runTraceListMode(c, stdout, stderr, *plain, *asJSON, q, *watch)
 	}

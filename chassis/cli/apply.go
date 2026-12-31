@@ -202,7 +202,28 @@ type deployResult struct {
 	// Unchanged is true when the push was a no-op: the local content matched
 	// the active version's manifest hash, so no new version was minted.
 	Unchanged bool `json:"unchanged,omitempty"`
+	// URL is the stack's own address, when the chassis mints one. The same
+	// line a person sees under the ✓.
+	URL string `json:"url,omitempty"`
+	// Refused is true when the stack was not deployed because the chassis's
+	// active version is not the one this deploy started from; Reason says
+	// which check said so. Failed is any other stack that did not deploy.
+	// Both mean a non-zero exit. A caller that retries (CI) needs to tell
+	// them apart: a refusal asks "am I still the newest?", a failure does not.
+	Refused bool   `json:"refused,omitempty"`
+	Failed  bool   `json:"failed,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
+
+// Reasons a deploy is refused (deployResult.Reason).
+const (
+	// refusedNotFastForward: the workspace's own check, before anything was
+	// sent — the chassis moved since this tree last synced.
+	refusedNotFastForward = "not_fast_forward"
+	// refusedStackMoved: the chassis's check at activation (409 stack_moved) —
+	// another deploy landed while this one ran. The draft is left behind.
+	refusedStackMoved = "stack_moved"
+)
 
 // runApply walks <dir>/OPS/, validates each resonator's txcl client-side, and
 // POSTs the bundle to the chassis admin endpoint of the selected target.
@@ -858,6 +879,7 @@ func applyOps(cmd string, ws *localWorkspace, opts applyOpts, onlyStack string, 
 					scan.clear()
 					fmt.Fprint(stderr, refusal)
 					refused = append(refused, stack)
+					results = append(results, deployResult{Stack: stack, Files: len(files), Refused: true, Reason: refusedNotFastForward})
 					continue
 				}
 			}
@@ -879,6 +901,7 @@ func applyOps(cmd string, ws *localWorkspace, opts applyOpts, onlyStack string, 
 		if err := build.ensureResident(ctx, c, progress, stderr); err != nil {
 			fmt.Fprintf(stderr, "%s: %s: %v\n", cmd, stack, err)
 			failures = append(failures, stack)
+			results = append(results, deployResult{Stack: stack, Files: len(files), Failed: true})
 			continue
 		}
 
@@ -900,6 +923,7 @@ func applyOps(cmd string, ws *localWorkspace, opts applyOpts, onlyStack string, 
 			fmt.Fprintf(stderr, "%s: %s: create draft: %v\n  (endpoint %s; txco.yaml target %q)\n",
 				cmd, stack, err, clientTarget.Addr, resolved.Name)
 			failures = append(failures, stack)
+			results = append(results, deployResult{Stack: stack, Files: len(files), Failed: true})
 			continue
 		}
 		tPhase = time.Now()
@@ -915,6 +939,7 @@ func applyOps(cmd string, ws *localWorkspace, opts applyOpts, onlyStack string, 
 		if err != nil {
 			fmt.Fprintf(stderr, "%s: %s: upload files for v%d: %v\n", cmd, stack, versionNumber, err)
 			failures = append(failures, stack)
+			results = append(results, deployResult{Stack: stack, Files: len(files), Failed: true})
 			continue
 		}
 		// Pre-activate validation: run the same checks the chassis
@@ -934,6 +959,7 @@ func applyOps(cmd string, ws *localWorkspace, opts applyOpts, onlyStack string, 
 			if err != nil {
 				fmt.Fprintf(stderr, "%s: %s: validate v%d: %v\n", cmd, stack, versionNumber, err)
 				failures = append(failures, stack)
+				results = append(results, deployResult{Stack: stack, Files: len(files), Failed: true})
 				continue
 			}
 			if vresp != nil && !vresp.OK {
@@ -976,10 +1002,12 @@ func applyOps(cmd string, ws *localWorkspace, opts applyOpts, onlyStack string, 
 				fmt.Fprintf(stderr, "%s: %s: refused — the chassis's active version changed while this ran; draft v%d is left on the chassis. Re-run to check again.\n",
 					cmd, stack, versionNumber)
 				refused = append(refused, stack)
+				results = append(results, deployResult{Stack: stack, Version: versionNumber, Files: len(files), Refused: true, Reason: refusedStackMoved})
 				continue
 			}
 			fmt.Fprintf(stderr, "%s: %s: activate v%d: %v\n", cmd, stack, versionNumber, err)
 			failures = append(failures, stack)
+			results = append(results, deployResult{Stack: stack, Files: len(files), Failed: true})
 			continue
 		}
 		if act == nil {
@@ -1011,6 +1039,7 @@ func applyOps(cmd string, ws *localWorkspace, opts applyOpts, onlyStack string, 
 		results = append(results, deployResult{
 			Stack: stack, Version: act.VersionNumber,
 			PriorVersion: act.PriorVersionNumber, Files: len(files), Activated: true,
+			URL: act.StructuredURL,
 		})
 		if opts.jsonOut {
 			continue

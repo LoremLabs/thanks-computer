@@ -324,7 +324,7 @@ var cliCommandTree = []node{
 	{Name: "demo", Desc: "Start the txcl learning environment"},
 	{Name: "pipe", Desc: "Run a workspace's _room stack as a program: stdin lines in, replies out", Flags: []string{"room", "keep-data"}},
 	{Name: "sandbox", Desc: "Start a program inside named sandboxes, or serve their files (sandbox serve), with its run grant (inside a workspace)"},
-	{Name: "trace", Desc: "Inspect request traces"},
+	{Name: "trace", Desc: "Inspect request traces", Flags: []string{"follow", "no-resolve", "tenant", "profile", "target", "grep", "since", "before", "limit", "json", "plain", "step", "verbose", "watch"}},
 	{Name: "snapshot", Desc: "Snapshot subcommands", Children: snapshotChildren},
 	{Name: "auth", Desc: "Auth + identity management", Children: authChildren},
 	{Name: "use", Desc: "Switch the active signing profile (alias for 'auth profile use')"},
