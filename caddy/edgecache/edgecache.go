@@ -208,19 +208,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	h.metrics.lookups.WithLabelValues(why).Inc()
 	status := h.Name + "; fwd=" + why
 
-	// Only a whole answer to a GET fills the cache. A HEAD or a range is
-	// the upstream's to answer, and what it answers is not kept.
-	if r.Method != http.MethodGet || r.Header.Get("Range") != "" {
-		w.Header().Add("Cache-Status", status)
-		return next.ServeHTTP(w, r)
-	}
-
 	f := &fill{
 		ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: w},
 		h:                     h,
 		status:                status,
 		meta:                  meta{Scheme: scheme, Host: host, Target: target, Stored: now},
 		req:                   r,
+		// Only a whole answer to a GET fills the cache. A HEAD or a range
+		// is the upstream's to answer, and what it answers is not kept.
+		passing: r.Method != http.MethodGet || r.Header.Get("Range") != "",
 	}
 	// A panic (reverse_proxy aborts a cut-off answer with one) or an error
 	// leaves the entry unwritten: only a return without either keeps it.
@@ -246,6 +242,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, found *hit, now 
 	hdr.Set("Age", strconv.FormatInt(max(age, 0), 10))
 	left := int64(found.meta.Expires.Sub(now) / time.Second)
 	hdr.Set("Cache-Status", h.Name+"; hit; ttl="+strconv.FormatInt(left, 10))
+	hdr.Set(xCache, "HIT")
 	var modified time.Time
 	if lm := hdr.Get("Last-Modified"); lm != "" {
 		modified, _ = http.ParseTime(lm)
@@ -253,16 +250,21 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, found *hit, now 
 	http.ServeContent(w, r, "", modified, found.body)
 }
 
+// xCache is the short form of Cache-Status that CDNs made the habit: HIT
+// when the answer came from the cache, MISS when the request was looked up
+// and went to the upstream. Cache-Status says why.
+const xCache = "X-Cache"
+
 // notStored are the headers of an answer that are not kept with it: the
 // connection's own, and the ones a hit sets for itself.
 var notStored = []string{
 	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
 	"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
-	"Content-Length", "Age", "Cache-Status",
+	"Content-Length", "Age", "Cache-Status", xCache,
 }
 
 // fill is the writer an answer passes through on its way to the client. It
-// changes nothing the client sees but the Cache-Status header; when the
+// changes nothing the client sees but the Cache-Status and X-Cache headers; when the
 // answer may be kept, a copy of the body goes to a file as well.
 type fill struct {
 	*caddyhttp.ResponseWriterWrapper
@@ -270,6 +272,7 @@ type fill struct {
 	req    *http.Request
 	status string // Cache-Status so far
 
+	passing  bool // the answer is only marked, never kept
 	decided  bool
 	tmp      *os.File // nil: not keeping
 	meta     meta
@@ -287,6 +290,12 @@ func (f *fill) WriteHeader(code int) {
 	}
 	f.decided = true
 	hdr := f.Header()
+	if f.passing {
+		hdr.Add("Cache-Status", f.status)
+		hdr.Set(xCache, "MISS")
+		f.ResponseWriterWrapper.WriteHeader(code)
+		return
+	}
 	p, why := storable(code, hdr, f.h.MaxObject, time.Duration(f.h.MaxTTL))
 	if why == "" {
 		tmp, err := f.h.store.begin()
@@ -300,6 +309,7 @@ func (f *fill) WriteHeader(code int) {
 	if why != "" {
 		f.h.metrics.skipped.WithLabelValues(why).Inc()
 		hdr.Add("Cache-Status", f.status+"; detail="+why)
+		hdr.Set(xCache, "MISS")
 		f.ResponseWriterWrapper.WriteHeader(code)
 		return
 	}
@@ -321,6 +331,7 @@ func (f *fill) WriteHeader(code int) {
 		f.declared = n
 	}
 	hdr.Add("Cache-Status", f.status+"; stored")
+	hdr.Set(xCache, "MISS")
 	f.ResponseWriterWrapper.WriteHeader(code)
 }
 

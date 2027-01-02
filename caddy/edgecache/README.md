@@ -94,22 +94,28 @@ that answer is not kept: only a whole `GET` fills the cache.
 Served from the file by Go's `http.ServeContent`, so ranges, `If-Range`,
 `If-None-Match`, `If-Modified-Since` and `HEAD` are the standard
 library's. The kept headers are sent as they were, less the connection's
-own, with two added:
+own, with three added:
 
 - `Age`, the seconds since the answer arrived (plus the `Age` it arrived
   with). A browser subtracts it from `max-age`, so the author's lifetime
   bounds the whole of an answer's life, not each cache's share of it.
-- `Cache-Status` ([RFC 9211](https://www.rfc-editor.org/rfc/rfc9211)).
+- `X-Cache`: `HIT`, as the CDNs write it. An answer to a request that was
+  looked up and went to the upstream carries `MISS`.
+- `Cache-Status` ([RFC 9211](https://www.rfc-editor.org/rfc/rfc9211)),
+  which says why.
 
-| `Cache-Status` | |
-|---|---|
-| `txco-edge; hit; ttl=42` | Served from disk; 42 seconds of its life left. |
-| `txco-edge; fwd=uri-miss; stored` | Nothing was held for the URL. The answer is being kept. |
-| `txco-edge; fwd=vary-miss; stored` | Held, but not for these request headers. |
-| `txco-edge; fwd=stale; stored` | Held, and expired. |
-| `txco-edge; fwd=request; stored` | The client asked for the upstream's own answer. |
-| `…; detail=<why>` in place of `stored` | Not kept: `no-policy`, `not-public`, `private`, `no-store`, `no-cache`, `no-lifetime`, `set-cookie`, `vary`, `status`, `partial`, `too-large`, `disk`. |
-| none | The request was not looked up at all. |
+| `X-Cache` | `Cache-Status` | |
+|---|---|---|
+| `HIT` | `txco-edge; hit; ttl=42` | Served from disk; 42 seconds of its life left. |
+| `MISS` | `txco-edge; fwd=uri-miss; stored` | Nothing was held for the URL. The answer is being kept. |
+| `MISS` | `txco-edge; fwd=vary-miss; stored` | Held, but not for these request headers. |
+| `MISS` | `txco-edge; fwd=stale; stored` | Held, and expired. |
+| `MISS` | `txco-edge; fwd=request; stored` | The client asked for the upstream's own answer: a reload, or a browser's developer tools with the cache turned off. |
+| `MISS` | `…; detail=<why>` in place of `stored` | Not kept: `no-policy`, `not-public`, `private`, `no-store`, `no-cache`, `no-lifetime`, `set-cookie`, `vary`, `status`, `partial`, `too-large`, `disk`. |
+| none | none | The request was not looked up at all. |
+
+There is no third `X-Cache` value: a request that was not looked up has no
+header, where some CDNs would write `MISS` or `PASS`.
 
 A hit never reaches the upstream: whatever the upstream counts, logs or
 checks per request, it does not for a hit.

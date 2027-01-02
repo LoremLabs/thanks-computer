@@ -158,8 +158,14 @@ func (g *rig) tmpFiles() []string {
 	return names
 }
 
+// isHit says whether an answer came from the cache. The two headers that
+// say so must agree.
 func isHit(w *httptest.ResponseRecorder) bool {
-	return strings.Contains(w.Header().Get("Cache-Status"), "; hit")
+	long := strings.Contains(w.Header().Get("Cache-Status"), "; hit")
+	if short := w.Header().Get("X-Cache"); long != (short == "HIT") {
+		panic(fmt.Sprintf("Cache-Status %q but X-Cache %q", w.Header().Get("Cache-Status"), short))
+	}
+	return long
 }
 
 const u = "https://a.example/app.js"
@@ -429,7 +435,7 @@ func TestRequestsThatPassThrough(t *testing.T) {
 				if g.up.count() != before+i {
 					t.Fatalf("request %d did not reach the upstream", i)
 				}
-				if w.Body.String() != "fresh" || w.Header().Get("Cache-Status") != "" {
+				if w.Body.String() != "fresh" || w.Header().Get("Cache-Status") != "" || w.Header().Get("X-Cache") != "" {
 					t.Errorf("body %q, Cache-Status %q: want the upstream's answer, untouched", w.Body, w.Header().Get("Cache-Status"))
 				}
 			}
@@ -845,6 +851,42 @@ func TestSweepIsBatched(t *testing.T) {
 	g.h.store.sweep(g.c.now().Add(time.Minute))
 	if got, bytes := g.h.store.stats(); got != 0 || bytes != 0 || diskUse(t, g.h.Dir) != 0 {
 		t.Errorf("%d entries and %d bytes after the sweep, %d on disk", got, bytes, diskUse(t, g.h.Dir))
+	}
+}
+
+// X-Cache says HIT or MISS and nothing else: MISS for every looked-up
+// request that went to the upstream, whatever the reason and whether or not
+// the answer is kept. An upstream's own X-Cache is not passed off as ours,
+// on a miss or from the kept copy.
+func TestXCache(t *testing.T) {
+	g := newRig(t, nil)
+	g.up.set(says("hello", "Cache-Control: public, max-age=10", "X-Cache: HIT from somewhere"))
+	for _, c := range []struct {
+		name, method, want string
+		headers            []string
+		wait               time.Duration
+	}{
+		{"head on a miss", "HEAD", "MISS", nil, 0},
+		{"range on a miss", "GET", "MISS", []string{"Range: bytes=0-1"}, 0},
+		{"first", "GET", "MISS", nil, 0},
+		{"second", "GET", "HIT", nil, 0},
+		{"head", "HEAD", "HIT", nil, 0},
+		{"range", "GET", "HIT", []string{"Range: bytes=0-1"}, 0},
+		{"not modified", "GET", "HIT", []string{"If-Modified-Since: Sat, 02 Jan 2038 12:00:00 GMT"}, 0},
+		{"reload", "GET", "MISS", []string{"Cache-Control: no-cache"}, 0},
+		{"after the reload", "GET", "HIT", nil, 0},
+		{"expired", "GET", "MISS", nil, 11 * time.Second},
+	} {
+		g.c.add(c.wait)
+		w := g.do(c.method, u, c.headers...)
+		got := w.Header().Values("X-Cache")
+		if len(got) != 1 || got[0] != c.want {
+			t.Errorf("%s: X-Cache %q, want %s", c.name, got, c.want)
+		}
+	}
+	g.up.set(says("no", "Cache-Control: no-store"))
+	if got := g.get("https://a.example/private").Header().Get("X-Cache"); got != "MISS" {
+		t.Errorf("an answer that is not kept: X-Cache %q, want MISS", got)
 	}
 }
 
