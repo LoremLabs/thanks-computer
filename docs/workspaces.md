@@ -226,7 +226,8 @@ On a transport or provider failure:
 
 Codes: `timeout`, `provider`, `capacity`, `bad_request`, `not_allowed`,
 `unsupported`, `unavailable` (a `connect` whose service is not running),
-`unsupported_verb`. Top-level (not under `_txc`) so a rule can gate on it:
+`unsupported_verb`, `conflict` (the machine this workspace would be given
+is recorded as another workspace's; the chassis runs nothing there). Top-level (not under `_txc`) so a rule can gate on it:
 `WHEN .workspace.error.code == "timeout"`.
 
 A workspace held by a machine that dialed in (see
@@ -487,6 +488,18 @@ the work and the chassis only waits. Long work is meant to be bounded by
 what it costs rather than by a cap on how long it may be.) The machine time itself is reported on the usage
 event with `src=workspace` (duration, bytes in/out, status), and every
 dispatch writes a trace step with `transport=workspace`.
+
+Where the provider keeps a machine up for a while after a command (in
+the fleet, about 30 seconds), that time is charged too, at the same
+rate, to the command that caused it. The command that starts a run pays
+for one such window, 300 fuel in the fleet, beside its own time. A
+command inside a run pays for the gap since the run's last command,
+which is never more than the window. So a burst of quick commands costs
+one window and the moments between them, and a command sent every few
+seconds to keep a machine up pays for all the time it kept it up. The
+`duration_ms` on the result is still the command's own time. A local
+workspace and an attached machine have no such window and no such
+charge.
 
 ## Providers
 

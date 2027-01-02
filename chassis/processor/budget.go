@@ -72,6 +72,14 @@ const (
 	// machine-seconds — is still carried by the usage event
 	// (src="workspace", duration_ms) for the billing layer to price
 	// alongside this.
+	//
+	// The same rate is charged for the time a provider keeps a machine up
+	// and idle on a command's account (workspace.ExecResult.IdleMS: one
+	// warm window for the command that starts a run, the gap since the
+	// last command inside one), in one sum with the command's own time —
+	// see workspaceAccount. Without it a 100 ms command cost 1 and left
+	// the provider's machine up for its whole window, so a command every
+	// 25 s kept a machine up all day for the price of a few seconds.
 	fuelCostWorkspacePerPeriod int64 = 1
 	workspaceFuelPeriodMS      int64 = 100
 	// FuelCostBlobPerMiB charges txco://blob/put and blob/get per MiB of

@@ -74,7 +74,7 @@ func TestProviderName(t *testing.T) {
 		t.Errorf("ProviderName too long: %d", len(a))
 	}
 	// Distinct identities never collide, even when the readable prefix is
-	// truncated to the same 40 characters.
+	// cut to the same characters.
 	long1 := ProviderName("tenant-with-a-very-long-slug", "stack-with-long-name", "workspace-one")
 	long2 := ProviderName("tenant-with-a-very-long-slug", "stack-with-long-name", "workspace-two")
 	if long1 == long2 {
@@ -210,6 +210,74 @@ func TestManagerRunIDPolicyWithWarmWindow(t *testing.T) {
 	_, _, run4, _ := m.Exec(context.Background(), spec, ExecRequest{Command: "x"})
 	if run4 == run3 {
 		t.Errorf("RunReporter.NewRun() ignored: %q", run4)
+	}
+}
+
+// A provider with a warm window keeps a machine up after a command, so a
+// command answers for idle machine time beside its own: one window for the
+// command that starts a run, the gap since the last command inside one.
+// Over a run that adds up to the time the machine was up and idle.
+func TestManagerCountsIdleMachineTime(t *testing.T) {
+	ctx := context.Background()
+	spec := Spec{Tenant: "acme", Stack: "agents", Name: "tools"}
+	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	idle := func(m *Manager) int64 {
+		t.Helper()
+		res, _, _, _ := m.Exec(ctx, spec, ExecRequest{Command: "x"})
+		return res.IdleMS
+	}
+
+	f := &fakeProvider{warm: 30 * time.Second}
+	m := NewManager(f, Limits{}, nil)
+	m.now = func() time.Time { return now }
+	if got := idle(m); got != 30_000 {
+		t.Errorf("the command that starts a run: idle = %d ms, want one window (30000)", got)
+	}
+	// A burst: each command answers for the moment since the one before.
+	for _, gap := range []time.Duration{200 * time.Millisecond, 0, 4 * time.Second, 25 * time.Second, 30 * time.Second} {
+		now = now.Add(gap)
+		if got := idle(m); got != gap.Milliseconds() {
+			t.Errorf("inside a run, %s after the last command: idle = %d ms, want %d", gap, got, gap.Milliseconds())
+		}
+	}
+	// Past the window the machine slept: the next command starts a run.
+	now = now.Add(31 * time.Second)
+	if got := idle(m); got != 30_000 {
+		t.Errorf("past the window: idle = %d ms, want one window", got)
+	}
+	// Inside the window, but the machine reports it was not running.
+	now = now.Add(time.Second)
+	f.newRun = true
+	if got := idle(m); got != 30_000 {
+		t.Errorf("a machine that had to start: idle = %d ms, want one window", got)
+	}
+	f.newRun = false
+	// A command that failed in the machine still woke it.
+	now = now.Add(5 * time.Second)
+	f.execErr = &Error{Code: "timeout", Message: "timed out"}
+	if got := idle(m); got != 5_000 {
+		t.Errorf("a failed command: idle = %d ms, want 5000", got)
+	}
+	f.execErr = nil
+	// One that never reached a machine answers for nothing.
+	now = now.Add(5 * time.Second)
+	f.wakeErr = &Error{Code: "capacity", Message: "full"}
+	if got := idle(m); got != 0 {
+		t.Errorf("a command that reached no machine: idle = %d ms, want 0", got)
+	}
+	f.wakeErr = nil
+	// A clock that went backwards is not a charge.
+	now = now.Add(5 * time.Second)
+	idle(m)
+	now = now.Add(-2 * time.Second)
+	if got := idle(m); got != 0 {
+		t.Errorf("a clock gone backwards: idle = %d ms, want 0", got)
+	}
+
+	// A provider with no warm window keeps nothing up.
+	plain := NewManager(&fakeProvider{}, Limits{}, nil)
+	if got := idle(plain); got != 0 {
+		t.Errorf("no warm window: idle = %d ms, want 0", got)
 	}
 }
 

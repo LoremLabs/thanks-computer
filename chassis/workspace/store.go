@@ -14,6 +14,11 @@ import (
 
 // Lifecycle states recorded in workspaces.status.
 const (
+	// StatusCreating is a claim: the identity holds its provider reference,
+	// and whatever the provider makes under that reference is not known to
+	// be finished. Nothing is run against a creating row; Create is run
+	// again, which every provider makes idempotent.
+	StatusCreating  = "creating"
 	StatusCreated   = "created"
 	StatusRunning   = "running"
 	StatusWarm      = "warm"
@@ -94,6 +99,8 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 			ON workspaces (tenant, stack, name)`,
 		`CREATE INDEX IF NOT EXISTS workspaces_last_used_idx
 			ON workspaces (status, last_used_at)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_ref_idx
+			ON workspaces (provider, provider_ref) WHERE status <> 'destroyed'`,
 	}
 	for _, q := range append(stmts, leaseDDL...) {
 		if _, err := s.db.ExecContext(ctx, q); err != nil {
@@ -207,6 +214,116 @@ func (s *Store) upsert(ctx context.Context, r Row, unlessAttached bool) (int64, 
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// ClaimResult is what Claim found.
+type ClaimResult int
+
+const (
+	// ClaimHeld: the identity's row is live and holds the reference.
+	ClaimHeld ClaimResult = iota
+	// ClaimAttached: a machine holds the name. Nothing was written, and
+	// nothing is to be made for it.
+	ClaimAttached
+	// ClaimTaken: the live row of ANOTHER identity holds the reference.
+	// Nothing was written. Whatever is at the reference is that identity's.
+	ClaimTaken
+)
+
+// Claim records that identity (r.Tenant, r.Stack, r.Name) holds reference
+// r.ProviderRef at r.Provider, as a row in the creating state, BEFORE
+// anything is made or looked up at the provider. It is what lets a provider
+// use whatever it finds under a reference: the reference is held by one
+// live identity at a time (workspaces_live_ref_idx), so what is found there
+// is this identity's or nobody's.
+//
+// Claiming again is harmless: a second claim by the same identity rewrites
+// its own row. A claim is released with Release, or becomes a workspace
+// with Confirm.
+func (s *Store) Claim(ctx context.Context, r Row) (ClaimResult, error) {
+	if r.Tenant == "" || r.Stack == "" || r.Name == "" || r.Provider == "" || r.ProviderRef == "" {
+		return ClaimTaken, errors.New("workspace: claim needs tenant, stack, name, provider, provider_ref")
+	}
+	id := ID(r.Tenant, r.Stack, r.Name)
+	holder, err := s.liveHolder(ctx, r.Provider, r.ProviderRef, id)
+	if err != nil {
+		return ClaimTaken, err
+	}
+	if holder != "" {
+		return ClaimTaken, nil
+	}
+	r.Status = StatusCreating
+	n, err := s.upsert(ctx, r, true)
+	if err != nil {
+		// The index is the lock, and the read above is only there to name
+		// the reason. Another identity may have taken the reference between
+		// the read and the write: ask again before calling it a failure.
+		if holder, herr := s.liveHolder(ctx, r.Provider, r.ProviderRef, id); herr == nil && holder != "" {
+			return ClaimTaken, nil
+		}
+		return ClaimTaken, err
+	}
+	if n == 0 {
+		return ClaimAttached, nil
+	}
+	return ClaimHeld, nil
+}
+
+// Confirm turns a claim into a workspace: the provider finished making what
+// the reference names. It touches only a row still in the creating state
+// under that provider and reference, so it cannot revive a row that was
+// destroyed, or became a machine's, while the provider worked.
+func (s *Store) Confirm(ctx context.Context, id, provider, ref string) error {
+	_, err := s.db.ExecContext(ctx, s.rb(
+		`UPDATE workspaces SET status = ?
+		  WHERE workspace_id = ? AND provider = ? AND provider_ref = ? AND status = ?`),
+		StatusCreated, id, provider, ref, StatusCreating)
+	if err != nil {
+		return fmt.Errorf("workspace: confirm: %w", err)
+	}
+	return nil
+}
+
+// Release gives a claim back: the provider did not finish, so the row must
+// not say a workspace is there. Like Confirm it touches only a creating row
+// of that provider and reference.
+func (s *Store) Release(ctx context.Context, id, provider, ref string, at time.Time) error {
+	if at.IsZero() {
+		at = s.now()
+	}
+	_, err := s.db.ExecContext(ctx, s.rb(
+		`UPDATE workspaces SET status = ?, destroyed_at = ?, run_id = NULL
+		  WHERE workspace_id = ? AND provider = ? AND provider_ref = ? AND status = ?`),
+		StatusDestroyed, at.UTC().Format(time.RFC3339), id, provider, ref, StatusCreating)
+	if err != nil {
+		return fmt.Errorf("workspace: release: %w", err)
+	}
+	return nil
+}
+
+// RefTaken reports whether the live row of an identity other than id holds
+// ref at provider.
+func (s *Store) RefTaken(ctx context.Context, provider, ref, id string) (bool, error) {
+	holder, err := s.liveHolder(ctx, provider, ref, id)
+	return holder != "", err
+}
+
+// liveHolder returns the id of a live row, other than notID's, that holds
+// ref at provider, or "" when there is none.
+func (s *Store) liveHolder(ctx context.Context, provider, ref, notID string) (string, error) {
+	var holder string
+	err := s.db.QueryRowContext(ctx, s.rb(
+		`SELECT workspace_id FROM workspaces
+		  WHERE provider = ? AND provider_ref = ? AND status <> ? AND workspace_id <> ?
+		  LIMIT 1`),
+		provider, ref, StatusDestroyed, notID).Scan(&holder)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("workspace: reference holder: %w", err)
+	}
+	return holder, nil
 }
 
 // Touch records an exec: last_used_at, the run id it ran under, and the

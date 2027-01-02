@@ -26,7 +26,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/base32"
 	"errors"
 	"fmt"
 	"io"
@@ -153,6 +153,14 @@ type ExecResult struct {
 	StderrTruncated bool
 	WallMS          int64
 
+	// IdleMS is how long the workspace's machine is up and idle on this
+	// command's account, beside the time the command itself ran. The
+	// Manager sets it, for a provider whose machine stays up a while after
+	// a command (WarmProvider): see Manager.idleFor. 0 when the machine is
+	// not the provider's to keep up (a local directory, an attached
+	// machine), or when the command never reached one.
+	IdleMS int64
+
 	// Recreated is set when the workspace was gone at the provider and the
 	// Manager made a fresh one to run this command in — the files from
 	// before are lost, and a rule may want to say so.
@@ -197,6 +205,21 @@ type Provider interface {
 	Sleep(ctx context.Context, h Handle) error
 	Destroy(ctx context.Context, h Handle) error
 	Status(ctx context.Context, h Handle) (Status, error)
+}
+
+// Referrer is implemented by a provider whose reference for a workspace is
+// a function of its identity alone, known before anything exists: a machine
+// NAMED for the workspace, on an account every tenant's machines share.
+//
+// Such a provider finds a workspace by that name, so the name is all that
+// stands between one tenant's machine and another's. For it the Manager
+// takes the reference in the identity table first (Store.Claim), and calls
+// Create only while this identity holds it. Create may then use whatever it
+// finds under the reference: nothing of another identity's can be there.
+//
+// Ref must return exactly the Handle.Ref that Create returns for spec.
+type Referrer interface {
+	Ref(spec Spec) string
 }
 
 // Computer is a woken workspace that can run a command.
@@ -485,6 +508,12 @@ var ErrNotAllowed = errors.New("workspace: provider not enabled on this chassis"
 // silently replace a pony's files with an empty environment.
 const CodeNotFound = "not_found"
 
+// CodeConflict is the Error code for a workspace whose provider reference
+// is held by another workspace. It is not expected to happen: a reference
+// is derived from the whole identity (ProviderName). It is what the chassis
+// answers instead of running one workspace's command in another's machine.
+const CodeConflict = "conflict"
+
 // CodeStackDirUnavailable is the Error code for an exec that asked for its
 // stack tree and cannot have it: the provider cannot place one, the stack
 // version carries none, or its bundle could not be read.
@@ -629,9 +658,10 @@ func AppStack(stack string) string {
 // sanitizeSegment reduces one identity component to what a provider-side
 // name may contain: lowercase letters, digits and single hyphens. Every
 // other byte (a `/` from a nested stack, a `_` from an inlet sub-stack, a
-// dot from a hostname-shaped slug) becomes a hyphen. Uniqueness does not
-// rest on this — the hash suffix in ProviderName does — so collapsing is
-// safe.
+// dot from a hostname-shaped slug) becomes a hyphen. It is lossy on
+// purpose, and many different identities sanitize to the same text: what
+// ProviderName builds from it is there for a person to read. Uniqueness
+// rests on the hash beside it, and on nothing else.
 func sanitizeSegment(s string) string {
 	var b strings.Builder
 	dash := false
@@ -649,20 +679,54 @@ func sanitizeSegment(s string) string {
 	return strings.Trim(b.String(), "-")
 }
 
+// The shape of a provider-side name: a readable prefix of at most
+// providerNamePrefixMax characters, a hyphen, and providerNameHashLen
+// characters of hash. 49 characters at most, the length providers are known
+// to accept.
+const (
+	providerNamePrefixMax = 22
+	providerNameHashLen   = 26 // 128 bits in base32
+	providerNameHashBytes = 16
+)
+
+// providerNameEncoding is lowercase base32 with no padding: every character
+// is a letter or a digit, so the hash never holds a hyphen.
+var providerNameEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
 // ProviderName derives a provider-side identifier for (tenant, stack,
-// name): a readable prefix `<tenant>-<stack>-<name with / → ->` truncated
-// to 40 characters, then "-" and the first 8 hex of
-// sha256(tenant\x00stack\x00name) so two identities can never collide after
-// truncation. At most 49 characters — a DNS label with room for a
-// provider suffix.
+// name): a readable prefix `<tenant>-<stack>-<name with / → ->` cut at 22
+// characters, then "-" and 128 bits of sha256(tenant\x00stack\x00name) in
+// base32.
+//
+// The name is what says which machine a provider hands back, and on a
+// shared provider account every tenant's machines sit side by side, so the
+// name has to be one nobody else can arrive at. The prefix cannot do that:
+// a tenant chooses its own slug and its stack's spelling, and many
+// spellings sanitize to the same text. The hash does. Its input is
+// unambiguous, because none of the three parts may hold a NUL, and a second
+// identity with the same 128 bits is not something anyone can search for.
+// (The first form of this name carried 32 bits, which a laptop searches in
+// minutes.)
+//
+// A workspace made under the first form keeps its machine: its record holds
+// the name it was given, and a name is derived only when a machine is made.
+// No name of this form can equal one of that form, since this one ends in a
+// hyphen and 26 characters with no hyphen among them, and that one had a
+// hyphen 9 characters from its end.
 func ProviderName(tenant, stack, name string) string {
 	sum := sha256.Sum256([]byte(tenant + "\x00" + stack + "\x00" + name))
 	prefix := sanitizeSegment(tenant) + "-" + sanitizeSegment(stack) + "-" + sanitizeSegment(name)
-	if len(prefix) > 40 {
-		prefix = prefix[:40]
+	if len(prefix) > providerNamePrefixMax {
+		prefix = prefix[:providerNamePrefixMax]
 	}
-	prefix = strings.TrimRight(prefix, "-")
-	return prefix + "-" + hex.EncodeToString(sum[:4])
+	prefix = strings.Trim(prefix, "-")
+	hash := providerNameEncoding.EncodeToString(sum[:providerNameHashBytes])
+	if prefix == "" {
+		// Nothing readable survived (every part was punctuation). A name
+		// must start with a letter or a digit, and the hash does.
+		return hash
+	}
+	return prefix + "-" + hash
 }
 
 // SortedEnv renders an environment map as sorted KEY=VALUE pairs, the shape
@@ -828,9 +892,10 @@ func identityKey(spec Spec) string {
 }
 
 // lookup returns the entry for spec: the cache, then the identity table,
-// then Create (+ record). A stored row for a different provider or in the
-// destroyed state is treated as absent — the workspace is recreated on
-// this provider and the row rewritten in place.
+// then Create (+ record). A stored row for a different provider, or in the
+// destroyed or creating state, is treated as absent — the workspace is
+// made on this provider and the row rewritten in place. For a provider
+// that names what it makes the row is written first: see claimAndCreate.
 func (m *Manager) lookup(ctx context.Context, spec Spec) (entry, error) {
 	key := identityKey(spec)
 	m.mu.Lock()
@@ -851,11 +916,15 @@ func (m *Manager) lookup(ctx context.Context, spec Spec) (entry, error) {
 			// the next call.
 			return entry{h: Handle{Provider: row.Provider, Ref: row.ProviderRef, Name: row.Name}, runID: row.RunID, lastUsed: row.LastUsedAt}, nil
 		}
-		if row != nil && row.Status != StatusDestroyed && row.Provider == m.prov.Name() {
+		if row != nil && row.Status != StatusDestroyed && row.Status != StatusCreating && row.Provider == m.prov.Name() {
 			e = entry{h: Handle{Provider: row.Provider, Ref: row.ProviderRef, Name: row.Name}, runID: row.RunID, lastUsed: row.LastUsedAt}
 			m.remember(key, e)
 			return e, nil
 		}
+	}
+	rp, names := m.prov.(Referrer)
+	if names && m.store != nil {
+		return m.claimAndCreate(ctx, spec, rp.Ref(spec))
 	}
 	h, err := m.prov.Create(ctx, spec)
 	if err != nil {
@@ -870,21 +939,94 @@ func (m *Manager) lookup(ctx context.Context, spec Spec) (entry, error) {
 			Status: StatusCreated, CreatedAt: now, LastUsedAt: now,
 		})
 		if err != nil {
+			// The reference may be another workspace's (the live-reference
+			// index refused the row). What Create returned is then not
+			// ours: it is left as it is, and never destroyed from here.
+			if taken, terr := m.store.RefTaken(ctx, h.Provider, h.Ref, ID(spec.Tenant, spec.Stack, spec.Name)); terr == nil && taken {
+				return entry{}, conflictError()
+			}
 			return entry{}, &Error{Code: "provider", Message: err.Error()}
 		}
 		if !applied {
 			// A machine was enrolled for this name while we were making it.
 			// The row is the machine's; what we made is not wanted.
 			_ = m.prov.Destroy(ctx, h)
-			row, err := m.store.Get(ctx, spec.Tenant, spec.Stack, spec.Name)
-			if err != nil || row == nil {
-				return entry{}, &Error{Code: "provider", Message: "workspace row changed underneath its creation"}
-			}
-			return entry{h: Handle{Provider: row.Provider, Ref: row.ProviderRef, Name: row.Name}, runID: row.RunID, lastUsed: row.LastUsedAt}, nil
+			return m.attachedEntry(ctx, spec)
 		}
 	}
 	m.remember(key, e)
 	return e, nil
+}
+
+// claimAndCreate is lookup's path for a provider that names what it makes
+// (Referrer): the identity takes the reference in the table, and only then
+// is the provider asked to make, or find, what it names.
+//
+// The order is the point. A provider that finds a machine by name would
+// otherwise hand one workspace whatever another had made under the same
+// name, and the table would learn of it afterwards. Taken first, the
+// reference is this identity's alone while its row lives, so what Create
+// finds under it was made for this identity, by this call or an earlier
+// one that did not finish.
+//
+// The row is in the creating state until Create returns. A creating row is
+// never run against: if this call stops half way (the node dies, the
+// provider fails after making the machine and before setting its network
+// policy), the next lookup sees creating, claims again and runs Create
+// again.
+func (m *Manager) claimAndCreate(ctx context.Context, spec Spec, ref string) (entry, error) {
+	id := ID(spec.Tenant, spec.Stack, spec.Name)
+	prov := m.prov.Name()
+	now := m.now()
+	got, err := m.store.Claim(ctx, Row{
+		Tenant: spec.Tenant, Stack: spec.Stack, Name: spec.Name,
+		Provider: prov, ProviderRef: ref, Runtime: spec.Runtime, Network: spec.Network,
+		CreatedAt: now, LastUsedAt: now,
+	})
+	if err != nil {
+		return entry{}, &Error{Code: "provider", Message: err.Error()}
+	}
+	switch got {
+	case ClaimTaken:
+		return entry{}, conflictError()
+	case ClaimAttached:
+		// A machine holds the name: nothing is made for it.
+		return m.attachedEntry(ctx, spec)
+	}
+	h, err := m.prov.Create(ctx, spec)
+	if err != nil {
+		// Whatever was made stays where it is, under a reference only this
+		// identity can claim; the row stops saying a workspace is there.
+		_ = m.store.Release(ctx, id, prov, ref, m.now())
+		return entry{}, err
+	}
+	if h.Ref != ref || h.Provider != prov {
+		// The provider did not make what it said it would, so the claim
+		// does not cover what it returned. Nothing is run there.
+		_ = m.store.Release(ctx, id, prov, ref, m.now())
+		return entry{}, &Error{Code: "provider", Message: "workspace provider " + prov + " returned a reference other than the one it named"}
+	}
+	// Best effort. If it fails the workspace is made and its row still says
+	// creating: this call goes on, and a lookup on another node runs Create
+	// again, which finds the machine and changes nothing.
+	_ = m.store.Confirm(ctx, id, prov, ref)
+	e := entry{h: h}
+	m.remember(identityKey(spec), e)
+	return e, nil
+}
+
+// attachedEntry reads the row of a name a machine was enrolled for while a
+// lookup was under way.
+func (m *Manager) attachedEntry(ctx context.Context, spec Spec) (entry, error) {
+	row, err := m.store.Get(ctx, spec.Tenant, spec.Stack, spec.Name)
+	if err != nil || row == nil {
+		return entry{}, &Error{Code: "provider", Message: "workspace row changed underneath its creation"}
+	}
+	return entry{h: Handle{Provider: row.Provider, Ref: row.ProviderRef, Name: row.Name}, runID: row.RunID, lastUsed: row.LastUsedAt}, nil
+}
+
+func conflictError() *Error {
+	return &Error{Code: CodeConflict, Message: "this workspace's machine reference is held by another workspace"}
 }
 
 func (m *Manager) remember(key string, e entry) {
@@ -917,6 +1059,49 @@ func (m *Manager) runIDFor(e entry, comp Computer) string {
 		}
 	}
 	return hxid.New().String()
+}
+
+// idleFor is the idle machine time a command is answerable for, given the
+// entry as it was before the command and the run id the command was given.
+//
+// A provider with a warm window keeps a machine up for that long after a
+// command, whatever the command did, so a command's own wall clock is not
+// all the machine time it causes. The time a run's machine is up is its
+// commands, the gaps between them, and one warm window after the last. That
+// is what is counted here, each part once:
+//
+//   - a command that STARTS a run answers for one warm window: the one the
+//     run will end with;
+//   - a command inside a run answers for the gap since the run's last
+//     command, which is never longer than the window (a longer gap is a new
+//     run).
+//
+// So a burst of quick commands is one window and its small gaps, and a
+// command sent every few seconds to keep a machine up answers for all of
+// the time it kept it up.
+func (m *Manager) idleFor(e entry, runID string, at time.Time) time.Duration {
+	if isAttached(e) {
+		return 0
+	}
+	wp, ok := m.prov.(WarmProvider)
+	if !ok {
+		return 0
+	}
+	window := wp.WarmThreshold()
+	if window <= 0 {
+		return 0
+	}
+	if runID != e.runID {
+		return window
+	}
+	gap := at.Sub(e.lastUsed)
+	if gap < 0 {
+		return 0
+	}
+	if gap > window {
+		return window
+	}
+	return gap
 }
 
 // Exec runs req in the workspace spec names: lookup/create, wake, exec,
@@ -972,6 +1157,7 @@ func (m *Manager) execOnce(ctx context.Context, spec Spec, req ExecRequest) (Exe
 		return ExecResult{Exit: -1}, e.h, "", err
 	}
 	runID := m.runIDFor(e, comp)
+	idle := m.idleFor(e, runID, m.now())
 	req, err = m.placeTree(ctx, comp, req)
 	if err != nil {
 		m.remember(identityKey(spec), e)
@@ -996,6 +1182,9 @@ func (m *Manager) execOnce(ctx context.Context, spec Spec, req ExecRequest) (Exe
 	} else {
 		res, err = comp.Exec(ctx, req, m.lim)
 	}
+	// The command was handed to the machine, so the machine is up on its
+	// account whether or not the command then succeeded.
+	res.IdleMS = idle.Milliseconds()
 	now := m.now()
 	e.runID, e.lastUsed = runID, now
 	m.remember(identityKey(spec), e)

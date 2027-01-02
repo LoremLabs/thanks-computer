@@ -598,6 +598,51 @@ func TestWorkspaceLoopKeepsLongerDefault(t *testing.T) {
 	}
 }
 
+// warmStub is stubProvider on a provider that keeps a machine up for a
+// while after a command.
+type warmStub struct {
+	*stubProvider
+	window time.Duration
+}
+
+func (w warmStub) WarmThreshold() time.Duration { return w.window }
+
+// A command on a provider with a warm window is charged for the machine
+// time it causes, not only its own: the command that starts a run pays one
+// window beside its wall clock, and the next one pays the moment between
+// them. The result's duration stays the command's own.
+func TestWorkspaceChargesIdleMachineTime(t *testing.T) {
+	const rule = `EXEC "workspace://tools/exec" WITH command = "echo hi", into = "_ws"`
+	run := func(prov workspace.Provider) (first, second int64, out string) {
+		t.Helper()
+		pu, _ := newTestUnit(t)
+		pu.Workspaces = workspace.NewManager(prov, workspace.Limits{}, nil)
+		pu.Conf.WorkspaceDefaultTimeout = "60s"
+		seedWorkspaceOp(t, pu, "site", 100, "ws", rule)
+		out = runTenanted(t, pu, "site/100")
+		first = FuelUsedFromEnvelope(out)
+		second = FuelUsedFromEnvelope(runTenanted(t, pu, "site/100"))
+		return first, second, out
+	}
+	res := workspace.ExecResult{Exit: 0, Stdout: []byte("hi\n"), WallMS: 1500}
+	plain, plainAgain, _ := run(&stubProvider{res: res})
+	if plain != plainAgain {
+		t.Fatalf("the same request cost %d then %d with no warm window", plain, plainAgain)
+	}
+	warm, warmAgain, out := run(warmStub{&stubProvider{res: res}, 30 * time.Second})
+	// 1.5 s is 15 fuel; 1.5 s and a 30 s window is 315.
+	if warm-plain != 300 {
+		t.Errorf("the command that starts a run cost %d more than without a window, want 300", warm-plain)
+	}
+	// The second request came at once: a moment of idle time, not a window.
+	if extra := warmAgain - plain; extra < 0 || extra > 10 {
+		t.Errorf("a command right behind another cost %d more than without a window, want next to nothing", extra)
+	}
+	if d := gjson.Get(out, "_txc.workspace.duration_ms").Int(); d != 1500 {
+		t.Errorf("duration_ms = %d, want the command's own 1500: %s", d, out)
+	}
+}
+
 func TestWorkspaceFuelRate(t *testing.T) {
 	for wall, want := range map[int64]int64{
 		0:       1, // minimum: every accounted op pays at least 1

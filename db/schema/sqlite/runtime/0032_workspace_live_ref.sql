@@ -1,0 +1,22 @@
+-- workspaces: one live row per provider reference.
+--
+-- A provider reference is what the chassis hands a provider to reach a
+-- workspace's machine (a machine's name, a directory, an attach credential).
+-- On a provider that names machines for workspaces, every tenant's machines
+-- share one account and are found by that name, so two live rows with one
+-- reference would be two workspaces sharing a machine: one tenant's command
+-- in another's files. The name is derived so that cannot be arranged
+-- (workspace.ProviderName), and this index is what makes it a guarantee
+-- rather than a property of a hash: the Manager writes the row BEFORE it
+-- asks the provider for anything (workspace.Store.Claim), and the second
+-- identity to claim a reference is refused here.
+--
+-- Destroyed rows are history and keep their reference, so the index leaves
+-- them out: a workspace made again takes its reference back.
+--
+-- This fails if two live rows already share a reference. That is worth
+-- stopping for. Before applying, this must return no row:
+--   SELECT provider, provider_ref, COUNT(*) FROM workspaces
+--    WHERE status <> 'destroyed' GROUP BY provider, provider_ref HAVING COUNT(*) > 1;
+CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_ref_idx
+    ON workspaces (provider, provider_ref) WHERE status <> 'destroyed';

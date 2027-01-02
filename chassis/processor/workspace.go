@@ -252,7 +252,7 @@ func (pu *Unit) ExecWorkspace(ctx context.Context, op operation.Operation) (even
 				return event.Payload{Raw: `{}`, Type: event.JSON}, nil
 			default:
 				// The machine's own stack ran it in place: this is the result.
-				pu.workspaceAccount(ctx, rid, tenant, opID, wall, nil, len(req.Stdin), len(res.Stdout)+len(res.Stderr))
+				pu.workspaceAccount(ctx, rid, tenant, opID, wall, 0, nil, len(req.Stdin), len(res.Stdout)+len(res.Stderr))
 				return workspaceSuccess(into, prov, h.Ref, runID, res, wall, false), nil
 			}
 		}
@@ -277,7 +277,7 @@ func (pu *Unit) ExecWorkspace(ctx context.Context, op operation.Operation) (even
 					prov = h.Provider
 				}
 				wall := time.Since(start).Milliseconds()
-				pu.workspaceAccount(ctx, rid, tenant, opID, wall, err, len(req.Stdin), 0)
+				pu.workspaceAccount(ctx, rid, tenant, opID, wall, 0, err, len(req.Stdin), 0)
 				if err != nil {
 					return workspaceFailure(into, prov, h.Ref, workspaceErrorCode(err), scrub(err.Error()), wall), nil
 				}
@@ -298,7 +298,7 @@ func (pu *Unit) ExecWorkspace(ctx context.Context, op operation.Operation) (even
 		if wall == 0 {
 			wall = time.Since(start).Milliseconds()
 		}
-		pu.workspaceAccount(ctx, rid, tenant, opID, wall, err, len(req.Stdin), len(res.Stdout)+len(res.Stderr))
+		pu.workspaceAccount(ctx, rid, tenant, opID, wall, res.IdleMS, err, len(req.Stdin), len(res.Stdout)+len(res.Stderr))
 		res.Stdout = scrubValues(scrubSecrets(res.Stdout, op.Secrets), grantScrub)
 		res.Stderr = scrubValues(scrubSecrets(res.Stderr, op.Secrets), grantScrub)
 		if err != nil {
@@ -347,7 +347,7 @@ func (pu *Unit) ExecWorkspace(ctx context.Context, op operation.Operation) (even
 		start := time.Now()
 		ref, h, err := pu.Workspaces.Checkpoint(ctx, spec, gjson.Get(op.Meta, "comment").String())
 		wall := time.Since(start).Milliseconds()
-		pu.workspaceAccount(ctx, rid, tenant, opID, wall, err, 0, 0)
+		pu.workspaceAccount(ctx, rid, tenant, opID, wall, 0, err, 0, 0)
 		if err != nil {
 			return workspaceFailure(into, prov, h.Ref, workspaceErrorCode(err), scrub(err.Error()), wall), nil
 		}
@@ -360,7 +360,7 @@ func (pu *Unit) ExecWorkspace(ctx context.Context, op operation.Operation) (even
 		start := time.Now()
 		err := pu.Workspaces.Destroy(ctx, spec)
 		wall := time.Since(start).Milliseconds()
-		pu.workspaceAccount(ctx, rid, tenant, opID, wall, err, 0, 0)
+		pu.workspaceAccount(ctx, rid, tenant, opID, wall, 0, err, 0, 0)
 		if err != nil {
 			return workspaceFailure(into, prov, "", workspaceErrorCode(err), scrub(err.Error()), wall), nil
 		}
@@ -740,7 +740,13 @@ func workspaceFailure(into, provider, computer, code, message string, wallMS int
 // workspaceAccount emits the usage event (src="workspace") and charges
 // wall-clock fuel, mirroring ExecCompute. Charged regardless of err so a
 // slow failure still bills its time.
-func (pu *Unit) workspaceAccount(ctx context.Context, rid, tenant, opID string, wallMS int64, err error, bytesIn, bytesOut int) {
+//
+// idleMS is machine time beside the command's own: what the provider keeps
+// the machine up for on this command's account (workspace.ExecResult.IdleMS,
+// 0 for every op but a command on a provider with a warm window). It is
+// charged at the same rate as the command's time, in the same sum, and is
+// not in the usage event's duration, which stays the command's own.
+func (pu *Unit) workspaceAccount(ctx context.Context, rid, tenant, opID string, wallMS, idleMS int64, err error, bytesIn, bytesOut int) {
 	if pu.Usage != nil {
 		status := "ok"
 		if err != nil {
@@ -758,7 +764,10 @@ func (pu *Unit) workspaceAccount(ctx context.Context, rid, tenant, opID string, 
 			Allowance:  AllowanceScope(ctx),
 		})
 	}
-	_ = addFuel(ctx, workspaceFuel(wallMS), opID)
+	if idleMS < 0 {
+		idleMS = 0
+	}
+	_ = addFuel(ctx, workspaceFuel(max(wallMS, 0)+idleMS), opID)
 }
 
 // workspaceFuel is the wall-clock charge for one accounted workspace op:
